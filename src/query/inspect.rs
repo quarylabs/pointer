@@ -47,7 +47,7 @@ impl Query {
 impl Parser {
     pub(super) fn inspection(&mut self) -> Result<Term> {
         if self.keyword("tables") {
-            return Ok(Term::ShowTables);
+            return Ok(Term::ShowTables(self.lookups.listing_slot()));
         }
         let mut name = self.ident()?;
         if self.eat(Token::Period) {
@@ -61,8 +61,8 @@ impl Parser {
 }
 
 impl Catalog {
-    pub(super) fn show_tables(&self) -> Table {
-        let mut names: Vec<_> = if self.schema_only {
+    pub(super) fn show_tables(&self, visible: bool) -> Table {
+        let mut names: Vec<_> = if !visible {
             vec![]
         } else {
             self.tables

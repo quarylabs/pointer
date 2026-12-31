@@ -4,7 +4,10 @@ use super::{
 };
 use std::sync::{Arc, OnceLock};
 
+pub(super) type ListingSlot = Arc<OnceLock<Result<bool>>>;
+
 pub(super) enum Action {
+    Threads(Option<Expr>),
     Statement(Statement),
     NullOrder(NullOrder),
     IntegerDivision(Scope, Option<Expr>),
@@ -17,12 +20,17 @@ pub(super) enum Action {
 // start so nested calls and assignments see the previous statement's values.
 #[derive(Default)]
 pub(super) struct Lookups {
+    listing: Option<ListingSlot>,
     database: Option<super::prepared::Slot>,
     division: Option<super::prepared::Slot>,
     variables: Vec<Lookup>,
 }
 
 impl Lookups {
+    pub(super) fn listing_slot(&mut self) -> ListingSlot {
+        self.listing.get_or_insert_default().clone()
+    }
+
     pub(super) fn database_slot(&mut self) -> super::prepared::Slot {
         self.database.get_or_insert_default().clone()
     }
@@ -134,7 +142,7 @@ impl Parser {
         Some(text)
     }
 
-    fn keyword_at(&self, offset: usize, keyword: &str) -> bool {
+    pub(super) fn keyword_at(&self, offset: usize, keyword: &str) -> bool {
         matches!(self.tokens.as_slice().get(offset), Some(Token::Word(w))
             if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(keyword))
     }
@@ -190,7 +198,7 @@ impl Parser {
         } else {
             Some(self.expr(0, 0)?)
         };
-        Ok(Action::Statement(Statement::Threads(value)))
+        Ok(Action::Threads(value))
     }
 
     pub(super) fn action(&mut self) -> Result<Action> {
@@ -243,9 +251,13 @@ impl Session {
             .unwrap_or_else(|| *self.global_integer_division.lock().unwrap())
     }
 
-    pub(super) fn resolve_variables(&self, lookups: Lookups) -> Result<()> {
+    pub(super) fn resolve_variables(&mut self, lookups: Lookups) -> Result<()> {
         lookups.bind_division(|| self.division_mode());
+        if let Some(slot) = lookups.listing {
+            slot.get_or_init(|| self.listing_visible());
+        }
         if let Some(slot) = lookups.database {
+            self.bind_active_catalog()?;
             slot.get_or_init(|| (Type::Text, Value::Text(self.current_database())));
         }
         for mut lookup in lookups.variables {
@@ -268,6 +280,7 @@ impl Session {
     pub(super) fn execute_action(&mut self, action: Action, lookups: Lookups) -> Result<Output> {
         self.resolve_variables(lookups)?;
         match action {
+            Action::Threads(value) => self.committed.lock().unwrap().threads.set(value)?,
             Action::IntegerDivision(scope, mut value) => {
                 let mode = value
                     .as_mut()
@@ -282,10 +295,11 @@ impl Session {
             }
             Action::NullOrder(order) => self.default_null_order = order,
             Action::Statement(stmt) => {
-                return self
-                    .with_catalog(matches!(stmt, Statement::Read(_)), |catalog, pending| {
-                        catalog.run(stmt, pending)
-                    });
+                return self.with_catalog(
+                    matches!(stmt, Statement::Read(_)),
+                    matches!(&stmt, Statement::Read(q) if q.literal_only()),
+                    |catalog, pending| catalog.run(stmt, pending),
+                );
             }
             Action::Reset(name) => {
                 self.variables.remove(&name);
@@ -295,7 +309,9 @@ impl Session {
                 self.variables.insert(name, (expr.ty(&[]), value));
             }
             Action::SetQuery(name, query) => {
-                let mut table = self.with_catalog(true, |catalog, _| catalog.query(query))?;
+                let mut table = self.with_catalog(true, query.literal_only(), |catalog, _| {
+                    catalog.query(query)
+                })?;
                 let mut output = table.data;
                 if table.types.len() != 1 || output.rows.len() > 1 {
                     return Err("SET VARIABLE requires a single value".into());

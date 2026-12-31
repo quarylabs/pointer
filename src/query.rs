@@ -180,7 +180,6 @@ pub(super) enum CreateMode {
 }
 
 pub(super) enum Statement {
-    Threads(Option<Expr>),
     Create(
         String,
         CreateMode,
@@ -247,6 +246,47 @@ pub(super) struct Query {
     sort_exprs: Vec<Expr>,
     limit: Option<RowCount>,
     offset: Option<RowCount>,
+}
+
+impl Query {
+    // Even without FROM, functions and operators bind against the selected catalog.
+    pub(super) fn literal_only(&self) -> bool {
+        fn literal(expr: &Expr) -> bool {
+            match expr {
+                Expr::Literal(_) => true,
+                Expr::Cast(inner, _) => literal(inner),
+                _ => false,
+            }
+        }
+        self.inputs.is_empty()
+            && self
+                .limit
+                .iter()
+                .chain(&self.offset)
+                .all(|count| match count {
+                    RowCount::Literal(_) => true,
+                    RowCount::Expression(expr) => literal(expr),
+                })
+            && self.terms.iter().all(|term| match term {
+                Term::Values(rows) => rows.iter().flatten().all(literal),
+                Term::Select {
+                    items,
+                    sources,
+                    filter,
+                    group: None,
+                    qualify: None,
+                    ..
+                } => {
+                    sources.is_empty()
+                        && filter.as_ref().is_none_or(literal)
+                        && items
+                            .iter()
+                            .all(|item| matches!(item, Item::Expression(expr, _) if literal(expr)))
+                }
+                Term::Grouped(inner) => inner.literal_only(),
+                _ => false,
+            })
+    }
 }
 
 #[derive(Clone)]
@@ -392,7 +432,7 @@ impl<C> SortKey<C> {
 #[derive(Clone)]
 pub(super) enum Term {
     Grouped(Box<Query>),
-    ShowTables,
+    ShowTables(super::variables::ListingSlot),
     Describe(String),
     Values(Vec<Vec<Expr>>),
     Select {
@@ -2029,7 +2069,6 @@ impl Catalog {
             });
         }
         match stmt {
-            Statement::Threads(value) => self.threads.set(value)?,
             Statement::Read(q) => return Ok(self.query(q)?.data),
             Statement::CreateAs(display_name, q, mode) => {
                 let mut result = Output {
@@ -2323,7 +2362,9 @@ impl Catalog {
                     };
                     self.scoped_query(*query, catalog, inner, Some(&mut grouped_aliases))?
                 }
-                Term::ShowTables => catalog.show_tables(),
+                Term::ShowTables(visible) => catalog.show_tables(
+                    !self.schema_only && visible.get().expect("listing bound").clone()?,
+                ),
                 Term::Describe(name) => catalog.describe(&name)?,
                 Term::Values(rows) => {
                     let width = rows[0].len();

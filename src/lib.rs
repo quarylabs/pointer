@@ -41,7 +41,7 @@ pub struct Session {
     prepared: HashMap<String, prepared::Template>,
     committed: attachment::SharedCatalog,
     attachments: attachment::Attachments,
-    selected: Option<attachment::Selection>,
+    selected: Option<String>,
     transaction: Option<Transaction>,
 }
 

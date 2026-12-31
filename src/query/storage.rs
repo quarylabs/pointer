@@ -271,7 +271,8 @@ impl Session {
         if !self.temporary_owner {
             return Err("checkpoint requires the temporary database owner".into());
         }
-        let catalog = self.active_catalog().lock().map_err(storage_error)?;
+        let active = self.active_catalog()?;
+        let catalog = active.lock().map_err(storage_error)?;
         // Publish only a fully written snapshot, leaving the old one intact on error.
         let mut file = tempfile::tempfile().map_err(storage_error)?;
         catalog.write_snapshot(&mut file)?;

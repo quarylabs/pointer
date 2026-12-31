@@ -65,13 +65,28 @@ impl Parser {
 }
 
 pub(super) struct Transaction {
-    base: Catalog,
-    working: Catalog,
-    pending: Option<super::query::PendingAppend>,
+    snapshot: Option<Snapshot>,
     aborted: bool,
 }
 
-impl Transaction {
+struct Snapshot {
+    target: super::attachment::SharedCatalog,
+    base: Catalog,
+    working: Catalog,
+    pending: Option<super::query::PendingAppend>,
+}
+
+impl Snapshot {
+    fn new(target: super::attachment::SharedCatalog) -> Self {
+        let base = target.lock().unwrap().clone();
+        Self {
+            target,
+            working: base.clone(),
+            base,
+            pending: None,
+        }
+    }
+
     fn publish(self, committed: &mut Catalog) -> Result<()> {
         // Stage all changes before publishing any, including both sides of a rename.
         let mut next = committed.clone();
@@ -139,7 +154,9 @@ impl Session {
             Command::Catalog(action) => {
                 if self.transaction.is_some() {
                     self.abort();
-                    return Err("cannot attach or switch catalogs inside a transaction".into());
+                    return Err(
+                        "cannot attach, detach or switch catalogs inside a transaction".into(),
+                    );
                 }
                 self.change_catalog(action)?;
             }
@@ -183,21 +200,24 @@ impl Session {
                     self.abort();
                     return Err("transaction already active".into());
                 }
-                let base = self.active_catalog().lock().unwrap().clone();
+                // A peer may have removed the selection. BEGIN itself needs no catalog.
                 self.transaction = Some(Transaction {
-                    working: base.clone(),
-                    base,
-                    pending: None,
+                    snapshot: self.active_catalog().ok().map(Snapshot::new),
                     aborted: false,
                 });
             }
             Command::Commit | Command::Rollback => {
-                let mut tx = self.transaction.take().ok_or("no active transaction")?;
-                if matches!(command, Command::Commit) && !tx.aborted {
+                let tx = self.transaction.take().ok_or("no active transaction")?;
+                if matches!(command, Command::Commit)
+                    && !tx.aborted
+                    && let Some(mut tx) = tx.snapshot
+                {
                     if let Some(batch) = tx.pending.take() {
                         batch.flush(&mut tx.working)?;
                     }
-                    tx.publish(&mut self.active_catalog().lock().unwrap())?;
+                    // A replacement attached under the same name must never receive these writes.
+                    let target = tx.target.clone();
+                    tx.publish(&mut target.lock().unwrap())?;
                 }
             }
             Command::Sql(action, current_threads, current_null_order, lookups) => {
@@ -209,7 +229,7 @@ impl Session {
                     value.get_or_init(|| self.default_null_order);
                 }
                 if let Some(value) = current_threads {
-                    value.get_or_init(|| self.active_catalog().lock().unwrap().threads.count());
+                    value.get_or_init(|| self.committed.lock().unwrap().threads.count());
                 }
                 return self
                     .execute_action(*action, lookups)
@@ -219,18 +239,81 @@ impl Session {
         Ok(Output::default())
     }
 
+    // SHOW enumerates live attachments, but table scans use the pinned snapshot.
+    pub(super) fn listing_visible(&self) -> Result<bool> {
+        let Some(snapshot) = self
+            .transaction
+            .as_ref()
+            .and_then(|tx| tx.snapshot.as_ref())
+        else {
+            return Ok(true);
+        };
+        let Some(name) = &snapshot.base.attached_name else {
+            return Ok(true);
+        };
+        let active = self
+            .attachments
+            .lock()
+            .unwrap()
+            .get(&name.to_ascii_lowercase())
+            .cloned();
+        match active {
+            None => Ok(false),
+            Some(active) if Arc::ptr_eq(&active, &snapshot.target) => Ok(true),
+            // DuckDB tracks transaction name reuse by the exact ATTACH spelling.
+            Some(active) if active.lock().unwrap().attached_name.as_ref() != Some(name) => {
+                Ok(false)
+            }
+            Some(_) => Err(format!(
+                "Database name \"{name}\" was already used by a different database in this transaction - commit or roll back the transaction before using the name for another database"
+            )),
+        }
+    }
+
+    pub(super) fn bind_active_catalog(&mut self) -> Result<()> {
+        if self
+            .transaction
+            .as_ref()
+            .is_some_and(|tx| tx.snapshot.is_some())
+        {
+            return Ok(());
+        }
+        let active = self.active_catalog()?;
+        if let Some(tx) = &mut self.transaction {
+            tx.snapshot = Some(Snapshot::new(active));
+        }
+        Ok(())
+    }
+
     pub(super) fn with_catalog<T>(
         &mut self,
         read_only: bool,
+        catalog_optional: bool,
         run: impl FnOnce(&mut Catalog, Option<&mut Option<super::query::PendingAppend>>) -> Result<T>,
     ) -> Result<T> {
-        let Some(tx) = &mut self.transaction else {
-            if read_only && Arc::strong_count(self.active_catalog()) > 1 {
-                // Keep a consistent view without locking out other connections during evaluation.
-                let mut snapshot = self.active_catalog().lock().unwrap().clone();
-                return run(&mut snapshot, None);
+        if self.transaction.is_some() && !catalog_optional {
+            self.bind_active_catalog()?;
+        }
+        let Some(tx) = self
+            .transaction
+            .as_mut()
+            .and_then(|tx| tx.snapshot.as_mut())
+        else {
+            if catalog_optional && self.transaction.is_some() {
+                return run(&mut Catalog::default(), None);
             }
-            return run(&mut self.active_catalog().lock().unwrap(), None);
+            let active = match self.active_catalog() {
+                Ok(active) => active,
+                Err(_) if catalog_optional => return run(&mut Catalog::default(), None),
+                Err(err) => return Err(err),
+            };
+            if read_only && Arc::strong_count(&active) > 2 {
+                // Keep a consistent view without locking out other connections during evaluation.
+                let mut snapshot = active.lock().unwrap().clone();
+                return run(&mut snapshot, None);
+            } else {
+                return run(&mut active.lock().unwrap(), None);
+            }
         };
         if read_only && let Some(batch) = tx.pending.take() {
             batch.flush(&mut tx.working)?;
@@ -259,7 +342,7 @@ mod append_tests {
         ] {
             let mut db = start();
             db.execute_one(sql).unwrap();
-            let tx = db.transaction.as_ref().unwrap();
+            let tx = db.transaction.as_ref().unwrap().snapshot.as_ref().unwrap();
             assert!(Arc::ptr_eq(&tx.base.tables["t"], &tx.working.tables["t"]));
             db.execute_one("rollback").unwrap();
             assert_eq!(
