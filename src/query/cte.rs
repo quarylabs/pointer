@@ -1,4 +1,6 @@
-use super::{Catalog, MAX_PRODUCT_ROWS, Parser, Query, Relation, Result, Table, Term, Token, Type};
+use super::{
+    Catalog, Expr, MAX_PRODUCT_ROWS, Parser, Query, Relation, Result, Table, Term, Token, Type,
+};
 use std::{collections::HashSet, sync::Arc};
 
 #[derive(Clone)]
@@ -68,6 +70,25 @@ impl Query {
                             }
                             Relation::Derived(q) => {
                                 names.extend(q.scoped_dependencies(inspected).0)
+                            }
+                            Relation::TableInfo(arg, _) => {
+                                // Dependency discovery must not execute volatile calls
+                                // or read statement-local bindings in a reparsed view.
+                                if arg.all_nodes(&|node| {
+                                    !matches!(
+                                        node,
+                                        Expr::Variable(_)
+                                            | Expr::Parameter(_)
+                                            | Expr::Setting(..)
+                                            | Expr::Slash(..)
+                                            | Expr::Random(_)
+                                            | Expr::SetSeed(..)
+                                            | Expr::Scalar(_)
+                                    )
+                                }) && let Ok(name) = super::inspect::table_info_name(arg.clone())
+                                {
+                                    inspected.insert(name);
+                                }
                             }
                             Relation::Range(..)
                             | Relation::Tokenize(_)

@@ -437,6 +437,7 @@ pub(super) enum Term {
     Grouped(Box<Query>),
     ShowTables,
     Describe(String, u8),
+    TableInfo(Expr),
     Values(Vec<Vec<Expr>>),
     Select {
         distinct: bool,
@@ -978,6 +979,7 @@ impl Source {
         self.alias.as_deref().or(match &self.relation {
             Relation::Table(name, _) => Some(name),
             Relation::Range(kind, ..) => Some(kind.name()),
+            Relation::TableInfo(..) => Some("pragma_table_info"),
             Relation::Tokenize(_) => Some("sql_tokenize"),
             Relation::Autocomplete(_) => Some("sql_auto_complete"),
             Relation::DatabaseSize => Some("pragma_database_size"),
@@ -990,6 +992,7 @@ enum Relation {
     Table(String, u8),
     Derived(Query),
     DatabaseSize,
+    TableInfo(Expr, u8),
     Tokenize(Box<Expr>),
     Autocomplete(Box<autocomplete::Arguments>),
     Range(RangeKind, Vec<Expr>, Option<usize>),
@@ -1832,6 +1835,10 @@ impl Parser {
             let q = self.query(depth + 1)?;
             self.expect(Token::RParen)?;
             Relation::Derived(q)
+        } else if self.function("pragma_table_info") {
+            let arg = self.table_info_arg()?;
+            self.expect(Token::RParen)?;
+            Relation::TableInfo(arg, depth)
         } else if self.function("sql_tokenize") {
             let inputs = self.inputs.len();
             let sql = self.expr(0, 0)?;
@@ -2503,7 +2510,10 @@ impl Catalog {
                     self.scoped_query(*query, catalog, inner, Some(&mut grouped_aliases))?
                 }
                 Term::ShowTables => catalog.show_tables(),
-                Term::Describe(name, depth) => catalog.describe(&name, depth)?,
+                Term::Describe(name, depth) => {
+                    catalog.describe(&name, depth, inspect::Format::Describe)?
+                }
+                Term::TableInfo(arg) => catalog.table_info(arg, 0)?,
                 Term::Values(rows) => {
                     let width = rows[0].len();
                     // VALUES starts from SQLNULL, so even the first literal resolves to a type.
@@ -2708,6 +2718,7 @@ impl Catalog {
                 table.promote_wide_doubles()?;
                 Cow::Owned(table)
             }
+            Relation::TableInfo(arg, depth) => Cow::Owned(catalog.table_info(arg, depth)?),
             Relation::Tokenize(arg) => Cow::Owned(self.sql_tokenize(*arg)?),
             Relation::Autocomplete(arg) => Cow::Owned(catalog.autocomplete(*arg)?),
             Relation::DatabaseSize => Cow::Owned(catalog.database_size()?),
