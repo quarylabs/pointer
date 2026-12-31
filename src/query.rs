@@ -2062,6 +2062,14 @@ impl Query {
                 && (group.is_some() || !items.iter().any(|item| matches!(item, Item::Aggregate(..)))))
     }
 
+    fn direct_table(terms: &mut [Term]) -> Option<&str> {
+        match Self::direct_scan(terms)? {
+            Relation::Table(name) => Some(name),
+            Relation::Prepared(_, MetadataSource::PgView) => Some("pg_prepared_statements"),
+            _ => None,
+        }
+    }
+
     fn direct_scan(terms: &mut [Term]) -> Option<&mut Relation> {
         if let [
             Term::Select {
@@ -2418,7 +2426,7 @@ impl Catalog {
         if self.mode == QueryMode::Execute
             && q.order.is_empty()
             && let Some(n @ 0..=MAX_PRODUCT_ROWS) = limit
-            && let Some(Relation::Table(name)) = Query::direct_scan(&mut q.terms)
+            && let Some(name) = Query::direct_table(&mut q.terms)
             && let Some(stored) = self.tables.get(name)
             && stored.batch.is_some()
         {
@@ -2438,7 +2446,7 @@ impl Catalog {
         if self.mode == QueryMode::Execute
             && let Some(k @ 0..=MAX_TOP_N) = prefix
             && !q.order.is_empty()
-            && let Some(Relation::Table(name)) = Query::direct_scan(&mut q.terms)
+            && let Some(name) = Query::direct_table(&mut q.terms)
             && let Some(stored) = self.tables.get(name)
         {
             let table = stored.scan_table(false)?;

@@ -581,6 +581,29 @@ fn regex_lists_and_prepared_type_lists_share_a_type() {
 }
 
 #[test]
+fn compact_table_shadowing_prepared_view_supports_bounded_pages() {
+    let mut db = Session::default();
+    db.execute(
+        "create table src as select i from range(500001) t(i);
+         create table pg_prepared_statements as select concat('old', i) as v from src;
+         insert into pg_prepared_statements select concat('new', i) from src",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select * from pg_prepared_statements limit 2 offset 500000")
+            .unwrap()
+            .rows,
+        [vec![Text("old500000".into())], vec![Text("new0".into())]]
+    );
+    assert!(
+        db.execute_one("select * from pg_catalog.pg_prepared_statements limit 1")
+            .unwrap()
+            .rows
+            .is_empty()
+    );
+}
+
+#[test]
 fn qualified_view_remains_available_when_shadowed() {
     let mut db = Session::default();
     db.execute(
