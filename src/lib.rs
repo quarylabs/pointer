@@ -170,11 +170,11 @@ impl Parser {
             self.case_expr(depth + 1)?
         } else if matches!(self.tokens.as_slice().get(1), Some(Token::LParen))
             && let Token::Word(w) = self.peek()
-            && w.quote_style.is_none()
-            && matches!(
-                w.value.to_ascii_lowercase().as_str(),
-                "if" | "ifnull" | "coalesce" | "nullif"
-            )
+            && match w.value.to_ascii_lowercase().as_str() {
+                "if" | "ifnull" | "nullif" => true,
+                "coalesce" => w.quote_style.is_none(),
+                _ => false,
+            }
         {
             self.conditional_call(depth + 1)?
         } else if self.function("concat") {
