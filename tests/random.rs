@@ -215,6 +215,31 @@ fn exists_prunes_aggregate_streams_before_reserving_draws() {
 }
 
 #[test]
+fn qualify_rejects_volatile_correlated_aliases_before_side_effects() {
+    let mut db = Session::default();
+    for inner in [
+        "select 1 where i=0 and setseed(0.1) is null",
+        "select 1 where i=0 and random()>0",
+        "select random() where i=0",
+        "select 1 where exists(select 1 where i=0 and random()>0)",
+    ] {
+        db.execute_one("select setseed(0.42)").unwrap();
+        let sql = format!(
+            "select exists({inner}) e,row_number() over(order by i) r
+            from range(2) t(i) qualify not e"
+        );
+        assert_eq!(
+            db.execute_one(&sql).unwrap_err(),
+            "alias e has side effects"
+        );
+        assert_eq!(
+            db.execute_one("select random()").unwrap().rows,
+            [[Real(0.747204143391125)]]
+        );
+    }
+}
+
+#[test]
 fn correlated_exists_reserves_only_live_predicate_streams() {
     let mut db = Session::default();
     for (condition, next) in [

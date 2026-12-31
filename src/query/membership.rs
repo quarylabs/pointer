@@ -1045,20 +1045,34 @@ impl Probe {
             }
             probe.scalar_type = Some(ty);
         }
-        // Bind all references, but reserve streams only for live expressions.
-        if probe.limit != 0 {
-            if let Some(filter) = &probe.filter {
+        Ok(probe)
+    }
+
+    fn projected_expressions(&self) -> impl Iterator<Item = &Expr> {
+        self.projection
+            .iter()
+            .chain(self.aggregate.iter().map(|agg| &agg.arg))
+    }
+
+    pub(crate) fn is_volatile(&self) -> bool {
+        self.filter
+            .iter()
+            .chain(self.projected_expressions())
+            .any(Expr::is_volatile)
+    }
+
+    // Check volatility across the whole probe, but reserve streams only
+    // for expressions that survive binding and projection pruning.
+    pub(crate) fn initialize_random(&self) {
+        if self.limit != 0 {
+            if let Some(filter) = &self.filter {
                 filter.initialize_random();
             }
-            if !probe.skip_projection {
-                if let Some(agg) = &probe.aggregate {
-                    agg.arg.initialize_random();
-                } else {
-                    probe.projection[0].initialize_random();
-                }
+            if !self.skip_projection {
+                self.projected_expressions()
+                    .for_each(Expr::initialize_random);
             }
         }
-        Ok(probe)
     }
 
     pub(crate) fn ty(&self) -> Type {
@@ -1080,12 +1094,7 @@ impl Probe {
         }
         let projection_required =
             self.scalar_type.is_some() || matches!(check.usage, SlotUsage::Bound);
-        (!projection_required
-            || self
-                .projection
-                .iter()
-                .chain(self.aggregate.iter().map(|agg| &agg.arg))
-                .all(|x| x.slots_match(inner)))
+        (!projection_required || self.projected_expressions().all(|x| x.slots_match(inner)))
             && self.filter.as_ref().is_none_or(|x| x.slots_match(inner))
     }
 
@@ -1114,6 +1123,7 @@ impl Probe {
     }
 
     fn materialize(&self, rows: &[crate::Row]) -> Result<Prepared> {
+        self.initialize_random();
         let mut aggregate = self.reduction();
         let mut count: usize = 0;
         let mut value = Value::Null;
