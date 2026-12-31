@@ -70,6 +70,17 @@ fn null_blob_comparisons_distinguish_constants_from_scanned_rows() {
 }
 
 #[test]
+fn byte_length_sort_key_is_computed_but_not_returned() {
+    let result = Session::default()
+        .execute_one("select b from (values (blob 'ab'),(blob 'a')) t(b) order by octet_length(b)")
+        .unwrap();
+    assert_eq!(
+        result.rows,
+        [vec![Blob((*b"a").into())], vec![Blob((*b"ab").into())]]
+    );
+}
+
+#[test]
 fn folded_null_blob_operands_do_not_reserve_random_streams() {
     for expr in [
         "null::blob = random()::varchar",
