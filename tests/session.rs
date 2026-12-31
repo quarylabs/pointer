@@ -29,6 +29,26 @@ fn repeated_random_order_reuses_the_last_matching_projection() {
 }
 
 #[test]
+fn distinct_on_reuses_the_projected_random_stream() {
+    let batch = Session::default()
+        .execute(
+            "set threads=1; select setseed(0.42);
+         select distinct on (random()) random() as x from range(3) order by random();
+         select random()",
+        )
+        .unwrap();
+    assert_eq!(
+        batch[2].rows,
+        [
+            vec![Real(0.6039073183711521)],
+            vec![Real(0.6736244023239688)],
+            vec![Real(0.747204143391125)],
+        ]
+    );
+    assert_eq!(batch[3].rows, [vec![Real(0.44176862017860546)]]);
+}
+
+#[test]
 fn scalar_sort_keys_reserve_their_random_stream() {
     let mut db = Session::default();
     let batch = db

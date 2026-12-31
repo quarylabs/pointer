@@ -2713,8 +2713,12 @@ impl Catalog {
                     return Err(format!("ambiguous DISTINCT ON column {name}"));
                 }
                 i
+            } else if matches!(key, Expr::Random(_))
+                && let Some(i) = exprs.iter().rposition(|x| matches!(x, Expr::Random(_)))
+            {
+                i
             } else {
-                key.bind(&names, &columns)?;
+                key.bind_scope(&names, &mut [], 0, columns.len(), &columns)?;
                 types.push(key.ty(&columns));
                 exprs.push(key);
                 exprs.len() - 1
