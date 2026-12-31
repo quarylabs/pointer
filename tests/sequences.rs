@@ -767,6 +767,21 @@ fn separate_nextvals_are_projected_by_column_and_sorted_once() {
 }
 
 #[test]
+fn near_cap_union_runs_where_and_qualify_on_each_vector() {
+    let mut s = Session::default();
+    s.execute("create sequence s").unwrap();
+    let result = s
+        .execute_one(
+            "select i,i from range(997952) t(i) union all
+         select nextval('s'),row_number() over() r from range(2049)
+         where nextval('s')>0 qualify currval('s')>2048 offset 997952",
+        )
+        .unwrap();
+    assert_eq!(result.rows, [vec![BigInt(2050), BigInt(2049)]]);
+    scalar(&mut s, "select currval('s')", 2050);
+}
+
+#[test]
 fn oversized_window_branch_rejects_before_sequence_projection() {
     let mut s = Session::default();
     s.execute("create sequence s").unwrap();

@@ -3116,24 +3116,28 @@ impl Catalog {
             Ok(())
         };
         if !windows.is_empty() {
-            // Buffer a potentially oversized branch until WHERE and QUALIFY establish
-            // its full size, before any sequence projection can run.
+            // A potentially oversized UNION branch must finish filtering before projection.
+            // Keep WHERE and QUALIFY together on each streaming vector.
             let unordered = sequences && windows.iter().all(|(_, window)| window.keys.is_empty());
-            let buffer = unordered && check_union_size(prior_rows, rows.len()).is_err();
+            let mut remaining = rows.len();
             let ranks: Vec<_> = windows
                 .iter()
                 .map(|(i, _)| *i)
                 .filter(|i| *i < exprs.len())
                 .collect();
             let mut ranked = 0;
-            let mut batches = branches()
+            let batches = branches()
                 .flat_map(|branch| branch.chunks(VECTOR_SIZE))
                 .take_while(|_| unordered)
-                .chain((!unordered).then_some(rows.as_ref()))
-                .peekable();
-            let mut selected = Vec::new();
-            let mut ends = Vec::new();
-            while let Some(batch) = batches.next() {
+                .chain((!unordered).then_some(rows.as_ref()));
+            let mut pending = Vec::new();
+            let mut survivors = 0;
+            for batch in batches {
+                let buffer =
+                    unordered && check_union_size(prior_rows, survivors + remaining).is_err();
+                remaining -= batch.len();
+                let mut selected = Vec::new();
+                let mut ends = Vec::new();
                 for row in batch {
                     if let Some(x) = &filter
                         && !x.matches_filter(row, true)?
@@ -3141,12 +3145,6 @@ impl Catalog {
                         continue;
                     }
                     selected.push(row);
-                }
-                if unordered {
-                    ends.push(selected.len());
-                    if buffer && batches.peek().is_some() {
-                        continue;
-                    }
                 }
                 let mut values = Vec::new();
                 if qualify.is_some() || sequences {
@@ -3161,7 +3159,7 @@ impl Catalog {
                     window.apply(&selected, &mut values, *slot, &columns, ranked)?;
                 }
                 ranked += selected.len();
-                if sequences && !unordered {
+                if sequences && !buffer {
                     ends.extend(
                         (0..selected.len())
                             .step_by(VECTOR_SIZE)
@@ -3178,13 +3176,38 @@ impl Catalog {
                         &mut ends,
                     )?;
                 }
-                check_union_size(prior_rows, out.rows.len() + values.len())?;
+                survivors += values.len();
+                check_union_size(prior_rows, survivors)?;
+                if buffer {
+                    if !selected.is_empty() {
+                        let mut kept = Vec::with_capacity(selected.len() * ranks.len());
+                        for row in values {
+                            kept.extend(ranks.iter().map(|&slot| row[slot].clone()));
+                        }
+                        pending.push((selected, kept));
+                    }
+                    if check_union_size(prior_rows, survivors + remaining).is_ok() {
+                        for (input, kept) in pending.drain(..) {
+                            let start = out.rows.len();
+                            project_vector(&input, &mut out.rows)?;
+                            for (row, saved) in out.rows[start..]
+                                .iter_mut()
+                                .zip(kept.chunks(ranks.len().max(1)))
+                            {
+                                for (&slot, rank) in ranks.iter().zip(saved) {
+                                    row[slot] = rank.clone();
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
                 if !sequences {
                     out.rows = values;
                     break;
                 }
                 let mut start = 0;
-                for end in ends.drain(..) {
+                for end in ends {
                     if start == end {
                         continue;
                     }
@@ -3204,7 +3227,6 @@ impl Catalog {
                         return Ok(Table { types, data: out });
                     }
                 }
-                selected.clear();
             }
             return Ok(Table { types, data: out });
         }
