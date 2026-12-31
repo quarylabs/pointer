@@ -3217,6 +3217,9 @@ impl Catalog {
             Ok(())
         };
         if !windows.is_empty() {
+            // A single global sort determines the input order for QUALIFY and projection.
+            let ordered = matches!(windows.as_slice(), [(_, w)] if w.globally_ordered());
+            let deferred_projection = sequences || (ordered && exprs.iter().any(Expr::is_volatile));
             // A potentially oversized UNION branch must finish filtering before projection.
             // Keep WHERE and QUALIFY together on each streaming vector.
             let unordered = sequences && windows.iter().all(|(_, window)| window.keys.is_empty());
@@ -3248,7 +3251,7 @@ impl Catalog {
                     selected.push(row);
                 }
                 let mut values = Vec::new();
-                if qualify.is_some() || sequences {
+                if qualify.is_some() || deferred_projection {
                     values.resize_with(selected.len(), || vec![Value::Null; exprs.len() + hidden]);
                 } else {
                     check_union_size(prior_rows, selected.len())?;
@@ -3257,10 +3260,10 @@ impl Catalog {
                     }
                 }
                 for (slot, window) in &windows {
-                    window.apply(&selected, &mut values, *slot, &columns, ranked)?;
+                    window.apply(&mut selected, &mut values, *slot, &columns, ranked, ordered)?;
                 }
                 ranked += selected.len();
-                if sequences && !buffer {
+                if deferred_projection && !buffer {
                     ends.extend(
                         (0..selected.len())
                             .step_by(VECTOR_SIZE)
@@ -3273,7 +3276,7 @@ impl Catalog {
                         &mut values,
                         &exprs,
                         &ranks,
-                        (!sequences).then_some(project),
+                        (!deferred_projection).then_some(project),
                         &mut ends,
                     )?;
                 }
@@ -3303,7 +3306,7 @@ impl Catalog {
                     }
                     continue;
                 }
-                if !sequences {
+                if !deferred_projection {
                     out.rows = values;
                     break;
                 }
@@ -3324,7 +3327,7 @@ impl Catalog {
                         }
                     }
                     start = end;
-                    if out.rows.len() >= page_end()? {
+                    if sequences && out.rows.len() >= page_end()? {
                         return Ok(Table { types, data: out });
                     }
                 }

@@ -316,13 +316,18 @@ impl WindowKey {
 }
 
 impl Window {
+    pub(super) fn globally_ordered(&self) -> bool {
+        self.partition_len == 0 && !self.keys.is_empty()
+    }
+
     pub(super) fn apply(
         &self,
-        rows: &[&Row],
+        rows: &mut [&Row],
         output: &mut [Row],
         slot: usize,
         columns: &[super::Type],
         ranked: usize,
+        emit_order: bool,
     ) -> Result<()> {
         if self.keys.is_empty() {
             for (i, row) in output.iter_mut().enumerate() {
@@ -347,7 +352,7 @@ impl Window {
                 values
                     .try_reserve_exact(rows.len())
                     .map_err(|_| "not enough memory for window keys")?;
-                for row in rows {
+                for row in rows.iter() {
                     values.push(key.column.eval(row)?);
                 }
                 WindowKey::Computed(values)
@@ -400,6 +405,20 @@ impl Window {
             };
             output[index][slot] =
                 Value::Int(number.try_into().map_err(|_| "window rank overflow")?);
+        }
+        if emit_order {
+            // Follow each permutation cycle once without copying the ranked batch.
+            for start in 0..indices.len() {
+                let mut i = start;
+                while indices[i] != start {
+                    let next = indices[i];
+                    rows.swap(i, next);
+                    output.swap(i, next);
+                    indices[i] = i;
+                    i = next;
+                }
+                indices[i] = i;
+            }
         }
         Ok(())
     }

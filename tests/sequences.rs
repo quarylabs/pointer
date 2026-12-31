@@ -1025,6 +1025,37 @@ fn sequence_cte_respects_seeded_filter_boundaries() {
 }
 
 #[test]
+fn outer_limit_bounds_filtered_sequence_cte_projection() {
+    use pointer::Value::Real;
+    for (consumer, page, next) in [
+        ("*", "limit 1", 2),
+        ("*", "limit 1 offset 0", 2),
+        ("distinct *", "limit 1", 4),
+    ] {
+        let mut s = Session::default();
+        s.execute("set threads=1; select setseed(-0.7); create sequence s")
+            .unwrap();
+        let rows = s
+            .execute_one(&format!(
+                "with x as (select nextval('s') a, random() b from range(3))
+                 select {consumer} from x where random()>0 {page}"
+            ))
+            .unwrap()
+            .rows;
+        assert_eq!(
+            rows,
+            [vec![BigInt(1), Real(0.9107525869365474)]],
+            "{consumer} {page}"
+        );
+        assert_eq!(
+            s.execute_one("select nextval('s'), random()").unwrap().rows,
+            [vec![BigInt(next), Real(0.7634862541752614)]],
+            "{consumer} {page}"
+        );
+    }
+}
+
+#[test]
 fn sequence_filter_does_not_change_window_or_aggregate_inputs() {
     for (expr, expected) in [
         ("row_number() over()", vec![vec![pointer::Value::Int(3)]]),
@@ -1111,4 +1142,125 @@ fn inline_sequence_filter_keeps_ranks_and_skips_discarded_draws() {
         );
         scalar(&mut s, "select nextval('s')", 2);
     }
+}
+
+#[test]
+fn global_cte_filters_after_aggregation_before_sequence_projection() {
+    for (hint, predicate, expected, next) in [
+        ("", "random()>0.2", vec![], 4),
+        ("not materialized", "random()>0.2", vec![], 4),
+        ("materialized", "random()>0.2", vec![], 5),
+        (
+            "",
+            "random()>0",
+            vec![vec![pointer::Value::HugeInt(6), BigInt(4), BigInt(3)]],
+            5,
+        ),
+    ] {
+        let mut s = Session::default();
+        s.execute("set threads=1; select setseed(-0.7); create sequence s")
+            .unwrap();
+        let result = s
+            .execute_one(&format!(
+                "with x as {hint} (select sum(nextval('s')) total, nextval('s') a, count(*) c
+             from range(3)) select total, a, c from x where {predicate}"
+            ))
+            .unwrap();
+        assert_eq!(result.rows, expected, "{hint} {predicate}");
+        scalar(&mut s, "select nextval('s')", next);
+    }
+}
+
+#[test]
+fn global_cte_preserves_seeded_projection_stream_on_rejected_row() {
+    let mut s = Session::default();
+    s.execute("set threads=1; select setseed(-0.7); create sequence s")
+        .unwrap();
+    let rows = s.execute_one(
+        "with x as (select nextval('s') a, random() b, count(*) c from range(3) t(i) where i>=0)
+         select * from x where random()>0.2"
+    ).unwrap().rows;
+    assert!(rows.is_empty());
+    assert_eq!(
+        s.execute_one("select nextval('s'), random()").unwrap().rows,
+        [vec![BigInt(1), pointer::Value::Real(0.7634862541752614)]]
+    );
+}
+
+#[test]
+fn ordered_cte_filters_after_ranking_but_before_inline_draws() {
+    use pointer::Value::{Int, Real};
+    for hint in ["", "not materialized", "materialized"] {
+        let materialized = hint == "materialized";
+        let draw = if materialized { 3 } else { 1 };
+        let random = if materialized {
+            0.9892476208822552
+        } else {
+            0.9107525869365474
+        };
+        for (expr, value, next, stream) in [
+            ("nextval('s')", BigInt(draw), draw + 1, 0.9107525869365474),
+            ("1::bigint", BigInt(1), 1, 0.9107525869365474),
+            ("random()", Real(random), 1, 0.7634862541752614),
+        ] {
+            let mut s = Session::default();
+            s.execute("set threads=1; select setseed(-0.7); create sequence s")
+                .unwrap();
+            let sql = format!(
+                "with x as {hint} (select {expr} a,row_number() over(order by i desc) r
+                 from range(3) t(i)) select * from x where random()>0.2"
+            );
+            assert_eq!(
+                s.execute_one(&sql).unwrap().rows,
+                [vec![value, Int(3)]],
+                "{sql}"
+            );
+            assert_eq!(
+                s.execute_one("select nextval('s'),random()").unwrap().rows,
+                [vec![BigInt(next), Real(stream)]],
+                "{sql}"
+            );
+        }
+    }
+}
+
+#[test]
+fn ordered_window_keeps_source_rows_aligned_through_qualify_and_outer_sort() {
+    use pointer::Value::Int;
+    let mut s = Session::default();
+    s.execute("create sequence s").unwrap();
+    let result = s
+        .execute_one(
+            "select i,nextval('s'),row_number() over(order by i desc) r
+         from range(4) t(i) qualify r>2 order by i",
+        )
+        .unwrap();
+    assert_eq!(
+        result.rows,
+        [
+            vec![BigInt(0), BigInt(2), Int(4)],
+            vec![BigInt(1), BigInt(1), Int(3)],
+        ]
+    );
+    scalar(&mut s, "select nextval('s')", 3);
+}
+
+#[test]
+fn ordered_rank_keeps_peers_and_stable_ties_across_permutation_cycles() {
+    use pointer::Value::Int;
+    let mut s = Session::default();
+    let result = s
+        .execute_one("select i,rank() over(order by i%2 desc) r from range(6) t(i)")
+        .unwrap();
+    assert_eq!(
+        result.rows,
+        [
+            vec![BigInt(1), Int(1)],
+            vec![BigInt(3), Int(1)],
+            vec![BigInt(5), Int(1)],
+            vec![BigInt(0), Int(4)],
+            vec![BigInt(2), Int(4)],
+            vec![BigInt(4), Int(4)],
+        ]
+    );
 }
