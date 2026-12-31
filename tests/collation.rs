@@ -364,3 +364,24 @@ fn repeated_using_keys_sort_by_the_merged_value() {
             .is_err()
     );
 }
+
+#[test]
+fn collated_sort_prefers_last_explicit_alias_over_using_key() {
+    let mut db = Session::default();
+    db.execute("CREATE TABLE t(k VARCHAR, x VARCHAR); INSERT INTO t VALUES ('a','2'),('b','3'),('c','1');
+                CREATE TABLE u(k VARCHAR, y VARCHAR); INSERT INTO u VALUES ('a','3'),('b','1'),('c','2')").unwrap();
+    assert_eq!(
+        rows(
+            &mut db,
+            "SELECT x AS k, y AS k FROM t JOIN u USING(k) ORDER BY k COLLATE nocase"
+        ),
+        [["3", "1"], ["1", "2"], ["2", "3"]]
+    );
+    assert_eq!(
+        rows(
+            &mut db,
+            "SELECT x AS k, u.k FROM t JOIN u USING(k) ORDER BY k COLLATE nocase"
+        ),
+        [["1", "c"], ["2", "a"], ["3", "b"]]
+    );
+}
