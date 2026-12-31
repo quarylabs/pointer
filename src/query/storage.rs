@@ -9,6 +9,8 @@ use std::sync::{Arc, Mutex};
 struct Snapshot {
     file: File,
     threads: i32,
+    transaction_mode: crate::transaction::Mode,
+    immediate_override: Option<crate::transaction::Mode>,
     csv: Option<Arc<crate::CsvReader>>,
 }
 
@@ -302,6 +304,8 @@ impl Session {
             file,
             threads,
             csv: catalog.csv,
+            transaction_mode: catalog.transaction_mode,
+            immediate_override: self.immediate_override,
         })
     }
 }
@@ -311,7 +315,10 @@ impl Snapshot {
         self.file.rewind().map_err(storage_error)?;
         let mut reader = BufReader::new(&self.file);
         let tables: usize = rmp_serde::from_read(&mut reader).map_err(storage_error)?;
-        let mut catalog = Catalog::default();
+        let mut catalog = Catalog {
+            transaction_mode: self.transaction_mode,
+            ..Catalog::default()
+        };
         catalog
             .threads
             .set(Some(Expr::Literal(Value::Int(self.threads))))?;
@@ -350,6 +357,7 @@ impl Snapshot {
             variables: Default::default(),
             prepared: Default::default(),
             default_null_order: Default::default(),
+            immediate_override: self.immediate_override,
             random: Default::default(),
             committed: Arc::new(Mutex::new(catalog)),
             transaction: None,

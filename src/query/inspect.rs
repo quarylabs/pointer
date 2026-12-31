@@ -222,6 +222,7 @@ impl Expr {
                 x.default_sql()?,
                 if *not { "NOT " } else { "" }
             ),
+            Self::ImmediateMode(_) => "current_setting('immediate_transaction_mode')".into(),
             Self::Threads(_) => "current_setting('threads')".into(),
             Self::Variable { slot, .. } => {
                 let (_, value) = slot.get().ok_or("invalid column default")?;

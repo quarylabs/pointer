@@ -2,6 +2,43 @@ use super::variables::{Action, Lookups};
 use super::{Catalog, Output, Parser, Result, Session};
 use std::sync::Arc;
 
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) enum Mode {
+    #[default]
+    Deferred,
+    Immediate,
+    Null,
+}
+
+impl Mode {
+    pub(super) fn parse(mut expr: super::Expr) -> Result<Self> {
+        use super::Value;
+        let enabled = match expr.eval_constant()? {
+            Value::Null => return Ok(Self::Null),
+            Value::Bool(b) => b,
+            Value::Text(s) => match s.to_ascii_lowercase().as_str() {
+                "true" | "t" | "yes" | "y" | "on" | "1" => true,
+                "false" | "f" | "no" | "n" | "off" | "0" => false,
+                _ => return Err("expected boolean for immediate_transaction_mode".into()),
+            },
+            value => value.real()? != 0.0,
+        };
+        Ok(if enabled {
+            Self::Immediate
+        } else {
+            Self::Deferred
+        })
+    }
+
+    pub(super) fn value(self) -> super::Value {
+        match self {
+            Self::Null => super::Value::Null,
+            Self::Deferred => super::Value::Bool(false),
+            Self::Immediate => super::Value::Bool(true),
+        }
+    }
+}
+
 pub(super) enum Command {
     BindDivision(Vec<super::Token>),
     BindError(&'static str),
@@ -12,7 +49,7 @@ pub(super) enum Command {
     Rollback,
     Sql(
         Box<Action>,
-        Option<Arc<std::sync::OnceLock<i32>>>,
+        super::variables::CurrentSettings,
         Option<Arc<std::sync::OnceLock<super::query::NullOrder>>>,
         Lookups,
     ),
@@ -67,7 +104,7 @@ impl Parser {
     pub(super) fn sql_command(&mut self) -> Result<Command> {
         Ok(Command::Sql(
             Box::new(self.action()?),
-            self.current_threads.take(),
+            std::mem::take(&mut self.settings),
             self.current_null_order.take(),
             std::mem::take(&mut self.lookups),
         ))
@@ -137,6 +174,7 @@ impl Session {
             global_integer_division: self.global_integer_division.clone(),
             integer_division: None,
             temporary_owner: false,
+            immediate_override: None,
             transaction: None,
             variables: Default::default(),
             prepared: Default::default(),
@@ -204,7 +242,13 @@ impl Session {
                     self.abort();
                     return Err("transaction already active".into());
                 }
-                self.transaction = Some(Transaction::default());
+                let catalog = self.committed.lock().unwrap();
+                let mode = self.immediate_override.unwrap_or(catalog.transaction_mode);
+                self.transaction = Some(Transaction {
+                    snapshot: matches!(mode, Mode::Immediate)
+                        .then(|| Snapshot::new(catalog.clone())),
+                    aborted: false,
+                });
             }
             Command::Commit | Command::Rollback => {
                 let tx = self.transaction.take().ok_or("no active transaction")?;
@@ -218,7 +262,7 @@ impl Session {
                     tx.publish(&mut self.committed.lock().unwrap())?;
                 }
             }
-            Command::Sql(action, current_threads, current_null_order, lookups) => {
+            Command::Sql(action, settings, current_null_order, lookups) => {
                 if self.transaction.as_ref().is_some_and(|tx| tx.aborted) {
                     return Err("transaction is aborted".into());
                 }
@@ -226,9 +270,7 @@ impl Session {
                 if let Some(value) = current_null_order {
                     value.get_or_init(|| self.default_null_order);
                 }
-                if let Some(value) = current_threads {
-                    value.get_or_init(|| self.committed.lock().unwrap().threads.count());
-                }
+                settings.resolve(self);
                 return self
                     .execute_action(*action, lookups)
                     .inspect_err(|_| self.abort());

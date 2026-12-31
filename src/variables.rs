@@ -1,10 +1,33 @@
 use super::{
     Expr, Output, Parser, Result, Session, Token, Type, Value,
     query::{NullOrder, Query, Statement},
+    transaction::Mode,
 };
 use std::sync::{Arc, OnceLock};
 
+#[derive(Default)]
+pub(super) struct CurrentSettings {
+    pub(super) threads: Option<Arc<OnceLock<i32>>>,
+    pub(super) immediate: Option<Arc<OnceLock<Mode>>>,
+}
+
+impl CurrentSettings {
+    pub(super) fn resolve(self, session: &Session) {
+        if let Some(value) = self.threads {
+            value.get_or_init(|| session.committed.lock().unwrap().threads.count());
+        }
+        if let Some(value) = self.immediate {
+            value.get_or_init(|| {
+                session
+                    .immediate_override
+                    .unwrap_or_else(|| session.committed.lock().unwrap().transaction_mode)
+            });
+        }
+    }
+}
+
 pub(super) enum Action {
+    ImmediateMode { session: bool, value: Option<Expr> },
     Statement(Statement),
     NullOrder(NullOrder),
     IntegerDivision(Scope, Option<Expr>),
@@ -19,7 +42,9 @@ impl Action {
             Self::Statement(Statement::Read(query)) | Self::SetQuery(_, query) => {
                 query.needs_snapshot()
             }
-            Self::IntegerDivision(_, value) | Self::Statement(Statement::Threads(value)) => {
+            Self::ImmediateMode { value, .. }
+            | Self::IntegerDivision(_, value)
+            | Self::Statement(Statement::Threads(value)) => {
                 value.as_ref().is_some_and(Expr::needs_snapshot)
             }
             Self::Statement(_) => true,
@@ -158,11 +183,12 @@ impl Parser {
         let session = !pragma && !global && self.keyword("session");
         let name = self.ident()?;
         let null_order = matches!(name.as_str(), "default_null_order" | "null_order");
+        let immediate = name == "immediate_transaction_mode";
         if null_order {
             if global {
                 return Err("global null order is not supported".into());
             }
-        } else if name != "integer_division" {
+        } else if !immediate && name != "integer_division" {
             super::threads::check_name(&name)?;
             if session {
                 return Err("threads is a global setting".into());
@@ -201,9 +227,14 @@ impl Parser {
         }
         let value = if default {
             None
+        } else if immediate && let Some(text) = self.setting_text() {
+            Some(Expr::Literal(Value::Text(text)))
         } else {
             Some(self.expr(0, 0)?)
         };
+        if immediate {
+            return Ok(Action::ImmediateMode { session, value });
+        }
         Ok(Action::Statement(Statement::Threads(value)))
     }
 
@@ -279,6 +310,15 @@ impl Session {
     pub(super) fn execute_action(&mut self, action: Action, lookups: Lookups) -> Result<Output> {
         self.resolve_variables(lookups)?;
         match action {
+            Action::ImmediateMode { session, value } => {
+                let mode = value.map(Mode::parse).transpose()?;
+                if session {
+                    self.immediate_override = mode;
+                } else {
+                    // Like other settings this is not rolled back with table edits.
+                    self.committed.lock().unwrap().transaction_mode = mode.unwrap_or_default();
+                }
+            }
             Action::IntegerDivision(scope, mut value) => {
                 let mode = value
                     .as_mut()

@@ -33,6 +33,7 @@ pub struct Output {
 
 #[derive(Default)]
 pub struct Session {
+    immediate_override: Option<transaction::Mode>,
     global_integer_division: Arc<Mutex<variables::DivisionMode>>,
     integer_division: Option<variables::DivisionMode>,
     random: random::Connection,
@@ -64,6 +65,7 @@ impl Session {
 
 #[derive(Clone, Default)]
 struct Catalog {
+    transaction_mode: transaction::Mode,
     csv: Option<Arc<CsvReader>>,
     checkpoint: Option<Arc<Mutex<std::fs::File>>>,
     schema_only: bool,
@@ -84,7 +86,7 @@ struct Parser {
     prepared_division: Option<bool>,
     qualify_windows: Option<Vec<query::Window>>,
     parameters: Option<prepared::Parameters>,
-    current_threads: Option<Arc<OnceLock<i32>>>,
+    settings: variables::CurrentSettings,
     tokens: std::vec::IntoIter<Token>,
 }
 impl Parser {
@@ -188,14 +190,16 @@ impl Parser {
                 return Err("expected setting name".into());
             };
             self.expect(Token::RParen)?;
-            if name.eq_ignore_ascii_case("integer_division") {
+            if name.eq_ignore_ascii_case("immediate_transaction_mode") {
+                Expr::ImmediateMode(self.settings.immediate.get_or_insert_default().clone())
+            } else if name.eq_ignore_ascii_case("integer_division") {
                 Expr::Variable {
                     slot: self.lookups.division_slot(),
                     catalog_function: true,
                 }
             } else {
                 threads::check_name(&name)?;
-                Expr::Threads(self.current_threads.get_or_insert_default().clone())
+                Expr::Threads(self.settings.threads.get_or_insert_default().clone())
             }
         } else if self.function("fdiv") {
             let x = self.expr(0, depth + 1)?;
@@ -386,6 +390,7 @@ enum Expr {
         slot: prepared::Slot,
         catalog_function: bool,
     },
+    ImmediateMode(Arc<OnceLock<transaction::Mode>>),
     Threads(Arc<OnceLock<i32>>),
     Column(Option<String>, String),
     Slot(usize),
@@ -490,9 +495,11 @@ impl Expr {
             Self::Coalesce(args, _) => args.iter().all(|x| x.all_nodes(check)),
             Self::Concat(args) | Self::Like(_, args) => args.iter().all(|arg| arg.all_nodes(check)),
             Self::Regex(call) => call.args.iter().all(|arg| arg.all_nodes(check)),
-            Self::Variable { .. } | Self::Parameter(_) | Self::Literal(_) | Self::Threads(_) => {
-                true
-            }
+            Self::Variable { .. }
+            | Self::Parameter(_)
+            | Self::Literal(_)
+            | Self::Threads(_)
+            | Self::ImmediateMode(_) => true,
             Self::Column(..) | Self::Slot(_) | Self::Random(_) | Self::Scalar(_) => true,
             Self::SetSeed(_, seed) => seed.all_nodes(check),
             Self::Floor(x)
@@ -683,7 +690,7 @@ impl Expr {
                     .expect("materialized subquery")
                     .0
             }
-            Self::In(_) | Self::Like(..) => Type::Bool,
+            Self::ImmediateMode(_) | Self::In(_) | Self::Like(..) => Type::Bool,
             Self::Concat(_) => Type::Text,
             Self::Between(_) | Self::Not(_) | Self::IsNull(..) | Self::And(..) | Self::Or(..) => {
                 Type::Bool
@@ -863,6 +870,7 @@ impl Expr {
                 Ok(slot.get().expect("parameter bound").1.clone())
             }
             Self::Literal(v) => Ok(v.clone()),
+            Self::ImmediateMode(mode) => Ok(mode.get().expect("statement initialized").value()),
             Self::Threads(n) => Ok(Value::Int(*n.get().expect("statement initialized"))),
             Self::Neg(x) => x.eval(row)?.unary(false),
             Self::Regex(call) => call.eval(row),
