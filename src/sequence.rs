@@ -61,6 +61,7 @@ impl Sequence {
 
 pub(super) struct Call {
     name: String,
+    name_sql: String,
     function: &'static str,
     entry: OnceLock<Entry>,
 }
@@ -173,6 +174,8 @@ impl Parser {
         };
         let call = Arc::new(Call {
             name,
+            // ORDER BY matches the original argument, not the resolved catalog name.
+            name_sql: name_expr.default_sql()?,
             function,
             entry: OnceLock::new(),
         });
@@ -343,6 +346,13 @@ pub(super) fn publish(base: &Registry, working: Registry, next: &mut Registry) -
 }
 
 impl Expr {
+    pub(super) fn nextval_key(&self) -> Option<&str> {
+        match self {
+            Self::Sequence(call, _) if call.function == "nextval" => Some(&call.name_sql),
+            _ => None,
+        }
+    }
+
     pub(super) fn has_sequence(&self) -> bool {
         self.any_sequence(&|_| true)
     }

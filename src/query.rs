@@ -1476,8 +1476,18 @@ impl Parser {
                                 .ok_or("expected nonnegative ORDER BY position")?,
                         ),
                         expr => {
-                            sort_exprs.push(expr);
-                            SortColumn::Expression(sort_exprs.len() - 1)
+                            if let Some(key) = expr.nextval_key()
+                                && let [Term::Select { items, .. }] = terms.as_slice()
+                                && let Some(i) = items.iter().rposition(|item| {
+                                    matches!(item, Item::Expression(x, _) if x.nextval_key() == Some(key))
+                                })
+                                && !items[..i].iter().any(|item| matches!(item, Item::Star | Item::QualifiedStar(_)))
+                            {
+                                SortColumn::Position(i + 1)
+                            } else {
+                                sort_exprs.push(expr);
+                                SortColumn::Expression(sort_exprs.len() - 1)
+                            }
                         }
                     }
                 };
@@ -2852,10 +2862,14 @@ impl Catalog {
             }
             let scope = [columns.as_slice(), &types].concat();
             for expr in sort_exprs.iter_mut() {
-                // DuckDB reuses the last identical projection, not a new RNG stream.
-                if matches!(expr, Expr::Random(_))
-                    && let Some(slot) = exprs.iter().rposition(|x| matches!(x, Expr::Random(_)))
-                {
+                // A wildcard can hide the matching projection's ordinal until binding.
+                let projected = if matches!(expr, Expr::Random(_)) {
+                    exprs.iter().rposition(|x| matches!(x, Expr::Random(_)))
+                } else {
+                    expr.nextval_key()
+                        .and_then(|key| exprs.iter().rposition(|x| x.nextval_key() == Some(key)))
+                };
+                if let Some(slot) = projected {
                     *expr = Expr::Slot(columns.len() + slot);
                 } else {
                     expr.bind_scope(&names, &mut aliases, 0, columns.len(), &scope)?;
