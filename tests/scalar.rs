@@ -949,6 +949,9 @@ fn first_rank_keeps_constant_siblings_live() {
 #[test]
 fn coalesce_respects_negation_and_conditional_fallback_widths() {
     let mut db = Session::default();
+    let sql = "select coalesce(-(-((-128)::tinyint) * (-256)::smallint),
+                               (select 32767::smallint + 1))";
+    assert_eq!(db.execute_one(sql).unwrap_err(), "integer overflow");
     for fallback in [
         "(select -(-2147483648)::int)",
         "-(-2147483648)::int",
