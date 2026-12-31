@@ -34,6 +34,10 @@ override the setting per key. This also applies to window ORDER BY.
 Pointer has only a session default, so unlike DuckDB, unqualified assignments
 and resets affect the same setting as SET SESSION and RESET SESSION.
 Quote "all" to sort by a column of that name.
+Single, ungrouped SELECTs without aggregates or windows also accept scalar
+sort expressions such as `ORDER BY CAST(a AS INTEGER)`. Inside expressions,
+input columns take precedence over SELECT aliases. Bare names still refer to
+output columns. Computed keys are not output columns or ordinal targets.
 After sorting the combined result, OFFSET skips rows and LIMIT caps the
 remaining rows. Both accept nonnegative integers, alone or in either order.
 
@@ -47,6 +51,13 @@ Each iteration reads the preceding iteration's rows and casts its output to the
 anchor types. The result must finish within 10,000 steps and one million rows;
 an outer LIMIT does not stop recursion early. No recursive UNION DISTINCT,
 USING KEY, mutual recursion or ORDER BY/LIMIT on the recursive union itself.
+
+`SET integer_division=true` binds `/` like `//`: integer operands truncate
+toward zero, while decimal literals still divide as floating-point values.
+PREPARE keeps the mode from preparation; EXECUTE arguments use the current mode.
+SET and SET SESSION override the shared SET GLOBAL value (initially false);
+RESET removes the override. Built-in FDIV and WEIGHTED_AVG (WAVG) always
+use floating division internally.
 
 `sql_auto_complete('select strp')` is a table function returning ranked
 `suggestion`, byte offset `suggestion_start`, `suggestion_type`, edit score
@@ -115,12 +126,13 @@ or general list operations.
 
 Each SELECT can group by one input column after filtering. COUNT(*), COUNT(),
 COUNT(expr), MIN(expr), MAX(expr), numeric SUM(expr) and PRODUCT(expr) can
-project alongside expressions of the group key or constants when grouped.
+project alongside expressions of the group key. Constants can accompany
+aggregates with or without GROUP BY.
 Each of these single-expression aggregates accepts DISTINCT independently, per group
 or across the filtered input without GROUP BY. NULL inputs are ignored;
 with no non-NULL inputs COUNT returns zero and the others return NULL.
 
-Grouped and ungrouped queries also support numeric AVG (DOUBLE),
+Grouped and ungrouped queries also support numeric AVG and WEIGHTED_AVG (DOUBLE),
 BOOL_AND, BOOL_OR, FIRST, LAST, ANY_VALUE, ARG_MIN, ARG_MAX and STRING_AGG.
 These return NULL on empty input. FIRST and LAST include NULLs; ANY_VALUE
 takes the first non-NULL value. These three accept independent input orderings
