@@ -242,6 +242,7 @@ dependencies = [
  "parquet",
  "regex",
  "rmp-serde",
+ "rustix",
  "serde",
  "sqlparser",
  "tempfile",
