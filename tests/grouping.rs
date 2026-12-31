@@ -105,3 +105,19 @@ fn empty_sets_keep_scalar_inputs_live_on_filtered_rows() {
         assert_eq!(out.rows, [vec![Int(7), BigInt(0)]]);
     }
 }
+
+#[test]
+fn cube_reuses_volatile_aggregate_inputs_after_filtering() {
+    let mut db = Session::default();
+    db.execute("set threads=1; select setseed(0.42)").unwrap();
+    let out = db.execute_one(
+        "select i,sum(random()) from (values(1),(2)) t(i) where i=2 group by cube(i) order by i"
+    ).unwrap();
+    assert_eq!(
+        out.rows,
+        [
+            vec![Int(2), Real(0.747204143391125)],
+            vec![Null, Real(0.747204143391125)],
+        ]
+    );
+}
