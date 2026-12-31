@@ -430,7 +430,12 @@ impl Expr {
     }
 
     fn is_volatile(&self) -> bool {
-        !self.all_nodes(&|node| !matches!(node, Self::Random(_) | Self::SetSeed(..)))
+        !self.all_nodes(&|node| match node {
+            Self::Random(_) | Self::SetSeed(..) => false,
+            Self::Exists(cell) => !matches!(cell.get(), Some(membership::Prepared::Select { probe, .. }) if probe.is_volatile()),
+            Self::Probe(probe) => !probe.is_volatile(),
+            _ => true,
+        })
     }
 
     fn all_nodes(&self, check: &impl Fn(&Expr) -> bool) -> bool {
@@ -468,8 +473,10 @@ impl Expr {
 
     fn initialize_random(&self) {
         self.all_nodes(&|node| {
-            if let Self::Random(stream) = node {
-                stream.initialize();
+            match node {
+                Self::Random(stream) => stream.initialize(),
+                Self::Probe(probe) => probe.initialize_random(),
+                _ => {}
             }
             true
         });

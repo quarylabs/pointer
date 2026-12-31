@@ -945,13 +945,24 @@ impl Probe {
         for expr in probe.filter.iter_mut().chain(&mut probe.projection) {
             expr.bind_scope(names, &mut [], 0, columns.len(), columns)?;
         }
-        // Bind every reference, but only a live predicate needs random streams.
-        if !probe.limit_zero
-            && let Some(filter) = &probe.filter
+        Ok(probe)
+    }
+
+    pub(crate) fn is_volatile(&self) -> bool {
+        self.filter
+            .iter()
+            .chain(&self.projection)
+            .any(Expr::is_volatile)
+    }
+
+    // Validate volatility across the whole probe, but reserve streams only
+    // for predicates that survive binding and projection pruning.
+    pub(crate) fn initialize_random(&self) {
+        if !self.limit_zero
+            && let Some(filter) = &self.filter
         {
             filter.initialize_random();
         }
-        Ok(probe)
     }
 
     pub(crate) fn slots_match(&self, check: crate::SlotCheck<'_>) -> bool {
@@ -981,6 +992,7 @@ impl Probe {
     }
 
     fn materialize(&self, rows: &[crate::Row]) -> Result<bool> {
+        self.initialize_random();
         let mut found = false;
         for row in rows {
             found |= self.matches(row)?;
