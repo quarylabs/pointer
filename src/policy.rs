@@ -133,11 +133,17 @@ impl Session {
 
 impl Parser {
     pub(super) fn binary(&mut self, left: Expr, op: Token, right: Expr) -> Expr {
-        let policy = matches!(
-            op,
-            Token::Div | Token::DuckIntDiv | Token::Mod | Token::Caret
-        )
-        .then(|| self.policy.get_or_insert_default().clone());
+        // Keep setting-independent arithmetic foldable for scalar branch pruning.
+        let nonzero = |expr: &Expr| {
+            expr.literal_expression()
+                && expr.eval(&[]).and_then(|v| v.real()).is_ok_and(|n| n != 0.)
+        };
+        let needs_policy = match op {
+            Token::Div | Token::DuckIntDiv | Token::Mod => !nonzero(&right),
+            Token::Caret => !nonzero(&left),
+            _ => false,
+        };
+        let policy = needs_policy.then(|| self.lookups.policy_slot());
         Expr::Binary(Box::new(left), op, Box::new(right), policy)
     }
 
@@ -160,7 +166,7 @@ impl Parser {
             Expr::Fmod(
                 Box::new(left),
                 Box::new(right),
-                self.policy.get_or_insert_default().clone(),
+                Some(self.lookups.policy_slot()),
                 super::Type::Double,
             )
         } else {

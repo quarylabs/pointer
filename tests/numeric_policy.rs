@@ -252,3 +252,45 @@ fn prepared_conflict_rebinds_but_returning_alone_keeps_policy() {
     assert_eq!(row(&mut db, "select i from t"), [Null]);
     assert_eq!(row(&mut db, "execute ins"), [Real(f64::INFINITY)]);
 }
+
+#[test]
+fn conditional_scalars_wait_for_statement_settings() {
+    let mut db = Session::default();
+    db.execute("set ieee_floating_point_ops=false; set error_on_division_by_zero=false")
+        .unwrap();
+    assert_eq!(
+        row(
+            &mut db,
+            "select coalesce(1/0,42), case when (1/0) is null then (select 7) else 8 end"
+        ),
+        [Real(42.), Int(7)]
+    );
+}
+
+#[test]
+fn constant_arithmetic_prunes_unused_scalar_branches() {
+    let mut db = Session::default();
+    assert_eq!(row(&mut db, "select if(4/2=2,7,(select 1%0))"), [Int(7)]);
+}
+
+#[test]
+fn integer_division_and_macro_divisors() {
+    let mut db = Session::default();
+    db.execute("set integer_division=true; set error_on_division_by_zero=false")
+        .unwrap();
+    assert_eq!(
+        row(&mut db, "select 3/2,4/0,fdiv(4,0)"),
+        [Int(1), Null, Real(f64::INFINITY)]
+    );
+    db.execute("set ieee_floating_point_ops=false").unwrap();
+    assert_eq!(
+        row(&mut db, "select fdiv(4,0),4/0,4//0"),
+        [Null, Null, Null]
+    );
+    assert_eq!(row(&mut db, "select weighted_avg(1,0)"), [Null]);
+    db.execute("reset error_on_division_by_zero").unwrap();
+    assert_eq!(
+        db.execute_one("select wavg(1,0)").unwrap_err(),
+        "Division by zero"
+    );
+}

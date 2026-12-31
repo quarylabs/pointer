@@ -11,7 +11,7 @@ enum Kind {
     Escape,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Options {
     insensitive: bool,
     literal: bool,
@@ -20,11 +20,12 @@ struct Options {
     keep: bool,
 }
 
+#[derive(Clone)]
 pub(super) struct Call {
     kind: Kind,
     pub(super) args: Vec<Expr>,
     options: Options,
-    group: std::sync::OnceLock<Option<usize>>,
+    group: Option<usize>,
     compiled: Option<Regex>,
 }
 
@@ -85,40 +86,52 @@ impl Parser {
                 }
             }
         }
-        let has_group = kind == Kind::Extract && args.len() - usize::from(has_flags) == 3;
+        let mut group = Some(0);
+        if kind == Kind::Extract && args.len() - usize::from(has_flags) == 3 {
+            // Keep parse-time validation unless arithmetic needs statement settings.
+            if needs_settings(&args[2])? {
+                group = None;
+            } else {
+                group = capture_index(&args[2])?;
+            }
+        }
         let call = Call {
             kind,
             args,
             options,
-            group: if has_group {
-                Default::default()
-            } else {
-                Some(0).into()
-            },
+            group,
             compiled: None,
         };
-        if has_group && !group_needs_policy(&call.args[2])? {
-            call.group()?;
-        }
         Ok(Some(Expr::Regex(Box::new(call))))
     }
 }
 
-fn group_needs_policy(expr: &Expr) -> Result<bool> {
+fn needs_settings(expr: &Expr) -> Result<bool> {
     match expr {
         Expr::Literal(_) => Ok(false),
-        Expr::Cast(x, ..) | Expr::Neg(x) | Expr::Abs(x) => group_needs_policy(x),
-        Expr::Fmod(l, r, ..) => {
-            group_needs_policy(l)?;
-            group_needs_policy(r)?;
-            Ok(true)
-        }
-        Expr::Binary(l, _, r, policy) => {
-            let left = group_needs_policy(l)?;
-            let right = group_needs_policy(r)?;
-            Ok(left || right || policy.is_some())
+        Expr::Cast(x, ..) | Expr::Neg(x) | Expr::Abs(x) => needs_settings(x),
+        Expr::Fmod(l, r, ..) | Expr::Slash(l, _, r, _) | Expr::Binary(l, _, r, _) => {
+            let left = needs_settings(l)?;
+            let right = needs_settings(r)?;
+            Ok(left
+                || right
+                || matches!(
+                    expr,
+                    Expr::Fmod(..) | Expr::Slash(..) | Expr::Binary(_, _, _, Some(_))
+                ))
         }
         _ => Err("Group index must be a constant integer".into()),
+    }
+}
+
+fn capture_index(arg: &Expr) -> Result<Option<usize>> {
+    match arg.eval(&[])? {
+        Value::Null => Ok(None),
+        value => match value.implicit_int() {
+            Some(n @ 0..=9) => Ok(Some(n as usize)),
+            Some(_) => Err("Group index must be between 0 and 9!".into()),
+            None => Err("Group index must be a constant integer".into()),
+        },
     }
 }
 
@@ -135,25 +148,11 @@ impl Call {
     }
 
     pub(super) fn bind_pattern(&mut self) -> Result<()> {
-        self.group()?;
+        if self.group.is_none() {
+            self.group = capture_index(&self.args[2])?;
+        }
         self.compiled = self.literal_pattern()?;
         Ok(())
-    }
-
-    // Constant expressions can depend on settings assigned earlier in the batch.
-    fn group(&self) -> Result<Option<usize>> {
-        if let Some(group) = self.group.get() {
-            return Ok(*group);
-        }
-        let group = match self.args[2].eval(&[])? {
-            Value::Null => None,
-            value => match value.implicit_int() {
-                Some(n @ 0..=9) => Some(n as usize),
-                Some(_) => return Err("Group index must be between 0 and 9!".into()),
-                None => return Err("Group index must be a constant integer".into()),
-            },
-        };
-        Ok(*self.group.get_or_init(|| group))
     }
 
     fn literal_pattern(&self) -> Result<Option<Regex>> {
@@ -231,7 +230,7 @@ impl Call {
         match self.kind {
             Kind::Matches | Kind::Full => Ok(Value::Bool(re.is_match(&input))),
             Kind::Extract => {
-                if let Some(group) = self.group()?.filter(|&g| g < re.captures_len())
+                if let Some(group) = self.group.filter(|&g| g < re.captures_len())
                     && let Some(caps) = re.captures(&input)
                 {
                     return Ok(Value::Text(
