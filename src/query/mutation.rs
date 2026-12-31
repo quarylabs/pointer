@@ -349,7 +349,6 @@ impl StoredTable {
         if indices.is_empty() {
             return;
         }
-        self.versions();
         let retain = || {
             let mut deleted = indices.iter().copied().peekable();
             let mut index = 0;
@@ -362,7 +361,14 @@ impl StoredTable {
         let mut keep = retain();
         self.table.data.rows.retain(|_| keep());
         let mut keep = retain();
-        self.versions.get_mut().unwrap().retain(|_| keep());
+        if let Some(versions) = self.versions.get_mut() {
+            versions.retain(|_| keep());
+        } else {
+            // On the first edit, allocate version entries only for surviving rows.
+            let mut versions = Vec::with_capacity(self.table.data.rows.len());
+            versions.extend((0..self.next_id).filter(|_| keep()).map(|id| (id, 0)));
+            self.versions = OnceLock::from(versions);
+        }
     }
 
     pub(super) fn add_constraint(&mut self, def: Definition) -> Result<()> {
@@ -931,6 +937,19 @@ impl Catalog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn first_delete_keeps_original_ids_for_survivors_and_appends() {
+        let mut db = crate::Session::default();
+        db.execute("create table t(i int); insert into t select range from range(6)")
+            .unwrap();
+        let mut catalog = db.committed.lock().unwrap();
+        let table = Arc::make_mut(catalog.tables.get_mut("t").unwrap());
+        assert!(table.dense());
+        table.delete(vec![0, 2, 3, 5]);
+        table.append(vec![vec![Value::Int(6)]]).unwrap();
+        assert_eq!(table.versions(), [(1, 0), (4, 0), (6, 0)]);
+    }
 
     #[test]
     fn bulk_growth_and_failed_reservations_preserve_row_ids() {
