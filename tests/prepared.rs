@@ -1,6 +1,41 @@
 use pointer::{Session, Value::*};
 
 #[test]
+fn prepared_insert_keeps_operators_but_rebinds_settings_on_type_changes() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(i double); create table flags(b bool); set variable x=1; set integer_division=true;
+         prepare p as insert into t values(nullif(3/2,$1))
+             returning i,3/2,current_setting('integer_division'),getvariable('x');
+         prepare q as insert into t values(nullif(fdiv(3,2),$1))
+             returning i,3/2,current_setting('integer_division'),getvariable('x');
+         prepare r as insert into flags values(3/2 in (1,2)) returning b, current_setting('integer_division');
+         set variable x=7; reset integer_division",
+    ).unwrap();
+    for (call, cached) in [
+        ("execute p(3)", true),
+        ("execute p(3::double)", false),
+        ("execute q(3)", false),
+        ("execute q(3::double)", true),
+    ] {
+        assert_eq!(
+            db.execute_one(call).unwrap().rows,
+            [[
+                Real(1.0),
+                Int(1),
+                Bool(cached),
+                Int(if cached { 1 } else { 7 })
+            ]],
+            "{call}"
+        );
+    }
+    assert_eq!(
+        db.execute_one("execute r").unwrap().rows,
+        [[Bool(true), Bool(true)]]
+    );
+}
+
+#[test]
 fn prepared_insert_reuses_bindings_but_not_random_values() {
     let mut db = Session::default();
     db.execute(
@@ -1173,6 +1208,24 @@ fn returning_matches_decimal_arithmetic_and_branch_types() {
         ("double", "coalesce($1,1.0)", "3.0", "3::double"),
         (
             "double",
+            "coalesce($1,case when true then 1.0 else setseed(0) end)",
+            "3.0",
+            "3::double",
+        ),
+        (
+            "double",
+            "coalesce($1,case when false then setseed(0) else 1.0 end)",
+            "3.0",
+            "3.00",
+        ),
+        (
+            "double",
+            "coalesce($1,case when true then 1.0 else random() end)",
+            "3::double",
+            "3.0",
+        ),
+        (
+            "double",
             "case when true then $1 else 1.0 end",
             "3.0",
             "3.00",
@@ -1641,6 +1694,36 @@ fn prepared_values_preserve_narrow_types_for_fitting_literals() {
                 .unwrap()
                 .rows,
             [[types(&["SMALLINT", "INTEGER", "TINYINT", "INTEGER"])]]
+        );
+    }
+}
+
+#[test]
+fn prepared_division_metadata_keeps_prepare_time_mode() {
+    let mut db = Session::default();
+    db.execute("set integer_division=true; prepare p as select 5/2; set integer_division=false; prepare q as select 5/2").unwrap();
+    for view in [
+        "duckdb_prepared_statements()",
+        "pg_catalog.pg_prepared_statements",
+    ] {
+        assert_eq!(
+            db.execute_one(&format!(
+                "select name,statement,result_types from {view} order by name"
+            ))
+            .unwrap()
+            .rows,
+            [
+                vec![
+                    Text("p".into()),
+                    Text("SELECT (5 // 2)".into()),
+                    types(&["INTEGER"])
+                ],
+                vec![
+                    Text("q".into()),
+                    Text("SELECT (5 / 2)".into()),
+                    types(&["DOUBLE"])
+                ]
+            ]
         );
     }
 }
