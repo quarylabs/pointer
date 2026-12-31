@@ -1,6 +1,97 @@
 use pointer::{Session, Value::*};
 
 #[test]
+fn constant_addition_comparisons_match_duckdb() {
+    let mut db = Session::default();
+    for (ty, max) in [
+        ("tinyint", i128::from(i8::MAX)),
+        ("smallint", i128::from(i16::MAX)),
+        ("integer", i128::from(i32::MAX)),
+        ("bigint", i128::from(i64::MAX)),
+        ("hugeint", i128::MAX),
+    ] {
+        let sum = format!("{max}::{ty}+1::{ty}");
+        assert_eq!(
+            db.execute_one(&format!(
+                "select {sum}=0, {sum}<>0, 0<{sum}, {sum}>=0, {sum}<=0, {sum}>-1,
+                 {sum}=NULL, NULL::{ty}<{sum}, NULL::{ty}+1=0, {max}::{ty}+0={max}"
+            ))
+            .unwrap()
+            .rows,
+            [vec![
+                Bool(false),
+                Bool(true),
+                Bool(true),
+                Bool(true),
+                Bool(false),
+                Bool(true),
+                Null,
+                Null,
+                Null,
+                Bool(true)
+            ]],
+            "{ty}"
+        );
+        assert_eq!(
+            db.execute_one(&format!("select 1 where {sum}>0"))
+                .unwrap()
+                .rows,
+            [vec![Int(1)]]
+        );
+        assert!(
+            db.execute_one(&format!("select 1 where {sum}=0"))
+                .unwrap()
+                .rows
+                .is_empty()
+        );
+        for expr in [&sum, &format!("{sum}<-2"), &format!("{sum}=0::double")] {
+            assert_eq!(
+                db.execute_one(&format!("select {expr}")).unwrap_err(),
+                "integer overflow",
+                "{expr}"
+            );
+        }
+    }
+}
+
+#[test]
+fn adjusted_addition_bounds_preserve_width_and_operand_order() {
+    let mut db = Session::default();
+    assert_eq!(
+        db.execute_one(
+            "select 2147483647+1=-2, 1+2147483647<-2,
+             (-2147483648)::int+(-1)=0, (-2147483648)::int+(-1)<-1,
+             9223372036854775807+1=-2"
+        )
+        .unwrap()
+        .rows,
+        [vec![
+            Bool(false),
+            Bool(false),
+            Bool(false),
+            Bool(true),
+            Bool(false)
+        ]]
+    );
+    for sql in [
+        "select 2147483647+1<>-2",
+        "select (-2147483648)::int+(-1)<0",
+        "select 170141183460469231731687303715884105727::hugeint+1=-2",
+        "select 2147483647+1=0::bigint",
+        "select 2147483647+1=NULL::bigint",
+        "select 2147483647+1=2147483647+1",
+        "select (2147483647+1)::bigint",
+        "select 2147483647+1=x from (values (0)) t(x)",
+    ] {
+        assert_eq!(
+            db.execute_one(sql).unwrap_err(),
+            "integer overflow",
+            "{sql}"
+        );
+    }
+}
+
+#[test]
 fn wide_keys_survive_series_constraints_and_distinct_aggregates() {
     let mut db = Session::default();
     db.execute(
@@ -314,6 +405,86 @@ fn mixed_union_keeps_distinct_integers_until_the_destination_cast() {
             vec![BigInt(3)],
             vec![BigInt(9007199254740993)],
             vec![BigInt(9007199254740994)]
+        ]
+    );
+}
+
+#[test]
+fn folding_preserves_column_default_sql() {
+    let mut db = Session::default();
+    db.execute_one("create table t(b boolean default (1+2=3))")
+        .unwrap();
+    assert_eq!(
+        db.execute_one("describe t").unwrap().rows[0][4],
+        Text("((1 + 2) = 3)".into())
+    );
+}
+
+#[test]
+fn nested_sums_move_one_constant_at_a_time() {
+    let mut db = Session::default();
+    assert_eq!(
+        db.execute_one("select (2147483647+1)+1<0, 1+(2147483647+1)<0, 0<(2147483647+1)+1")
+            .unwrap()
+            .rows,
+        [vec![Bool(false), Bool(false), Bool(true)]]
+    );
+    assert_eq!(
+        db.execute_one("select (2147483647+1)+1::bigint<0")
+            .unwrap_err(),
+        "integer overflow"
+    );
+}
+
+#[test]
+fn constant_conditional_bounds_distinguish_null_and_row_inputs() {
+    let mut db = Session::default();
+    assert_eq!(
+        db.execute_one(
+            "select 2147483647+1=coalesce(0,1), 2147483647+1=if(true,0,1),
+                      2147483647+1=nullif(0,0)"
+        )
+        .unwrap()
+        .rows,
+        [vec![Bool(false), Bool(false), Null]]
+    );
+    assert_eq!(
+        db.execute_one("select 2147483647+1=coalesce(x,1) from (values (0)) t(x)")
+            .unwrap_err(),
+        "integer overflow"
+    );
+}
+
+#[test]
+fn null_bound_does_not_hide_invalid_arithmetic_types() {
+    let mut db = Session::default();
+    assert_eq!(
+        db.execute_one("select 1+('bad'+1)::int=NULL").unwrap_err(),
+        "expected number"
+    );
+    assert_eq!(
+        db.execute_one("select 1+'bad'::int=NULL, 1+(2147483647+1)::int=NULL")
+            .unwrap()
+            .rows,
+        [vec![Null, Null]]
+    );
+}
+
+#[test]
+fn volatile_addends_are_not_folded_during_binding() {
+    let mut db = Session::default();
+    db.execute("set threads=1; select setseed(0.42)").unwrap();
+    let rows = db
+        .execute_one("select 0+random()::int=1 from range(10)")
+        .unwrap()
+        .rows;
+    assert_eq!(
+        rows[6..],
+        [
+            vec![Bool(true)],
+            vec![Bool(false)],
+            vec![Bool(true)],
+            vec![Bool(false)]
         ]
     );
 }
