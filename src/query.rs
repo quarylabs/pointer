@@ -1313,8 +1313,10 @@ impl Parser {
             if view {
                 return Ok(Statement::DropView(self.ident()?, if_exists));
             }
+            let name = self.ident()?;
+            self.keyword("cascade");
             Ok(Statement::Mutate(
-                self.ident()?,
+                name,
                 Mutation::DropTable { if_exists },
                 vec![],
             ))
