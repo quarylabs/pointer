@@ -143,11 +143,12 @@ impl Session {
             variables: Default::default(),
             prepared: Default::default(),
             default_null_order: Default::default(),
+            random: Default::default(),
         }
     }
 
     pub(super) fn commands(&mut self, sql: &str) -> Result<Vec<Command>> {
-        Self::parse(sql).inspect_err(|_| self.abort())
+        self.parse(sql).inspect_err(|_| self.abort())
     }
 
     fn abort(&mut self) {
@@ -221,6 +222,7 @@ impl Session {
         read_only: bool,
         run: impl FnOnce(&mut Catalog, Option<&mut Option<super::query::PendingAppend>>) -> Result<T>,
     ) -> Result<T> {
+        let random = self.random.clone();
         let variables = self.variables.clone();
         let null_order = self.default_null_order;
         let run = |catalog: &mut Catalog,
@@ -228,8 +230,10 @@ impl Session {
             // View definitions reparse in the reader's session, never the creator's.
             catalog.view_expansions = Arc::default();
             catalog.view_null_order = null_order;
+            catalog.view_random = Some(random);
             catalog.view_variables = Some(variables);
             let result = run(catalog, pending);
+            catalog.view_random = None;
             catalog.view_variables = None;
             result
         };

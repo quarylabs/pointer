@@ -1,6 +1,49 @@
 use pointer::{Session, Value::Int};
 
 #[test]
+fn random_views_advance_the_readers_stream_only_when_read() {
+    use pointer::Value::Real;
+    let mut creator = Session::default();
+    creator
+        .execute("set threads=1; select setseed(0.42); create view v as select random() as x")
+        .unwrap();
+    let mut reader = creator.connect();
+    reader.execute("select setseed(0.42); describe v").unwrap();
+    let first = [vec![Real(0.747204143391125)]];
+    assert_eq!(reader.execute_one("select * from v").unwrap().rows, first);
+    assert_eq!(
+        reader.execute_one("select * from v").unwrap().rows,
+        [vec![Real(0.44176862017860546)]]
+    );
+    assert_eq!(creator.execute_one("select random()").unwrap().rows, first);
+}
+
+#[test]
+fn compact_rows_are_visible_inside_views_but_not_through_shadowing_ctes() {
+    use pointer::Value::{BigInt, Text};
+    let mut db = Session::default();
+    db.execute(
+        "create table src as select i from range(10) tbl(i);
+        create table dst(i bigint, v varchar);
+        insert into dst select i, concat('row', i) from src;
+        create view v as select * from dst",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select * from v limit 1 offset 9")
+            .unwrap()
+            .rows,
+        [vec![BigInt(9), Text("row9".into())]]
+    );
+    assert_eq!(
+        db.execute_one("with dst(i) as (values(99)) select * from dst limit 1")
+            .unwrap()
+            .rows,
+        [vec![Int(99)]]
+    );
+}
+
+#[test]
 fn views_rebind_live_sources_but_do_not_capture_caller_ctes() {
     let mut db = Session::default();
     db.execute(
