@@ -267,20 +267,18 @@ fn highlight(sql: &str) -> Result<Vec<crate::Row>> {
 }
 
 impl Catalog {
-    fn sql_text(arg: Expr, function: &str) -> Result<String> {
-        match arg.eval(&[])? {
-            Value::Text(sql) => Ok(sql),
-            Value::Null => Err("sql_auto_complete first parameter cannot be NULL".into()),
-            _ => Err(format!("{function} requires VARCHAR")),
-        }
-    }
-
     pub(in crate::query) fn sql_tokenize(&self, mut arg: Expr) -> Result<Table> {
         arg.bind(&[], &[])?;
         let rows = if self.schema_only {
             vec![]
         } else {
-            highlight(&Self::sql_text(arg, "sql_tokenize")?)?
+            match arg.eval(&[])? {
+                Value::Text(sql) => highlight(&sql)?,
+                Value::Null => {
+                    return Err("sql_auto_complete first parameter cannot be NULL".into());
+                }
+                _ => return Err("sql_tokenize requires VARCHAR".into()),
+            }
         };
         Ok(Table {
             types: vec![Type::Int, Type::Text, Type::Text],
@@ -375,7 +373,11 @@ impl Catalog {
     pub(in crate::query) fn check_peg_parser(mut arg: Expr) -> Result<Table> {
         arg.bind(&[], &[])?;
         // DuckDB checks the input at bind time, even for skipped CTAS.
-        check_peg_input(&Self::sql_text(arg, "check_peg_parser")?)?;
+        match arg.eval(&[])? {
+            Value::Text(sql) => check_peg_input(&sql)?,
+            Value::Null => return Err("sql_auto_complete first parameter cannot be NULL".into()),
+            _ => return Err("check_peg_parser requires VARCHAR".into()),
+        }
         Ok(Table {
             types: vec![Type::Bool],
             data: Output {
