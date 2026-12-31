@@ -70,6 +70,53 @@ pub(super) struct Transaction {
     writer: Option<Writer>,
     pending: Option<super::query::PendingAppend>,
     aborted: bool,
+    schema_claims: Vec<SchemaClaim>,
+}
+
+// Claims live on the transaction, not its snapshot, so publication holds them
+// through commit and rollback or disconnect releases them automatically.
+pub(super) struct SchemaClaim {
+    target: SharedCatalog,
+    path: Vec<String>,
+}
+
+impl SchemaClaim {
+    pub(super) fn check(
+        catalog: &Catalog,
+        path: &[String],
+        transaction: Option<(&SharedCatalog, &mut Vec<Self>)>,
+    ) -> Result<()> {
+        let conflict = || {
+            let parent = path[..path.len() - 1].join(r"\0");
+            let child = path.join(r"\0");
+            format!(
+                r#"TransactionContext Error: Catalog write-write conflict on create with "Schema\0{parent}\0\0Schema\0{child}""#
+            )
+        };
+        if let Some((target, claims)) = transaction {
+            let mut live = target.lock().unwrap();
+            if live.schemas.contains(path) || !live.pending_schemas.insert(path.to_vec()) {
+                return Err(conflict());
+            }
+            claims.push(Self {
+                target: target.clone(),
+                path: path.to_vec(),
+            });
+        } else if catalog.pending_schemas.contains(path) {
+            return Err(conflict());
+        }
+        Ok(())
+    }
+}
+
+impl Drop for SchemaClaim {
+    fn drop(&mut self) {
+        self.target
+            .lock()
+            .unwrap()
+            .pending_schemas
+            .remove(&self.path);
+    }
 }
 
 enum Writer {
@@ -212,6 +259,7 @@ impl Session {
                     writer: None,
                     pending: None,
                     aborted: false,
+                    schema_claims: Vec::new(),
                 });
             }
             Command::Commit | Command::Rollback => {
@@ -250,24 +298,39 @@ impl Session {
         Ok(Output::default())
     }
 
-    pub(super) fn run_statement(&mut self, stmt: Statement) -> Result<Output> {
+    fn schema_target(&self, parents: &mut Vec<String>, name: &str) -> Result<SharedCatalog> {
+        let system = || "Binder Error: Cannot create schema in system catalog".to_string();
+        if let Some(root) = parents.first() {
+            if root.eq_ignore_ascii_case("system") {
+                return Err(system());
+            }
+            if root.eq_ignore_ascii_case("temp") {
+                Catalog::default().schema_parent(&parents[1..])?;
+                return Err(format!(
+                    r#"Invalid Input Error: Cannot create non-temporary entry "{name}" in temporary catalog"#
+                ));
+            }
+            // A matching catalog wins even when its parent path is missing.
+            if let Some(target) = self.lookup_catalog(root) {
+                parents.remove(0);
+                return Ok(target);
+            }
+        }
+        let root = parents.first().map_or(name, String::as_str);
+        if root.eq_ignore_ascii_case("pg_catalog")
+            || root.eq_ignore_ascii_case("information_schema")
+        {
+            return Err(system());
+        }
+        Ok(self.active_catalog().clone())
+    }
+
+    pub(super) fn run_statement(&mut self, mut stmt: Statement) -> Result<Output> {
         let read = matches!(stmt, Statement::Read(_));
         if !read && !matches!(stmt, Statement::Threads(_)) {
             let active = self.active_catalog();
-            let target = match &stmt {
-                Statement::CreateSchema(Some(db), name, _) => {
-                    if db.eq_ignore_ascii_case("system") {
-                        return Err("Binder Error: Cannot create schema in system catalog".into());
-                    }
-                    if db.eq_ignore_ascii_case("temp") {
-                        return Err(format!(
-                            r#"Invalid Input Error: Cannot create non-temporary entry "{name}" in temporary catalog"#
-                        ));
-                    }
-                    self.lookup_catalog(db).ok_or_else(|| {
-                        format!(r#"Catalog Error: "{db}" is not a catalog or schema"#)
-                    })?
-                }
+            let target = match &mut stmt {
+                Statement::CreateSchema(parents, name, _) => self.schema_target(parents, name)?,
                 _ => active.clone(),
             };
             let local = Arc::ptr_eq(active, &target);
@@ -281,9 +344,19 @@ impl Session {
                     }
                 });
                 match writer {
-                    Writer::Active if local => {}
+                    Writer::Active if local => {
+                        return tx.active.working.run(
+                            stmt,
+                            Some(&mut tx.pending),
+                            Some((&target, &mut tx.schema_claims)),
+                        );
+                    }
                     Writer::Other(db, snapshot) if Arc::ptr_eq(db, &target) => {
-                        return snapshot.working.run(stmt, None);
+                        return snapshot.working.run(
+                            stmt,
+                            None,
+                            Some((&target, &mut tx.schema_claims)),
+                        );
                     }
                     _ => {
                         return Err(
@@ -293,10 +366,10 @@ impl Session {
                     }
                 }
             } else if !local {
-                return target.lock().unwrap().run(stmt, None);
+                return target.lock().unwrap().run(stmt, None, None);
             }
         }
-        self.with_catalog(read, |catalog, pending| catalog.run(stmt, pending))
+        self.with_catalog(read, |catalog, pending| catalog.run(stmt, pending, None))
     }
 
     pub(super) fn with_catalog<T>(

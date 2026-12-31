@@ -70,7 +70,8 @@ struct Catalog {
     checkpoint: Option<Arc<Mutex<std::fs::File>>>,
     schema_only: bool,
     threads: Arc<threads::Threads>,
-    schemas: std::collections::HashSet<String>,
+    schemas: std::collections::HashSet<Vec<String>>,
+    pending_schemas: std::collections::HashSet<Vec<String>>,
     cte_tables: HashMap<String, Arc<StoredTable>>,
     tables: HashMap<query::TableName, Arc<StoredTable>>,
 }

@@ -261,11 +261,13 @@ options, catalog-qualified table names and DETACH are unsupported. Database size
 reports only the active catalog. Restart retains only the original temporary
 database.
 
-`CREATE SCHEMA [IF NOT EXISTS] [catalog.]name` defaults to the active catalog.
+`CREATE SCHEMA [IF NOT EXISTS] [catalog.][parent. ...]name` defaults to the active catalog.
+A leading catalog wins over a same-named parent schema, with no fallback.
+All parents must exist, even with IF NOT EXISTS. Quoted dots stay in a name.
 Naming another catalog does not change the selection. A transaction can write
 to only one catalog; it snapshots a non-active target at first write.
 Use `schema.table` for table creation, reads, writes, ALTER, DROP and DESCRIBE.
-Unqualified names and SHOW TABLES use `main`. Nested schemas, schema switching,
+Unqualified names and SHOW TABLES use `main`. Tables in nested schemas, schema switching,
 search paths and DROP SCHEMA are unsupported.
 
 Prepared statements are private to each connection. For example:
@@ -277,8 +279,9 @@ PREPARE validates syntax and stores tokens, not a cached query plan.
 EXECUTE binds scalar arguments as typed values and resolves tables and
 columns against the current transaction. Preparing the same name replaces it.
 
-Commits merge concurrent appends and changes to disjoint rows. Conflicting
-row or schema writes are checked optimistically at commit, not necessarily at
+Commits merge concurrent appends and changes to disjoint rows. Concurrent
+creation of the same nested schema conflicts immediately. Conflicting
+row or top-level schema writes are checked optimistically at commit, not necessarily at
 the statement where DuckDB reports them. No savepoints or durability.
 
 Session variables are local to the connection and survive rollback. For example,
