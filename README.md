@@ -65,6 +65,14 @@ Step defaults to one and can be negative but not zero. Ranges and intermediate
 join products, and materialized UNION ALL results before LIMIT, are capped at
 one million rows. Expressions support three-valued AND and OR, with AND
 binding more tightly than OR.
+
+`EXPLAIN FROM range(...)` and `EXPLAIN SELECT * FROM generate_series(...)`
+report the physical scan and estimated rows without materializing the range.
+Both forms accept either integer function. Only single wildcard scans are
+supported. As in the pinned DuckDB planner, a nonzero remainder can add one
+estimated row even for a step pointing away from the end. Execution still
+returns no rows in that case and rejects zero steps.
+
 IN and NOT IN accept parenthesized scalar expressions, bracketed list literals
 and uncorrelated single-column SELECT or VALUES queries. A match wins over a NULL
 in the candidates. Otherwise a NULL makes the result unknown, except that
