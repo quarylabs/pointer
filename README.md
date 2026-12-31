@@ -41,6 +41,17 @@ output columns. Computed keys are not output columns or ordinal targets.
 After sorting the combined result, OFFSET skips rows and LIMIT caps the
 remaining rows. Both accept nonnegative integers, alone or in either order.
 
+WITH definitions are local to their query and can reference earlier definitions.
+They support column aliases, nested scopes, CREATE TABLE AS WITH and INSERT INTO
+… WITH. Only referenced definitions run; both MATERIALIZED and NOT MATERIALIZED
+use the same materializing executor.
+
+WITH RECURSIVE supports one anchor and one recursive member joined by UNION ALL.
+Each iteration reads the preceding iteration's rows and casts its output to the
+anchor types. The result must finish within 10,000 steps and one million rows;
+an outer LIMIT does not stop recursion early. No recursive UNION DISTINCT,
+USING KEY, mutual recursion or ORDER BY/LIMIT on the recursive union itself.
+
 `SET integer_division=true` binds `/` like `//`: integer operands truncate
 toward zero, while decimal literals still divide as floating-point values.
 PREPARE keeps the mode from preparation; EXECUTE arguments use the current mode.
