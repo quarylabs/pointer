@@ -214,3 +214,14 @@ fn filtered_counts_keep_independent_predicates_in_expressions() {
         .unwrap();
     assert_eq!(result.rows, [vec![BigInt(3), BigInt(1)]]);
 }
+
+#[test]
+fn hidden_group_key_sorts_completed_counts_without_leaking_state() {
+    let result = Session::default()
+        .execute_one(
+            "select count(*) + count(x) as n from (values (2),(1),(2)) t(x) group by x order by x",
+        )
+        .unwrap();
+    assert_eq!(result.names, ["n"]);
+    assert_eq!(result.rows, [vec![BigInt(2)], vec![BigInt(4)]]);
+}
