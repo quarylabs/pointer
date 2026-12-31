@@ -919,20 +919,15 @@ impl Parser {
             Ok(None)
         }
     }
-    fn sql_argument(&mut self) -> Result<Box<Expr>> {
-        let sql = self.expr(0, 0)?;
-        self.expect(Token::RParen)?;
-        Ok(Box::new(sql))
-    }
-
     fn checker_query(&mut self) -> Result<Query> {
         let start = self.inputs.len();
-        let arg = self.sql_argument()?;
+        let arg = self.expr(0, 0)?;
+        self.expect(Token::RParen)?;
         if self.inputs.len() != start {
             return Err("Table function cannot contain subqueries".into());
         }
         Ok(Query {
-            terms: vec![Term::CheckPeg(arg)],
+            terms: vec![Term::CheckPeg(Box::new(arg))],
             ..Query::default()
         })
     }
@@ -1330,7 +1325,9 @@ impl Parser {
         } else if self.function("check_peg_parser") {
             Relation::Derived(self.checker_query()?)
         } else if self.function("sql_tokenize") {
-            Relation::Tokenize(self.sql_argument()?)
+            let sql = self.expr(0, 0)?;
+            self.expect(Token::RParen)?;
+            Relation::Tokenize(Box::new(sql))
         } else if self.function("sql_auto_complete") {
             Relation::Autocomplete(Box::new(self.autocomplete_args()?))
         } else if self.function("pragma_database_size") {
