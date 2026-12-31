@@ -104,6 +104,14 @@ impl InputType {
                 if [left, right].contains(&Self::Native(Type::Mixed)) {
                     return Self::Native(runtime);
                 }
+                if *op != Token::Div && left.runtime().integer() && right.runtime().integer() {
+                    use super::InferredType;
+                    let operand = |expr: &Expr, input: Self| match expr {
+                        Expr::Literal(Value::Int(n)) => InferredType::Literal(*n),
+                        _ => InferredType::Typed(input.runtime()),
+                    };
+                    return Self::Native(operand(l, left).combine(operand(r, right)).resolve());
+                }
                 left.combine(right, Some(op))
             }
             _ => Self::Native(runtime),

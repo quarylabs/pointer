@@ -1,10 +1,14 @@
 use pointer::{Session, Value::*};
 
 #[test]
-fn distinct_inference_preserves_operand_order() {
+fn distinct_inference_preserves_operand_order_and_integer_literal_width() {
     for (expr, integer, small) in [
         ("$1 is distinct from $1::int", 1, 7),
         ("$1::int is distinct from $1", 7, 7),
+        ("? is distinct from (1::smallint + 1)", 7, 1),
+        ("(1 + 1::smallint) is distinct from ?", 7, 1),
+        ("? is distinct from (1::smallint + 1::int)", 1, 7),
+        ("? is distinct from (1::smallint + 40000)", 1, 7),
     ] {
         let mut db = Session::default();
         db.execute(&format!(
