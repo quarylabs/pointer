@@ -1747,11 +1747,13 @@ impl Parser {
                 ..Query::default()
             })
         } else {
-            if let Some(params) = &mut self.parameters {
-                params.rebind_policy = true;
-            }
             Relation::Table(self.ident()?)
         };
+        if matches!(relation, Relation::Table(_) | Relation::Csv(_))
+            && let Some(params) = &mut self.parameters
+        {
+            params.rebind_policy = true;
+        }
         let alias = self.table_alias()?;
         let columns = if alias.is_some() {
             self.column_aliases()?
