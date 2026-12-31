@@ -319,10 +319,14 @@ enum SortColumn {
 }
 
 impl SortKey {
-    fn resolve(&self, branches: &[Vec<String>]) -> Result<std::ops::Range<usize>> {
+    fn resolve(
+        &self,
+        branches: &[Vec<String>],
+        expression_start: usize,
+    ) -> Result<std::ops::Range<usize>> {
         let index = match &self.column {
             SortColumn::All => return Ok(0..branches[0].len()),
-            SortColumn::Expression(i) => branches[0].len() + i,
+            SortColumn::Expression(i) => expression_start + i,
             SortColumn::Position(n) if (1..=branches[0].len()).contains(n) => n - 1,
             SortColumn::Position(_) => return Err("ORDER BY position out of range".into()),
             SortColumn::Name(name) => {
@@ -1666,11 +1670,7 @@ fn order_by<'a>(
 ) -> Result<impl Fn(&super::Row, &super::Row) -> std::cmp::Ordering + use<'a>> {
     let mut keys = vec![];
     for key in order {
-        let range = match key.column {
-            SortColumn::Expression(i) => expression_start + i..expression_start + i + 1,
-            _ => key.resolve(branches)?,
-        };
-        for slot in range {
+        for slot in key.resolve(branches, expression_start)? {
             // VALUES and UNION ALL may mix incomparable types.
             let mut sample = None;
             for value in untyped
@@ -1823,7 +1823,10 @@ impl Catalog {
         }
         let mut keys = vec![];
         for key in &q.order {
-            for i in key.resolve(std::slice::from_ref(&names)).ok()? {
+            for i in key
+                .resolve(std::slice::from_ref(&names), names.len())
+                .ok()?
+            {
                 if table.types[slots[i]] == Type::TextList {
                     return None;
                 }
@@ -2221,7 +2224,7 @@ impl Catalog {
                     let ordered_distinct = !on.is_empty() && !union && !q.order.is_empty();
                     let mut slots = vec![];
                     let projection = if let Some(keys) = &required
-                        && (!deduplicate || on.is_empty() && !q.sort_exprs.is_empty())
+                        && (!deduplicate || !q.sort_exprs.is_empty())
                     {
                         Projection::Exists {
                             order: keys,
@@ -2752,13 +2755,15 @@ impl Catalog {
         // projection can omit values, and ORDER BY must keep its keys.
         let (prior_rows, required) = match projection {
             Projection::All { prior_rows } => (prior_rows, None),
+            // DuckDB retains the inner sort when DISTINCT ON adds a hidden projection.
+            Projection::Exists { .. } if exprs.len() > out.names.len() => (0, None),
             Projection::Exists { order, distinct } => {
                 let mut keep = vec![false; types.len()];
                 if distinct {
                     keep[..exprs.len()].fill(true);
                 }
                 for key in order {
-                    for slot in key.resolve(std::slice::from_ref(&out.names))? {
+                    for slot in key.resolve(std::slice::from_ref(&out.names), exprs.len())? {
                         keep[slot] = true;
                     }
                 }

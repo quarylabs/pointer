@@ -72,11 +72,26 @@ fn exists_keeps_only_live_sort_keys_and_their_aliases() {
             "select
         exists((select 1 order by cast('bad' as int)) order by 1),
         exists((select distinct 1 order by cast('bad' as int)) order by 1),
+        exists((select distinct on (i) i from range(2) t(i) order by cast('bad' as int)) order by 1),
         exists((select 1 order by (select cast('bad' as int))) order by 1),
         exists(select (select cast('bad' as int)) as bad, 1 as n order by n+1)",
         )
         .unwrap();
-    assert_eq!(result.rows, [vec![Bool(true); 4]]);
+    assert_eq!(result.rows, [vec![Bool(true); 5]]);
+    assert!(
+        db.execute_one(
+            "select exists((select distinct on (i) 1 from range(2) t(i)
+                        order by cast('bad' as int)) order by 1)"
+        )
+        .is_err()
+    );
+    assert!(
+        db.execute_one(
+            "select exists(select distinct on (i) i from range(2) t(i)
+                        order by cast('bad' as int))"
+        )
+        .is_err()
+    );
     assert!(
         db.execute_one(
             "select exists((select distinct cast('bad' as int) order by 1+1) order by 1)"
