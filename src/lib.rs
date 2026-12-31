@@ -151,21 +151,38 @@ impl Parser {
             self.expect(Token::RParen)?;
             Expr::TextCall(TextFn::Instr, vec![haystack, needle])
         } else if let [Token::Word(w), Token::LParen, ..] = self.tokens.as_slice()
-            && w.quote_style.is_none()
             && let Some(function) = TextFn::parse(&w.value)
+            && (w.quote_style.is_none()
+                || (w.quote_style == Some('"') && matches!(function, TextFn::Overlay)))
         {
+            let allow_placing = w.quote_style.is_none() && matches!(function, TextFn::Overlay);
             self.tokens.next();
             self.tokens.next();
             let mut args = vec![self.expr(0, depth + 1)?];
-            for _ in 1..function.arity() {
-                self.expect(Token::Comma)?;
-                let arg = self.expr(0, depth + 1)?;
-                args.push(match (function, arg) {
-                    (TextFn::Repeat, literal @ Expr::Literal(Value::Text(_))) => {
-                        Expr::Cast(Box::new(literal), Type::BigInt)
+            let argument = |parser: &mut Self, i| -> Result<Expr> {
+                let arg = parser.expr(0, depth + 1)?;
+                Ok(match arg {
+                    Expr::Literal(Value::Text(_)) if function.bigint_arg(i) => {
+                        Expr::Cast(Box::new(arg), Type::BigInt)
                     }
-                    (_, arg) => arg,
-                });
+                    _ => arg,
+                })
+            };
+            if allow_placing && self.keyword("placing") {
+                args.push(argument(self, args.len())?);
+                self.require("from")?;
+                args.push(argument(self, args.len())?);
+                if self.keyword("for") {
+                    args.push(argument(self, args.len())?);
+                }
+            } else {
+                for _ in 1..function.min_arity() {
+                    self.expect(Token::Comma)?;
+                    args.push(argument(self, args.len())?);
+                }
+                if matches!(function, TextFn::Overlay) && self.eat(Token::Comma) {
+                    args.push(argument(self, args.len())?);
+                }
             }
             self.expect(Token::RParen)?;
             Expr::TextCall(function, args)
