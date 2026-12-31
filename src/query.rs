@@ -669,6 +669,8 @@ enum Join {
     Full,
     Semi,
     Anti,
+    RightSemi,
+    RightAnti,
 }
 
 fn copy_scan(rows: &[super::Row]) -> std::result::Result<Vec<super::Row>, TryReserveError> {
@@ -862,9 +864,15 @@ fn validate_star_sources(items: &[Item], sources: &[FromItem]) -> Result<()> {
             let mut matches = sources
                 .iter()
                 .flat_map(|chain| {
-                    std::iter::once(&chain.first).chain(
-                        chain
-                            .joins
+                    let (first, joins) =
+                        match chain.joins.iter().rposition(|(kind, _, _)| {
+                            matches!(kind, Join::RightSemi | Join::RightAnti)
+                        }) {
+                            Some(i) => (&chain.joins[i].1, &chain.joins[i + 1..]),
+                            None => (&chain.first, chain.joins.as_slice()),
+                        };
+                    std::iter::once(first).chain(
+                        joins
                             .iter()
                             .filter(|(kind, _, _)| !matches!(kind, Join::Semi | Join::Anti))
                             .map(|(_, source, _)| source),
@@ -1727,6 +1735,18 @@ impl Parser {
     }
     fn join_kind(&mut self) -> Result<Option<Join>> {
         if self.keyword("join") {
+            if self.function("by") {
+                self.require("type")?;
+                let kind = if self.keyword("right_semi") {
+                    Join::RightSemi
+                } else if self.keyword("right_anti") {
+                    Join::RightAnti
+                } else {
+                    return Err("unsupported JOIN BY type".into());
+                };
+                self.expect(Token::RParen)?;
+                return Ok(Some(kind));
+            }
             return Ok(Some(Join::Inner));
         }
         for (keyword, kind) in [
@@ -2705,11 +2725,20 @@ impl Catalog {
             let mut chain =
                 self.scan(catalog, source.first, &mut None, Destination::Read, vec![])?;
             for (kind, right, condition) in source.joins {
-                chain.join(
-                    kind,
-                    self.scan(catalog, right, &mut None, Destination::Read, vec![])?,
-                    condition,
-                )?;
+                let mut right = self.scan(catalog, right, &mut None, Destination::Read, vec![])?;
+                // Swap before binding so correlated slots follow the same layout as each pair.
+                let kind = match kind {
+                    Join::RightSemi | Join::RightAnti => {
+                        std::mem::swap(&mut chain, &mut right);
+                        if kind == Join::RightSemi {
+                            Join::Semi
+                        } else {
+                            Join::Anti
+                        }
+                    }
+                    _ => kind,
+                };
+                chain.join(kind, right, condition)?;
             }
             if let Some(left) = &mut input {
                 left.join(Join::Cross, chain, Condition::Cross)?;
