@@ -300,3 +300,18 @@ fn recursive_member_continues_the_seeded_random_stream() {
         ]
     );
 }
+
+#[test]
+fn csv_cte_preserves_hidden_sort_keys() {
+    let mut db = Session::with_csv_reader(|_| Ok("id,name\n2,Bob\n1,Ada\n".into()));
+    let out = db
+        .execute_one(
+            "with people as (select * from read_csv('people.csv'))
+             select name from people order by id + 1",
+        )
+        .unwrap();
+    assert_eq!(
+        out.rows,
+        [vec![Text("Ada".into())], vec![Text("Bob".into())]]
+    );
+}
