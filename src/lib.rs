@@ -171,11 +171,11 @@ impl Parser {
             let start = self.inputs.len();
             let x = self.expr(0, depth + 1)?;
             self.expect(Token::RParen)?;
-            if x.is_volatile()
-                || self.inputs[start..]
-                    .iter()
-                    .any(membership::Input::volatile_projection)
-            {
+            let inputs = &self.inputs[start..];
+            if inputs.iter().any(|input| !input.is_scalar()) {
+                self.bind_error =
+                    Some("TRY can not be used in combination with EXISTS/IN/ANY/ALL subqueries");
+            } else if x.is_volatile() || inputs.iter().any(membership::Input::volatile_projection) {
                 self.bind_error =
                     Some("TRY can not be used in combination with a volatile function");
             }

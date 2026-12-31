@@ -206,9 +206,24 @@ fn try_rejects_volatile_children_without_consuming_streams() {
         "select try(setseed(0))",
         "select try((select random()))",
         "select try((select (select random())))",
+        "select try((select count(setseed(0))))",
+        "select try((select max(random())))",
+        "select try((select arg_max(1, random())))",
+        "select try((select first(1 order by random())))",
+        "select try((select first(1) filter(where random()>0)))",
     ] {
         assert!(
             db.execute_one(sql).unwrap_err().contains("volatile"),
+            "{sql}"
+        );
+    }
+    for sql in [
+        "select try(exists(select setseed(0)))",
+        "select try(1 in (select random()))",
+        "select try(1 in (select 1))",
+    ] {
+        assert!(
+            db.execute_one(sql).unwrap_err().contains("EXISTS/IN"),
             "{sql}"
         );
     }
@@ -217,5 +232,11 @@ fn try_rejects_volatile_children_without_consuming_streams() {
             .unwrap()
             .rows,
         [vec![Real(0.747204143391125), Null]]
+    );
+    assert_eq!(
+        db.execute_one("select try((values(random()))) >= 0, try((select 1 where random() >= 0))")
+            .unwrap()
+            .rows,
+        [vec![Bool(true), Int(1)]]
     );
 }

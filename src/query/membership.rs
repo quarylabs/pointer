@@ -135,16 +135,13 @@ impl Fallback {
 
 impl Input {
     pub(crate) fn volatile_projection(&self) -> bool {
-        use super::{Item, Term};
+        use super::{AggregateKind, Item, Reduction, Term};
         self.is_scalar()
             && self.query.terms.iter().any(|term| {
                 let Term::Select { items, .. } = term else {
                     return false;
                 };
-                items.iter().any(|item| {
-                    let Item::Expression(expr, _) = item else {
-                        return false;
-                    };
+                let volatile = |expr: &Expr| {
                     expr.is_volatile()
                         || !expr.all_nodes(&|node| {
                             let Expr::Scalar(cell) = node else {
@@ -155,11 +152,28 @@ impl Input {
                                     && input.volatile_projection()
                             })
                         })
+                };
+                items.iter().any(|item| match item {
+                    Item::Expression(expr, _) => volatile(expr),
+                    Item::Aggregate(agg, _) => {
+                        volatile(&agg.arg)
+                            || match &agg.kind {
+                                AggregateKind::Reduce(Reduction::ArgExtreme { key, .. }) => {
+                                    volatile(key)
+                                }
+                                AggregateKind::Reduce(Reduction::Positional(pos)) => {
+                                    pos.keys.iter().any(|key| volatile(&key.column.0))
+                                        || pos.filter.as_ref().is_some_and(volatile)
+                                }
+                                _ => false,
+                            }
+                    }
+                    _ => false,
                 })
             })
     }
 
-    pub(super) fn is_scalar(&self) -> bool {
+    pub(crate) fn is_scalar(&self) -> bool {
         matches!(self.target, Target::Scalar(_))
     }
 
