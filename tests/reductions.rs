@@ -200,6 +200,19 @@ fn ordered_averages_skip_null_values_not_null_keys() {
 }
 
 #[test]
+fn ordered_and_weighted_averages_keep_floating_division() {
+    let mut db = Session::default();
+    db.execute_one("set integer_division=true").unwrap();
+    let result = db
+        .execute_one(
+            "select avg(v order by k), avg(v order by k desc), weighted_avg(k,w)
+         from (values (1e16,1,2),(1e0,3,1),(-1e16,2,1)) t(v,k,w)",
+        )
+        .unwrap();
+    assert_eq!(result.rows, [vec![Real(1. / 3.), Real(0.), Real(1.75)]]);
+}
+
+#[test]
 fn only_live_average_keys_reserve_random_streams() {
     let mut db = Session::default();
     db.execute_one("select setseed(0.42)").unwrap();
