@@ -197,6 +197,7 @@ impl Expr {
                     format!("-{operand}")
                 }
             }
+            Self::Floor(x) => format!("floor({})", x.default_sql()?),
             Self::Random(_) | Self::SetSeed(..) => {
                 return Err("volatile defaults unsupported".into());
             }
@@ -206,6 +207,7 @@ impl Expr {
                 format!("xor({}, {})", l.default_sql()?, r.default_sql()?)
             }
             Self::Cast(x, ty) => format!("CAST({} AS {})", x.default_sql()?, ty.sql_name()?),
+            Self::Slash(l, _, r) => format!("({} / {})", l.default_sql()?, r.default_sql()?),
             Self::Binary(l, op, r) => format!("({} {op} {})", l.default_sql()?, r.default_sql()?),
             Self::And(l, r) => format!("({} AND {})", l.default_sql()?, r.default_sql()?),
             Self::Or(l, r) => format!("({} OR {})", l.default_sql()?, r.default_sql()?),
