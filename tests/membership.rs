@@ -403,6 +403,26 @@ fn correlated_row_inputs_fail_before_prepared_statement_registration() {
 }
 
 #[test]
+fn row_comparison_resolves_ctes_before_stored_tables() {
+    let mut db = Session::default();
+    db.execute_one("create table rhs(z int)").unwrap();
+    assert_eq!(db.execute_one("with rhs as (select 1 as i) select (1,2) = any(select i,2 from rhs) from (values(1)) o(i)").unwrap().rows, [vec![Bool(true)]]);
+    for sql in [
+        "select (1,2) = any(with rhs as (select 1 as i) select i,2 from rhs) from (values(1)) o(i)",
+        "select (1,2) in (with rhs(i) as (values(1)) select i,2 from rhs) from (values(1)) o(i)",
+    ] {
+        assert_eq!(db.execute_one(sql).unwrap().rows, [vec![Bool(true)]]);
+        db.execute_one(&format!("prepare p as {sql}")).unwrap();
+        assert_eq!(
+            db.execute_one("execute p").unwrap().rows,
+            [vec![Bool(true)]]
+        );
+    }
+    assert_eq!(db.execute_one("prepare p as select (1,2) in (with rhs as (select 1 as i) select z,2 from rhs) from (values(1)) o(z)").unwrap_err(),
+        "Not implemented Error: Correlated IN/ANY/ALL with multiple columns not yet supported");
+}
+
+#[test]
 fn declared_csv_columns_bind_without_reading_the_file_at_prepare() {
     let mut db = Session::default();
     db.execute_one("prepare p as select 42").unwrap();

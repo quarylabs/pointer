@@ -6,9 +6,9 @@ use std::{collections::HashSet, sync::Arc};
 
 #[derive(Clone)]
 pub(super) struct Cte {
-    name: String,
-    columns: Vec<String>,
-    query: Query,
+    pub(super) name: String,
+    pub(super) columns: Vec<String>,
+    pub(super) query: Query,
     recursive: bool,
 }
 
@@ -79,7 +79,7 @@ impl Query {
         names
     }
 
-    fn dependencies(&self) -> (HashSet<String>, Vec<usize>) {
+    pub(super) fn dependencies(&self) -> (HashSet<String>, Vec<usize>) {
         self.dependencies_for(&self.terms, &self.inputs)
     }
 

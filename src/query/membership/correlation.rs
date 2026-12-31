@@ -1,5 +1,39 @@
 use crate::query::{Catalog, Item, Query, Relation, Source, Term};
 use crate::{Binding, Expr, Result};
+use std::borrow::Cow;
+
+#[derive(Clone)]
+struct Names<'a> {
+    catalog: &'a Catalog,
+    ctes: std::collections::HashMap<String, Option<Vec<String>>>,
+}
+
+impl Names<'_> {
+    fn with_ctes(&self, query: &Query) -> Cow<'_, Self> {
+        if query.ctes.is_empty() {
+            return Cow::Borrowed(self);
+        }
+        let mut names = self.clone();
+        for index in query.dependencies().1.into_iter().rev() {
+            let cte = &query.ctes[index];
+            let columns = cte.query.output_names(&names).and_then(|mut columns| {
+                columns
+                    .get_mut(..cte.columns.len())?
+                    .clone_from_slice(&cte.columns);
+                Some(columns)
+            });
+            names.ctes.insert(cte.name.clone(), columns);
+        }
+        Cow::Owned(names)
+    }
+
+    fn table(&self, name: &str) -> Option<Vec<String>> {
+        match self.ctes.get(name) {
+            Some(columns) => columns.clone(),
+            None => Some(self.catalog.tables.get(name)?.table.data.names.clone()),
+        }
+    }
+}
 
 // PREPARE must not evaluate expressions or require parameter values. Resolve only
 // names, with the inner FROM taking precedence over the containing SELECT.
@@ -11,11 +45,26 @@ impl Query {
     }
 
     pub(crate) fn check_row_inputs(&self, catalog: &Catalog) -> Result<()> {
+        if !self.has_row_inputs() {
+            return Ok(());
+        }
+        self.check_inputs(&Names {
+            catalog,
+            ctes: Default::default(),
+        })
+    }
+
+    fn output_names(&self, names: &Names) -> Option<Vec<String>> {
+        self.terms.first()?.output_names(&names.with_ctes(self))
+    }
+
+    fn check_inputs(&self, names: &Names) -> Result<()> {
+        let names = names.with_ctes(self);
         for input in &self.inputs {
-            input.query.check_row_inputs(catalog)?;
+            input.query.check_inputs(&names)?;
             if input.multi_column
-                && let Some(outer) = self.terms.get(input.term).and_then(|t| t.scope(catalog))
-                && input.query.references_outer(catalog, &outer)
+                && let Some(outer) = self.terms.get(input.term).and_then(|t| t.scope(&names))
+                && input.query.references_outer(&names, &outer)
             {
                 return Err("Not implemented Error: Correlated IN/ANY/ALL with multiple columns not yet supported".into());
             }
@@ -23,12 +72,13 @@ impl Query {
         Ok(())
     }
 
-    fn references_outer(&self, catalog: &Catalog, outer: &[Binding]) -> bool {
+    fn references_outer(&self, names: &Names, outer: &[Binding]) -> bool {
+        let names = names.with_ctes(self);
         self.terms.iter().zip(&self.references).any(|(term, refs)| {
             if let Term::Grouped(query) = term {
-                return query.references_outer(catalog, outer);
+                return query.references_outer(&names, outer);
             }
-            let Some(local) = term.scope(catalog) else {
+            let Some(local) = term.scope(&names) else {
                 return false;
             };
             refs.iter().any(|(qualifier, name)| {
@@ -40,48 +90,48 @@ impl Query {
 }
 
 impl Term {
-    fn scope(&self, catalog: &Catalog) -> Option<Vec<Binding>> {
+    fn scope(&self, names: &Names) -> Option<Vec<Binding>> {
         let mut scope = vec![];
         if let Term::Select { sources, .. } = self {
             for chain in sources {
-                chain.first.extend_scope(catalog, &mut scope)?;
+                chain.first.extend_scope(names, &mut scope)?;
                 for (_, source, _) in &chain.joins {
-                    source.extend_scope(catalog, &mut scope)?;
+                    source.extend_scope(names, &mut scope)?;
                 }
             }
         }
         Some(scope)
     }
 
-    fn output_names(&self, catalog: &Catalog) -> Option<Vec<String>> {
+    fn output_names(&self, names: &Names) -> Option<Vec<String>> {
         match self {
             Term::Values(rows) => Some(
                 (0..rows.first()?.len())
                     .map(|i| format!("col{i}"))
                     .collect(),
             ),
-            Term::Grouped(q) => q.terms.first()?.output_names(catalog),
+            Term::Grouped(q) => q.output_names(names),
             Term::Select { items, .. } => {
-                let mut names = vec![];
+                let mut output = vec![];
                 for item in items {
                     match item {
                         Item::Expression(_, Some(name))
                         | Item::Aggregate(_, Some(name))
-                        | Item::Window(_, Some(name)) => names.push(name.to_ascii_lowercase()),
-                        Item::Expression(Expr::Column(_, name), None) => names.push(name.clone()),
+                        | Item::Window(_, Some(name)) => output.push(name.to_ascii_lowercase()),
+                        Item::Expression(Expr::Column(_, name), None) => output.push(name.clone()),
                         Item::Star | Item::QualifiedStar(_) => {
-                            for binding in self.scope(catalog)? {
+                            for binding in self.scope(names)? {
                                 if matches!(item, Item::Star)
                                     || matches!(item, Item::QualifiedStar(q) if binding.table.as_ref() == Some(q))
                                 {
-                                    names.push(binding.name);
+                                    output.push(binding.name);
                                 }
                             }
                         }
-                        _ => names.push(format!("expr{}", names.len())),
+                        _ => output.push(format!("expr{}", output.len())),
                     }
                 }
-                Some(names)
+                Some(output)
             }
             _ => None,
         }
@@ -89,10 +139,10 @@ impl Term {
 }
 
 impl Source {
-    fn extend_scope(&self, catalog: &Catalog, scope: &mut Vec<Binding>) -> Option<()> {
+    fn extend_scope(&self, names: &Names, scope: &mut Vec<Binding>) -> Option<()> {
         let names = match &self.relation {
-            Relation::Table(name) => catalog.tables.get(name)?.table.data.names.clone(),
-            Relation::Derived(q) => q.terms.first()?.output_names(catalog)?,
+            Relation::Table(name) => names.table(name)?,
+            Relation::Derived(q) => q.output_names(names)?,
             Relation::Range(kind, ..) => vec![kind.name().to_owned()],
             Relation::Autocomplete(_) => crate::query::autocomplete::column_names(),
             Relation::Csv(scan) => scan.declared_names()?,
