@@ -50,6 +50,13 @@ pub(super) struct Stream {
     engine: OnceLock<Mutex<Pcg>>,
 }
 
+// Each expanded projection gets its own stream on the same connection.
+impl Clone for Stream {
+    fn clone(&self) -> Self {
+        Self::new(self.connection.clone())
+    }
+}
+
 impl Stream {
     pub(super) fn new(connection: Connection) -> Self {
         Self {

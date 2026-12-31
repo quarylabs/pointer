@@ -585,6 +585,16 @@ impl Predicate {
             }
     }
 
+    pub(crate) fn visit(&mut self, mut f: impl FnMut(&mut Expr) -> Result<()>) -> Result<()> {
+        f(&mut self.probe)?;
+        if let Candidates::Expressions(xs) | Candidates::List(xs, _) = &mut self.candidates {
+            for x in xs {
+                f(x)?;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn bind(
         &mut self,
         mut bind: impl FnMut(&mut Expr) -> Result<()>,

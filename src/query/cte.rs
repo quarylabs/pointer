@@ -2,7 +2,10 @@ use super::{
     Catalog, MAX_PRODUCT_ROWS, Parser, Query, Relation, Result, StoredTable, Table, Term, Token,
     Type, Value,
 };
-use std::{collections::HashSet, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 #[derive(Clone)]
 pub(super) struct Cte {
@@ -49,14 +52,33 @@ impl Parser {
     }
 }
 
+// Multiple consumers can refer to the same CTE. Preserve spelling if any
+// consumer needs it for selector binding.
+#[derive(Default)]
+struct Sources {
+    names: HashMap<String, bool>,
+}
+
+impl Sources {
+    fn add(&mut self, name: String, preserve_names: bool) {
+        *self.names.entry(name).or_default() |= preserve_names;
+    }
+
+    fn extend(&mut self, other: Self) {
+        for (name, preserve) in other.names {
+            self.add(name, preserve);
+        }
+    }
+}
+
 impl Query {
     // Walk backwards so a definition can only use earlier bindings. Nested
     // queries contribute just their free names, not names they shadow.
-    fn source_names(terms: &[Term]) -> HashSet<String> {
-        let mut names = HashSet::new();
+    fn source_names(terms: &[Term], preserve: bool) -> Sources {
+        let mut names = Sources::default();
         for term in terms {
             if let Term::Grouped(q) = term {
-                names.extend(q.dependencies().0);
+                names.extend(q.dependencies(preserve).0);
             } else if let Term::Select { sources, .. } = term {
                 for chain in sources {
                     for source in
@@ -64,9 +86,9 @@ impl Query {
                     {
                         match &source.relation {
                             Relation::Table(name) => {
-                                names.insert(name.clone());
+                                names.add(name.clone(), preserve);
                             }
-                            Relation::Derived(q) => names.extend(q.dependencies().0),
+                            Relation::Derived(q) => names.extend(q.dependencies(preserve).0),
                             Relation::Range(..)
                             | Relation::Autocomplete(_)
                             | Relation::Csv(_)
@@ -79,36 +101,40 @@ impl Query {
         names
     }
 
-    fn dependencies(&self) -> (HashSet<String>, Vec<usize>) {
-        self.dependencies_for(&self.terms, &self.inputs)
+    fn dependencies(&self, inherited: bool) -> (Sources, Vec<(usize, bool)>) {
+        self.dependencies_for(&self.terms, &self.inputs, inherited || self.preserve_names)
     }
 
     fn dependencies_for(
         &self,
         terms: &[Term],
         inputs: &[super::membership::Input],
-    ) -> (HashSet<String>, Vec<usize>) {
-        let mut names = Self::source_names(terms);
+        preserve: bool,
+    ) -> (Sources, Vec<(usize, bool)>) {
+        let mut sources = Self::source_names(terms, preserve);
         for input in inputs {
-            names.extend(input.query.dependencies().0);
+            sources.extend(input.query.dependencies(false).0);
         }
         let mut used = vec![];
         for (index, cte) in self.ctes.iter().enumerate().rev() {
-            if names.remove(&cte.name) {
-                used.push(index);
-                let (mut inputs, _) = cte.query.dependencies();
+            if let Some(required) = sources.names.remove(&cte.name) {
+                used.push((index, required));
+                let (mut inputs, _) = cte.query.dependencies(required);
                 if cte.recursive && cte.query.terms.len() > 1 && cte.query.ctes.is_empty() {
-                    inputs.remove(&cte.name);
+                    inputs.names.remove(&cte.name);
                     // Only the recursive member shadows an outer seed with the same name.
-                    inputs.extend(Self::source_names(&cte.query.terms[..1]));
+                    inputs.extend(Self::source_names(
+                        &cte.query.terms[..1],
+                        required || cte.query.preserve_names,
+                    ));
                     for input in &cte.query.inputs[..cte.query.anchor_inputs] {
-                        inputs.extend(input.query.dependencies().0);
+                        inputs.extend(input.query.dependencies(false).0);
                     }
                 }
-                names.extend(inputs);
+                sources.extend(inputs);
             }
         }
-        (names, used)
+        (sources, used)
     }
 }
 
@@ -117,11 +143,14 @@ impl Catalog {
         // Catalog clones share the original tables. Bindings never enter the
         // transaction or replace the target of an INSERT.
         let mut scope = self.clone();
-        let (_, mut used) = q.dependencies();
-        for (index, cte) in std::mem::take(&mut q.ctes).into_iter().enumerate() {
-            if used.last() == Some(&index) {
+        let (_, mut used) = q.dependencies(false);
+        for (index, mut cte) in std::mem::take(&mut q.ctes).into_iter().enumerate() {
+            if let Some(&(next, preserve)) = used.last()
+                && next == index
+            {
                 used.pop();
                 let name = cte.name.clone();
+                cte.query.preserve_names |= preserve;
                 let table = cte.evaluate(&scope, catalog)?;
                 scope.bind_cte(name, table);
             }
@@ -147,9 +176,11 @@ impl Cte {
                 .dependencies_for(
                     &self.query.terms[1..],
                     &self.query.inputs[self.query.anchor_inputs..],
+                    self.query.preserve_names,
                 )
                 .0
-                .contains(&self.name);
+                .names
+                .contains_key(&self.name);
         let step = if recursive {
             if self.query.terms.len() != 2
                 || !self.query.ctes.is_empty()
@@ -170,17 +201,22 @@ impl Cte {
                 terms: vec![member],
                 inputs: step_inputs.into(),
                 membership: self.query.membership,
+                preserve_names: self.query.preserve_names,
                 ..Query::default()
             })
         } else {
             None
         };
+        let preserve_names = self.query.preserve_names;
         let mut result = scope.scoped_query(self.query, catalog, super::Destination::Read, None)?;
         let names = &mut result.data.names;
         if self.columns.len() > names.len() {
             return Err("too many column aliases".into());
         }
         names[..self.columns.len()].clone_from_slice(&self.columns);
+        if preserve_names {
+            super::columns::unique_names(names);
+        }
         let Some(step) = step else {
             result.promote_wide_doubles()?;
             return Ok(result);

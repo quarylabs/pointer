@@ -83,6 +83,8 @@ struct Parser {
     lookups: variables::Lookups,
     prepared_division: Option<bool>,
     qualify_windows: Option<Vec<query::Window>>,
+    // None outside a projection; otherwise tracks whether the projection expands.
+    projection_columns: Option<bool>,
     parameters: Option<prepared::Parameters>,
     current_threads: Option<Arc<OnceLock<i32>>>,
     tokens: std::vec::IntoIter<Token>,
@@ -162,6 +164,9 @@ impl Parser {
             )
         {
             self.conditional_call(depth + 1)?
+        } else if self.projection_columns.is_some() && self.function("columns") {
+            self.projection_columns = Some(true);
+            Expr::Columns(Arc::new(self.columns_selector()?))
         } else if self.function("concat") {
             let mut args = vec![self.expr(0, depth + 1)?];
             while self.eat(Token::Comma) {
@@ -346,7 +351,7 @@ impl Binding {
         let mut matches = names
             .iter()
             .enumerate()
-            .filter(|(_, b)| b.name == name)
+            .filter(|(_, b)| b.name.eq_ignore_ascii_case(name))
             .filter_map(|(i, b)| b.resolve(qualifier).map(|slot| (i, slot)));
         let found = matches.next();
         if matches.next().is_some() {
@@ -372,6 +377,7 @@ impl Binding {
 
 #[derive(Clone)]
 enum Expr {
+    Columns(Arc<query::Selector>),
     Random(Arc<random::Stream>),
     SetSeed(random::Connection, Box<Expr>),
     Case(Box<Case>),
@@ -458,16 +464,19 @@ impl Expr {
             Self::Slot(i) => slot == Dependency::Group(Some(*i)),
             // Scalars are independent of the group key but not foldable constants.
             Self::Scalar(_) => matches!(slot, Dependency::Group(_)),
-            Self::Column(..) => false,
+            Self::Columns(_) | Self::Column(..) => false,
             _ => true,
         })
     }
 
-    fn references_alias(&self, alias: &str) -> bool {
+    fn references_alias(&self, generated: bool, matches_alias: impl Fn(&str) -> bool) -> bool {
         !self.all_nodes(&|expr| {
             !matches!(expr, Self::Column(table, name)
-                if table.as_deref().is_none_or(|t| t == "alias")
-                    && name.eq_ignore_ascii_case(alias))
+            if match table.as_deref() {
+                Some("alias") => generated || matches_alias(name),
+                None => matches_alias(name),
+                _ => false,
+            })
         })
     }
 
@@ -485,7 +494,11 @@ impl Expr {
             Self::Concat(args) | Self::Like(_, args) => args.iter().all(|arg| arg.all_nodes(check)),
             Self::Regex(call) => call.args.iter().all(|arg| arg.all_nodes(check)),
             Self::Variable(_) | Self::Parameter(_) | Self::Literal(_) | Self::Threads(_) => true,
-            Self::Column(..) | Self::Slot(_) | Self::Random(_) | Self::Scalar(_) => true,
+            Self::Columns(_)
+            | Self::Column(..)
+            | Self::Slot(_)
+            | Self::Random(_)
+            | Self::Scalar(_) => true,
             Self::SetSeed(_, seed) => seed.all_nodes(check),
             Self::Floor(x)
             | Self::Not(x)
@@ -549,6 +562,7 @@ impl Expr {
             Self::Scalar(cell) if cell.lock().unwrap().is_none() => {
                 return Err("unresolved scalar subquery".into());
             }
+            Self::Columns(_) => return Err("COLUMNS requires a SELECT projection".into()),
             Self::In(p) => p.bind(
                 |x| x.bind_scope(names, aliases, offset, input_width, columns),
                 columns,
@@ -573,7 +587,9 @@ impl Expr {
                 let slot = if let Some((_, i)) = Binding::lookup(names, qualifier, name)? {
                     i
                 } else if qualifier.as_deref().is_none_or(|q| q == "alias") {
-                    let mut matches = aliases.iter_mut().filter(|a| a.name == *name);
+                    let mut matches = aliases
+                        .iter_mut()
+                        .filter(|a| a.name.eq_ignore_ascii_case(name));
                     let alias = matches
                         .next()
                         .ok_or_else(|| format!("unknown column {name}"))?;
@@ -656,7 +672,9 @@ impl Expr {
     }
     fn ty(&self, columns: &[Type]) -> Type {
         match self {
-            Self::Slash(..) | Self::Column(..) => unreachable!("unbound expression"),
+            Self::Slash(..) | Self::Columns(_) | Self::Column(..) => {
+                unreachable!("unbound expression")
+            }
             Self::Case(case) => case.ty,
             Self::Coalesce(_, ty) => *ty,
             Self::NullIf(x, _) => x.ty(columns),
@@ -838,6 +856,7 @@ impl Expr {
                 }
             }
             Self::Slot(i) => Ok(row[*i].clone()),
+            Self::Columns(_) => Err("unbound COLUMNS".into()),
             Self::Column(_, name) => Err(format!("unbound column {name}")),
             Self::In(p) => p.eval(row, false),
             Self::Scalar(cell) => Ok(cell

@@ -232,11 +232,7 @@ impl Case {
         Ok(format!("{sql} ELSE {} END", self.fallback.default_sql()?))
     }
 
-    pub(super) fn bind(
-        &mut self,
-        mut bind: impl FnMut(&mut Expr) -> Result<()>,
-        columns: &[Type],
-    ) -> Result<()> {
+    pub(super) fn visit(&mut self, mut bind: impl FnMut(&mut Expr) -> Result<()>) -> Result<()> {
         if let Some(x) = &mut self.operand {
             bind(x)?;
         }
@@ -246,7 +242,15 @@ impl Case {
             }
             bind(&mut arm.result)?;
         }
-        bind(&mut self.fallback)?;
+        bind(&mut self.fallback)
+    }
+
+    pub(super) fn bind(
+        &mut self,
+        bind: impl FnMut(&mut Expr) -> Result<()>,
+        columns: &[Type],
+    ) -> Result<()> {
+        self.visit(bind)?;
         let ty = result_type(self.results(), columns)?;
         self.ty = ty;
         Ok(())
