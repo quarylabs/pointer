@@ -918,7 +918,7 @@ impl Session {
             if parser.eat(Token::SemiColon) {
                 continue;
             }
-            // Constant CASE/IF pruning decides which scalar results to discard.
+            // Constant filter and branch pruning decides which scalar results to discard.
             // Validate the batch now, but make that decision under the statement's
             // own collation, after any preceding SET or RESET.
             let tokens = parser.tokens.as_slice();
@@ -927,8 +927,11 @@ impl Session {
                 .position(|t| *t == Token::SemiColon)
                 .unwrap_or(tokens.len());
             let statement = &tokens[..end];
-            let conditional =
-                (0..end).any(|i| parser.at_keyword(i, "case") || parser.at_keyword(i, "if"));
+            let conditional = (0..end).any(|i| {
+                ["case", "if", "where", "coalesce", "ifnull"]
+                    .iter()
+                    .any(|k| parser.at_keyword(i, k))
+            });
             let replay = (conditional
                 && statement.iter().enumerate().any(|(i, t)| {
                     *t == Token::LParen

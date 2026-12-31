@@ -502,3 +502,25 @@ fn conditional_replay_keeps_the_seeded_connection() {
         .unwrap();
     assert_eq!(batch[3].rows, [vec![Value::Real(0.747204143391125)]]);
 }
+
+#[test]
+fn constant_filters_bind_before_discarding_subquery_results() {
+    let mut db = Session::default();
+    let batch = db
+        .execute(
+            "SET default_collation=nocase;
+         SELECT (SELECT 42) WHERE 'A'='a';
+         SELECT (SELECT i FROM range(2) t(i)) WHERE 'A'<>'a';
+         SELECT 1 IN (SELECT 1 WHERE 'A'='a'),
+                1 IN (SELECT 1 WHERE 'A' COLLATE C='a'),
+                1 IN (SELECT 1 WHERE ('A'='a')=true),
+                1 IN (SELECT 1 WHERE NULLIF('A','a') IS NULL);
+         RESET default_collation;
+         SELECT (SELECT 42) WHERE 'A'='a'",
+        )
+        .unwrap();
+    assert_eq!(batch[1].rows, [[Value::Int(42)]]);
+    assert!(batch[2].rows.is_empty());
+    assert_eq!(batch[3].rows, [[true, false, true, true].map(Value::Bool)]);
+    assert!(batch[5].rows.is_empty());
+}
