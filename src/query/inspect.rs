@@ -250,6 +250,9 @@ impl Expr {
                     format!("-{operand}")
                 }
             }
+            Self::Random(_) | Self::SetSeed(..) => {
+                return Err("volatile defaults unsupported".into());
+            }
             Self::Abs(x) => format!("abs({})", x.default_sql()?),
             Self::Cast(x, ty) => format!("CAST({} AS {})", x.default_sql()?, ty.sql_name()?),
             Self::Binary(l, op, r) => format!("({} {op} {})", l.default_sql()?, r.default_sql()?),
@@ -280,7 +283,7 @@ impl Expr {
                     _ => Self::Literal(value.clone()).default_sql()?,
                 }
             }
-            Self::Column(..) | Self::Slot(_) | Self::Parameter(_) => {
+            Self::Column(..) | Self::Slot(_) | Self::Parameter(_) | Self::Scalar(_) => {
                 return Err("invalid column default".into());
             }
         })

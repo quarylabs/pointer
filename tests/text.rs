@@ -1,6 +1,23 @@
 use pointer::{Session, Value::*};
 
 #[test]
+fn text_arguments_participate_in_random_stream_order() {
+    let results = Session::default()
+        .execute(
+            "set threads=1; select setseed(0.42);
+             select upper(if(random() > 0.7,'y','n')), random() from range(2)",
+        )
+        .unwrap();
+    assert_eq!(
+        results[2].rows,
+        [
+            vec![Text("Y".into()), Real(0.44176862017860546)],
+            vec![Text("N".into()), Real(0.329703331670152)],
+        ]
+    );
+}
+
+#[test]
 fn text_calls_distinguish_merged_and_qualified_using_keys() {
     let result = Session::default()
         .execute_one(
@@ -96,6 +113,28 @@ fn searches_count_characters_not_bytes() {
             Bool(false),
             Bool(true)
         ]]
+    );
+}
+
+#[test]
+fn replace_preserves_non_overlapping_matches_and_nulls() {
+    let result = Session::default()
+        .execute_one(
+            "select replace(s, p, r), replace(upper(s), upper(p), lower(r))
+             from (values ('🦆xy','🦆',''), ('abab','ab',''), ('aaa','aa','B'),
+                          ('ab','abc',''), ('abc','',null), (null,'a','b')) t(s,p,r)",
+        )
+        .unwrap();
+    assert_eq!(
+        result.rows,
+        [
+            vec![Text("xy".into()), Text("XY".into())],
+            vec![Text(String::new()), Text(String::new())],
+            vec![Text("Ba".into()), Text("bA".into())],
+            vec![Text("ab".into()), Text("AB".into())],
+            vec![Null, Null],
+            vec![Null, Null],
+        ]
     );
 }
 

@@ -224,3 +224,17 @@ fn described_numeric_defaults_preserve_variable_width() {
     let out = db.execute_one(&format!("select {bits}, {ty}")).unwrap();
     assert_eq!(out.rows, [vec![TinyInt(8), Text("TINYINT".into())]]);
 }
+
+#[test]
+fn exists_keeps_hidden_input_order_and_outer_aliases_without_evaluating_unused_calls() {
+    let mut db = Session::default();
+    let out = db.execute_one(
+        "select exists(select factorial(-1) from range(3) t(i) order by i limit 1),
+         exists((select floor(i) as n, factorial(-1) from range(3) t(i) order by i limit 1) order by n)"
+    ).unwrap();
+    assert_eq!(out.rows, [vec![Bool(true), Bool(true)]]);
+    assert!(
+        db.execute_one("select floor(i) from (values (1,2)) t(i,k) group by k")
+            .is_err()
+    );
+}
