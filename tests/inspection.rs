@@ -287,6 +287,19 @@ fn duckdb_columns_uses_visible_declarations_and_one_based_positions() {
 }
 
 #[test]
+fn duckdb_columns_sees_catalog_tables_not_shadowing_ctes() {
+    let mut db = Session::default();
+    db.execute_one("create table t(i double)").unwrap();
+    let out = db
+        .execute_one(
+            "with t(x) as (values (1))
+         select column_name, data_type from t cross join duckdb_columns() where table_name = 't'",
+        )
+        .unwrap();
+    assert_eq!(out.rows, [vec![text("i"), text("DOUBLE")]]);
+}
+
+#[test]
 fn duckdb_columns_reports_types_of_empty_query_results() {
     let mut db = Session::default();
     db.execute_one("create table metadata as select column_index as Pos, data_type as Ty from duckdb_columns() where false").unwrap();
