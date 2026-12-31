@@ -41,6 +41,7 @@ pub(crate) struct StoredTable {
     index_schema: Arc<()>,
     column_updates: Vec<Arc<()>>,
     schema: Arc<()>,
+    pub(super) batch: Option<Arc<super::compact::Batch>>,
     // Kept in row order. IDs survive deletes; revisions catch even same-value writes.
     versions: Arc<OnceLock<Vec<(u64, u64)>>>,
     next_id: u64,
@@ -236,12 +237,12 @@ pub(super) fn default_value(expr: Option<Expr>, ty: Type) -> Result<(Value, Opti
     match expr {
         Some(mut x) => {
             // Binding can fold away casts needed to replay the default.
-            let sql = x.default_sql();
+            let sql = x.default_sql()?;
             x.bind(&[], &[])?;
             let value = x.eval(&[])?;
             // Validate now, but preserve the constant if the column later changes type.
             value.clone().cast(ty)?;
-            Ok((value, Some(sql?)))
+            Ok((value, Some(sql)))
         }
         None => Ok((Value::Null, None)),
     }
@@ -272,6 +273,7 @@ impl StoredTable {
             schema: Arc::new(()),
             versions: Default::default(),
             indexes: Default::default(),
+            batch: None,
             next_id,
         }
     }
@@ -286,6 +288,15 @@ impl StoredTable {
     fn indexed(&self, slot: usize) -> bool {
         self.indexes.iter().any(|i| i.slot == slot)
             || self.constraints.iter().any(|key| key.indexes(slot))
+    }
+
+    pub(super) fn dense(&self) -> bool {
+        self.versions.get().is_none()
+    }
+
+    pub(super) fn install_batch(&mut self, batch: Arc<super::compact::Batch>) {
+        self.next_id += batch.len as u64;
+        self.batch = Some(batch);
     }
 
     // Until the first edit, row IDs are dense and all revisions are zero.
@@ -350,6 +361,7 @@ impl StoredTable {
         if !Arc::ptr_eq(&self.schema, &base.schema) || !Arc::ptr_eq(&local.schema, &base.schema) {
             return Err("transaction conflict: schema changed".into());
         }
+        self.expand(0)?;
         if !Arc::ptr_eq(&local.index_schema, &base.index_schema) {
             if !Arc::ptr_eq(&self.index_schema, &base.index_schema) {
                 return Err("transaction conflict: indexes changed".into());
@@ -384,7 +396,12 @@ impl StoredTable {
         }
         // Both writers may have allocated the same private IDs.
         let first = local.versions().partition_point(|v| v.0 < base.next_id);
-        self.append(local.table.data.rows[first..].to_vec())?;
+        let rows = if local.batch.is_some() {
+            local.page(first, local.len())?.data.rows
+        } else {
+            local.table.data.rows[first..].to_vec()
+        };
+        self.append(rows)?;
         // This is still the staged catalog: disjoint edits can collide on a key.
         for key in &self.constraints {
             key.check(self.table.data.rows.iter())?;
@@ -499,7 +516,7 @@ impl StoredTable {
         })
     }
 
-    fn bindings(&self, name: &str) -> Vec<crate::Binding> {
+    pub(super) fn bindings(&self, name: &str) -> Vec<crate::Binding> {
         self.table
             .data
             .names
@@ -795,6 +812,35 @@ impl Catalog {
             _ => None,
         };
         let stored = Arc::make_mut(self.tables.get_mut(&name).ok_or_else(missing)?);
+        let batch = stored.batch.clone();
+        let base_len = stored.table.data.rows.len();
+        stored.expand(0)?;
+        Self::mutate_rows(
+            stored,
+            self.pending_updates.get_mut(&name),
+            name,
+            change,
+            source,
+        )
+        .inspect_err(|_| {
+            // Edit validation rolls back row changes. Restore the storage layout too.
+            if batch.is_some() {
+                Arc::make_mut(&mut stored.table)
+                    .data
+                    .rows
+                    .truncate(base_len);
+                stored.batch = batch;
+            }
+        })
+    }
+
+    fn mutate_rows(
+        stored: &mut StoredTable,
+        pending: Option<&mut PendingUpdates>,
+        name: String,
+        change: Mutation,
+        source: Option<super::Input<'_>>,
+    ) -> Result<Output> {
         match change {
             Mutation::AddPrimary(def) => stored.add_constraint(def)?,
             Mutation::Delete(filter, returning) => {
@@ -886,7 +932,7 @@ impl Catalog {
                 }
                 // Indexed updates are delete/insert operations in DuckDB, not
                 // in-place changes that would block construction of an index.
-                if let Some(pending) = self.pending_updates.get_mut(&name)
+                if let Some(pending) = pending
                     && !updates.iter().any(|(slot, _)| stored.indexed(*slot))
                 {
                     for (offset, (slot, _)) in updates.iter().enumerate() {
