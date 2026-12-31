@@ -226,7 +226,8 @@ struct SelectProjection<'a, 'b> {
     catalog: &'a Catalog,
     sequence_page: Option<(usize, usize)>,
     runtime_end: Option<&'b mut dyn FnMut() -> Result<usize>>,
-    sort_exprs: &'a mut [Expr],
+    hidden_group: &'a mut Option<String>,
+    sort_exprs: &'a mut Vec<Expr>,
     mode: Projection<'a>,
     order: &'a [SortKey],
     deferred: Vec<membership::Input>,
@@ -370,7 +371,11 @@ enum SortColumn {
 }
 
 impl SortKey {
-    fn resolve(&self, branches: &[Vec<String>]) -> Result<std::ops::Range<usize>> {
+    fn resolve(
+        &self,
+        branches: &[Vec<String>],
+        hidden_group: Option<&str>,
+    ) -> Result<std::ops::Range<usize>> {
         let index = match &self.column {
             SortColumn::All => return Ok(0..branches[0].len()),
             SortColumn::Expression(i) => branches[0].len() + i,
@@ -387,7 +392,8 @@ impl SortKey {
                         }
                     }
                 }
-                slot.ok_or_else(|| format!("unknown ORDER BY column {name}"))?
+                slot.or_else(|| (hidden_group == Some(name)).then_some(branches[0].len()))
+                    .ok_or_else(|| format!("unknown ORDER BY column {name}"))?
             }
         };
         Ok(index..index + 1)
@@ -1974,13 +1980,14 @@ fn page_indices(
 
 fn order_by<'a>(
     order: &'a [SortKey],
+    hidden_group: Option<&str>,
     branches: &[Vec<String>],
     untyped: &[super::Row],
     types: &[Type],
 ) -> Result<impl Fn(&super::Row, &super::Row) -> std::cmp::Ordering + use<'a>> {
     let mut keys = vec![];
     for key in order {
-        for slot in key.resolve(branches)? {
+        for slot in key.resolve(branches, hidden_group)? {
             // VALUES and UNION ALL may mix incomparable types.
             let mut sample = None;
             for value in untyped
@@ -2150,7 +2157,7 @@ impl Catalog {
         }
         let mut keys = vec![];
         for key in &q.order {
-            for i in key.resolve(std::slice::from_ref(&names)).ok()? {
+            for i in key.resolve(std::slice::from_ref(&names), None).ok()? {
                 if table.types[slots[i]] == Type::TextList {
                     return None;
                 }
@@ -2551,6 +2558,7 @@ impl Catalog {
             }
             let compare = order_by(
                 &q.order,
+                None,
                 std::slice::from_ref(&table.data.names),
                 &[],
                 &table.types,
@@ -2571,6 +2579,7 @@ impl Catalog {
         let mut types: Vec<Type> = vec![];
         let mut branches: Vec<Vec<String>> = vec![];
         let mut grouped_aliases = vec![];
+        let mut hidden_group = None;
         let union = q.terms.len() > 1;
         let unordered = q.settings.as_ref().is_some_and(|s| {
             !s.get()
@@ -2717,6 +2726,7 @@ impl Catalog {
                         qualify,
                         SelectProjection {
                             catalog,
+                            hidden_group: &mut hidden_group,
                             mode: projection,
                             sequence_page: sequence_page.filter(|_| !distinct),
                             runtime_end: if streaming && !distinct {
@@ -2788,7 +2798,13 @@ impl Catalog {
         }
         if !q.order.is_empty() {
             let prefix = limit.map(|n| n.saturating_add(offset));
-            let compare = order_by(&q.order, &branches, &result.rows, &types)?;
+            let compare = order_by(
+                &q.order,
+                hidden_group.as_deref(),
+                &branches,
+                &result.rows,
+                &types,
+            )?;
             match prefix {
                 _ if offset >= result.rows.len() => {}
                 Some(0) => {}
@@ -2995,6 +3011,7 @@ impl Catalog {
             sort_exprs,
             deferred,
             order,
+            hidden_group,
         }: SelectProjection,
     ) -> Result<Table> {
         let mut types = vec![];
@@ -3203,13 +3220,34 @@ impl Catalog {
                 }
             }
         }
+        // Output names take precedence. Keep a single extra slot outside the visible schema.
+        if let Some(slot) = group
+            && sort_exprs.is_empty()
+        {
+            for key in order {
+                if let SortColumn::Name(name) = &key.column
+                    && !out.names.contains(name)
+                {
+                    let mut input = Expr::Column(None, name.clone());
+                    input.bind_scope(&names, &mut [], 0, columns.len(), &columns)?;
+                    if !matches!(input, Expr::Slot(i) if i == slot) {
+                        return Err("ungrouped column in ORDER BY".into());
+                    }
+                    if hidden_group.is_none() {
+                        *hidden_group = Some(name.clone());
+                        sort_exprs.push(Expr::Slot(slot));
+                        types.push(columns[slot]);
+                    }
+                }
+            }
+        }
         // Resolve ordinals against the expanded visible width, before volatile projections run.
         for key in order {
-            key.resolve(std::slice::from_ref(&out.names))?;
+            key.resolve(std::slice::from_ref(&out.names), hidden_group.as_deref())?;
         }
         // Inside an expression, input names take precedence over SELECT aliases.
-        // Bare ORDER BY names still resolve against the visible output.
-        if !sort_exprs.is_empty() {
+        // Visible names take precedence over hidden group keys.
+        if !sort_exprs.is_empty() && hidden_group.is_none() {
             let restricted = group.is_some()
                 || !aggregates.is_empty()
                 || !windows.is_empty()
@@ -3246,7 +3284,9 @@ impl Catalog {
                     keep[..exprs.len()].fill(true);
                 }
                 for key in order {
-                    for slot in key.resolve(std::slice::from_ref(&out.names))? {
+                    for slot in
+                        key.resolve(std::slice::from_ref(&out.names), hidden_group.as_deref())?
+                    {
                         keep[slot] = true;
                     }
                 }
