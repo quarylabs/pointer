@@ -106,6 +106,20 @@ fn distinct_on_another_aggregate_does_not_filter_compensated_inputs() {
 }
 
 #[test]
+fn filters_apply_independently_alongside_sample_deviation() {
+    let out = Session::default()
+        .execute_one(
+            "SELECT fsum(i) FILTER (WHERE i < 2), favg(i) FILTER (WHERE i > 1),
+                    stddev_samp(i) FROM range(4) t(i)",
+        )
+        .unwrap();
+    assert_eq!(
+        out.rows,
+        [vec![Real(1.0), Real(2.5), Real(1.2909944487358056)]]
+    );
+}
+
+#[test]
 fn accepts_narrow_integer_inputs() {
     let out = Session::default()
         .execute_one("SELECT fsum(i::TINYINT), favg(i::SMALLINT) FROM range(4) t(i)")

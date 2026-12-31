@@ -692,9 +692,10 @@ impl Catalog {
         }
         // Finish scanning before borrowing the target for writes, including self joins.
         let source = match &mut change {
-            Mutation::Update { sources, .. } if !sources.is_empty() => {
-                Some(self.scan_sources(std::mem::take(sources))?.into_owned())
-            }
+            Mutation::Update { sources, .. } if !sources.is_empty() => Some(
+                self.scan_sources(std::mem::take(sources), self)?
+                    .into_owned(),
+            ),
             _ => None,
         };
         let stored = Arc::make_mut(self.tables.get_mut(&name).ok_or_else(missing)?);

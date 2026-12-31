@@ -1,5 +1,6 @@
 use super::{Aggregate, AggregateKind, Expr, Parser, Result, Token, Type, Value};
 
+#[derive(Clone)]
 pub(crate) struct Compensated {
     output: Expr,
     average: bool,
@@ -62,6 +63,7 @@ impl Parser {
         Ok(Some(Aggregate {
             arg,
             distinct: false,
+            filter: None,
             kind: AggregateKind::Compensated(Box::new(Compensated {
                 output,
                 average,
