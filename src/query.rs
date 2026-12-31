@@ -1,4 +1,5 @@
 mod autocomplete;
+pub(crate) use autocomplete::execution_tokens;
 mod compact;
 mod constraint;
 mod cte;
@@ -345,7 +346,9 @@ impl SortKey {
                 let mut slot = None;
                 for names in branches {
                     for (i, n) in names.iter().enumerate() {
-                        if n == name && slot.replace(i).is_some_and(|old| old != i) {
+                        if n.eq_ignore_ascii_case(name)
+                            && slot.replace(i).is_some_and(|old| old != i)
+                        {
                             return Err(format!("ambiguous ORDER BY column {name}"));
                         }
                     }
@@ -437,6 +440,7 @@ pub(super) struct Aggregate {
     kind: AggregateKind,
     arg: Expr,
     distinct: bool,
+    filter: Option<Box<Expr>>,
 }
 
 #[derive(Default)]
@@ -478,6 +482,9 @@ impl Aggregate {
     // Direct column reductions can borrow values instead of evaluating and
     // cloning a scalar for each input row.
     fn reduce(&self, rows: &[super::Row], columns: &[Type]) -> Option<Value> {
+        if self.filter.is_some() {
+            return None;
+        }
         let result = match (&self.kind, &self.arg, self.distinct) {
             (AggregateKind::Count, Expr::Literal(Value::Int(1)), false) => {
                 Value::BigInt(rows.len() as i64)
@@ -646,6 +653,7 @@ pub(super) struct FromItem {
 #[derive(Clone)]
 enum Condition {
     Cross,
+    Natural,
     On(Expr),
     Using(Vec<String>),
 }
@@ -684,32 +692,53 @@ impl Input<'_> {
         let mut predicates = vec![];
         let mut coalesce = vec![];
         self.columns.extend_from_slice(&right.columns);
-        match condition {
-            Condition::Cross => (),
-            Condition::On(expr) => predicates.push(expr),
-            Condition::Using(keys) => {
-                for key in keys {
-                    let (li, l) = super::Binding::using_key(&self.names, &key)?;
-                    let (ri, r) = super::Binding::using_key(&right.names, &key)?;
-                    let r = left_width + r;
-                    predicates.push(Expr::Binary(
-                        Box::new(Expr::Slot(l)),
-                        Token::Eq,
-                        Box::new(Expr::Slot(r)),
-                    ));
-                    right.names[ri].visible = None;
-                    if kind == Join::Right {
-                        self.names[li].visible = Some(r);
-                    } else if kind == Join::Full {
-                        let ty = self.columns[l].common(self.columns[r]);
-                        if ty == Type::Mixed {
-                            return Err(format!("incompatible USING types for {key}"));
-                        }
-                        self.names[li].visible = Some(self.columns.len());
-                        coalesce.push((l, r));
-                        self.columns.push(ty);
-                    }
+        let keys = match condition {
+            Condition::Cross => vec![],
+            Condition::On(expr) => {
+                predicates.push(expr);
+                vec![]
+            }
+            Condition::Using(keys) => keys,
+            Condition::Natural => {
+                let candidates: HashSet<_> = right
+                    .names
+                    .iter()
+                    .filter(|b| b.visible.is_some())
+                    .map(|b| b.name.to_ascii_lowercase())
+                    .collect();
+                let keys: Vec<_> = self
+                    .names
+                    .iter()
+                    .filter(|b| b.visible.is_some())
+                    .map(|b| b.name.to_ascii_lowercase())
+                    .filter(|name| candidates.contains(name))
+                    .collect();
+                if keys.is_empty() {
+                    return Err("No columns found to join on in NATURAL JOIN".into());
                 }
+                keys
+            }
+        };
+        for key in keys {
+            let (li, l) = super::Binding::using_key(&self.names, &key)?;
+            let (ri, r) = super::Binding::using_key(&right.names, &key)?;
+            let r = left_width + r;
+            predicates.push(Expr::Binary(
+                Box::new(Expr::Slot(l)),
+                Token::Eq,
+                Box::new(Expr::Slot(r)),
+            ));
+            right.names[ri].visible = None;
+            if kind == Join::Right {
+                self.names[li].visible = Some(r);
+            } else if kind == Join::Full {
+                let ty = self.columns[l].common(self.columns[r]);
+                if ty == Type::Mixed {
+                    return Err(format!("incompatible USING types for {key}"));
+                }
+                self.names[li].visible = Some(self.columns.len());
+                coalesce.push((l, r));
+                self.columns.push(ty);
             }
         }
         self.names
@@ -804,10 +833,7 @@ impl Source {
 
     fn constant_value(&self, expr: &Expr) -> Option<Value> {
         let Expr::Column(table, name) = expr else {
-            return expr
-                .literal_expression()
-                .then(|| expr.eval(&[]).ok())
-                .flatten();
+            return expr.literal_value();
         };
         if table
             .as_deref()
@@ -849,10 +875,7 @@ impl Source {
             }
             _ => return None,
         };
-        value
-            .literal_expression()
-            .then(|| value.eval(&[]).ok())
-            .flatten()
+        value.literal_value()
     }
 
     // Only fold a predicate when its inputs are fixed by the derived projection.
@@ -882,6 +905,7 @@ impl Source {
         self.alias.as_deref().or(match &self.relation {
             Relation::Table(name) => Some(name),
             Relation::Range(kind, ..) => Some(kind.name()),
+            Relation::Tokenize(_) => Some("sql_tokenize"),
             Relation::Autocomplete(_) => Some("sql_auto_complete"),
             Relation::DatabaseSize => Some("pragma_database_size"),
             Relation::Derived(_) | Relation::Csv(_) => None,
@@ -893,6 +917,7 @@ enum Relation {
     Table(String),
     Derived(Query),
     DatabaseSize,
+    Tokenize(Box<Expr>),
     Autocomplete(Box<autocomplete::Arguments>),
     Range(RangeKind, Vec<Expr>, Option<usize>),
     Csv(Box<csv::Scan>),
@@ -1054,6 +1079,7 @@ impl Parser {
             kind,
             arg,
             distinct,
+            filter: None,
         }))
     }
 
@@ -1357,7 +1383,19 @@ impl Parser {
                         self.expect(Token::Period)?;
                         self.expect(Token::Mul)?;
                         items.push(Item::QualifiedStar(table))
-                    } else if let Some(agg) = self.aggregate()? {
+                    } else if let Some(mut agg) = self.aggregate()? {
+                        if self.function("filter") {
+                            self.keyword("where");
+                            let predicate = self.expr(0, 0)?;
+                            if let AggregateKind::Reduce(Reduction::Positional(position)) =
+                                &mut agg.kind
+                            {
+                                position.filter = Some(predicate);
+                            } else {
+                                agg.filter = Some(Box::new(predicate));
+                            }
+                            self.expect(Token::RParen)?;
+                        }
                         items.push(Item::Aggregate(agg, self.alias()?))
                     } else if let Some(window) = self.ranking_window()? {
                         items.push(Item::Window(window, self.alias()?))
@@ -1649,9 +1687,23 @@ impl Parser {
             loop {
                 let first = self.source(depth)?;
                 let mut joins = vec![];
-                while let Some(kind) = self.join_kind()? {
+                loop {
+                    let natural = self.keyword("natural");
+                    let Some(kind) = self.join_kind()? else {
+                        if natural {
+                            return Err("expected JOIN after NATURAL".into());
+                        }
+                        break;
+                    };
                     let right = self.source(depth)?;
-                    let condition = self.join_condition(kind)?;
+                    let condition = if natural {
+                        if kind == Join::Cross {
+                            return Err("NATURAL CROSS JOIN is not supported".into());
+                        }
+                        Condition::Natural
+                    } else {
+                        self.join_condition(kind)?
+                    };
                     joins.push((kind, right, condition));
                 }
                 sources.push(FromItem { first, joins });
@@ -1667,6 +1719,14 @@ impl Parser {
             let q = self.query(depth + 1)?;
             self.expect(Token::RParen)?;
             Relation::Derived(q)
+        } else if self.function("sql_tokenize") {
+            let inputs = self.inputs.len();
+            let sql = self.expr(0, 0)?;
+            self.expect(Token::RParen)?;
+            if self.inputs.len() != inputs {
+                return Err("Table function cannot contain subqueries".into());
+            }
+            Relation::Tokenize(Box::new(sql))
         } else if self.function("sql_auto_complete") {
             Relation::Autocomplete(Box::new(self.autocomplete_args()?))
         } else if self.function("pragma_database_size") {
@@ -2582,6 +2642,7 @@ impl Catalog {
                 table.promote_wide_doubles()?;
                 Cow::Owned(table)
             }
+            Relation::Tokenize(arg) => Cow::Owned(self.sql_tokenize(*arg)?),
             Relation::Autocomplete(arg) => Cow::Owned(catalog.autocomplete(*arg)?),
             Relation::DatabaseSize => Cow::Owned(catalog.database_size()?),
             Relation::Csv(scan) => Cow::Owned(scan.read(self)?),
@@ -2787,9 +2848,9 @@ impl Catalog {
                     }
                     out.names
                         .push(alias.unwrap_or_else(|| format!("expr{}", exprs.len())));
+                    types.push(window.ty());
                     windows.push((exprs.len(), window));
                     exprs.push(Expr::Literal(Value::Null));
-                    types.push(Type::Int);
                 }
                 Item::Aggregate(mut agg, alias) => {
                     out.names.push(
@@ -2801,6 +2862,9 @@ impl Catalog {
                         expr.bind_scope(&names, &mut [], 0, columns.len(), &columns)
                     };
                     bind_input(&mut agg.arg)?;
+                    if let Some(predicate) = &mut agg.filter {
+                        bind_input(predicate)?;
+                    }
                     if let AggregateKind::Reduce(Reduction::Positional(position)) = &mut agg.kind {
                         if let Some(predicate) = &mut position.filter {
                             bind_input(predicate)?;
@@ -2995,6 +3059,9 @@ impl Catalog {
         // Pruned aggregate inputs must not consume seeded streams.
         for (_, agg, _) in &aggregates {
             agg.arg.initialize_random();
+            if let Some(predicate) = &agg.filter {
+                predicate.initialize_random();
+            }
             match &agg.kind {
                 AggregateKind::Reduce(Reduction::Positional(position)) => {
                     if let Some(predicate) = &position.filter {
@@ -3154,6 +3221,15 @@ impl Catalog {
             };
             for (i, agg, seen) in &mut aggregates {
                 let mut value = agg.arg.eval(row)?;
+                if let Some(predicate) = &agg.filter
+                    && !predicate.matches_filter(row, true)?
+                {
+                    // Both arguments must still be evaluated on excluded rows.
+                    if let AggregateKind::Reduce(Reduction::ArgExtreme { key, .. }) = &agg.kind {
+                        key.eval(row)?;
+                    }
+                    continue;
+                }
                 if value == Value::Null && !matches!(agg.kind, AggregateKind::Reduce(_)) {
                     continue;
                 }
@@ -3174,6 +3250,12 @@ impl Catalog {
             Cow::Owned(rows) => rows.into_iter().try_for_each(|row| visit(&row))?,
         }
         for (i, agg, _) in aggregates {
+            if let AggregateKind::Reduce(Reduction::StddevSamp(samples)) = &agg.kind {
+                for (row, sample) in out.rows.iter_mut().zip(samples) {
+                    row[i] = sample.stddev();
+                }
+                continue;
+            }
             if let AggregateKind::Reduce(Reduction::WeightedAvg { totals, .. }) = &agg.kind {
                 // Built-in macros always use floating division, even under integer_division.
                 for (row, total) in out.rows.iter_mut().zip(totals) {
