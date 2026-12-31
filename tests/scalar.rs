@@ -1816,6 +1816,21 @@ fn discarded_sum_still_executes_independent_union_inputs() {
 }
 
 #[test]
+fn derived_union_cte_shadows_outer_source_without_hiding_outer_slots() {
+    let rows = Session::default()
+        .execute_one(
+            "with nums as (select 100 as i)
+         select (select sum(x) from (
+             with nums as (select 7 as i)
+             select i from nums union all select o.i
+         ) t(x)), i from nums o",
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(rows, [vec![HugeInt(107), Int(100)]]);
+}
+
+#[test]
 fn derived_union_sum_binds_every_arm_per_row() {
     let mut db = Session::default();
     for arms in [

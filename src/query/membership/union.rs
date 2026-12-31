@@ -70,7 +70,6 @@ pub(super) fn supported(query: &Query) -> bool {
         )
         && source.joins.is_empty()
         && source.first.columns.len() <= 1
-        && input.ctes.is_empty()
         && input.inputs.is_empty()
         && input.order.is_empty()
         && input.limit.is_none()
@@ -104,8 +103,15 @@ impl Plan {
             unreachable!()
         };
         let source = sources.pop().unwrap().first;
-        let Relation::Derived(input) = source.relation else {
+        let Relation::Derived(mut input) = source.relation else {
             unreachable!()
+        };
+        let derived;
+        let scope = if input.ctes.is_empty() {
+            scope
+        } else {
+            derived = scope.with_scope(&mut input, catalog)?;
+            &derived
         };
         let mut name = source.columns.into_iter().next();
         let mut arms = Vec::new();
