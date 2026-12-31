@@ -48,6 +48,11 @@ impl Query {
 }
 impl Parser {
     pub(super) fn inspection(&mut self) -> Result<Term> {
+        if self.keyword("all") {
+            self.keyword("tables");
+            self.prefixes.push(crate::attachment::Prefix::AllCatalogs);
+            return Ok(Term::ShowAllTables);
+        }
         if self.keyword("tables") {
             return Ok(Term::ShowTables);
         }
@@ -56,6 +61,70 @@ impl Parser {
 }
 
 impl Catalog {
+    pub(super) fn show_all_tables(&self) -> Result<Table> {
+        let mut entries = Vec::new();
+        if !self.schema_only {
+            let others = self.scope.iter().flat_map(|scope| scope.others.values());
+            for catalog in std::iter::once(self).chain(others) {
+                for (key, stored) in &catalog.tables {
+                    let schema = catalog
+                        .schemas
+                        .get(key.schema.as_ref())
+                        .map_or(key.schema.as_ref(), String::as_str);
+                    entries.push((
+                        (
+                            catalog.database_name(),
+                            schema,
+                            stored.display_name.as_str(),
+                        ),
+                        stored,
+                    ));
+                }
+            }
+            entries.sort_unstable_by_key(|(name, _)| *name);
+        }
+        let mut rows = Vec::with_capacity(entries.len());
+        for ((database, schema, name), stored) in entries {
+            let types = stored
+                .table
+                .types
+                .iter()
+                .map(|ty| ty.sql_name().map(Some))
+                .collect::<Result<_>>()?;
+            rows.push(vec![
+                Value::Text(database.into()),
+                Value::Text(schema.into()),
+                Value::Text(name.into()),
+                Value::TextList(stored.column_names.iter().cloned().map(Some).collect()),
+                Value::TextList(types),
+                Value::Bool(false),
+            ]);
+        }
+        Ok(Table {
+            types: vec![
+                Type::Text,
+                Type::Text,
+                Type::Text,
+                Type::TextList,
+                Type::TextList,
+                Type::Bool,
+            ],
+            data: Output {
+                names: [
+                    "database",
+                    "schema",
+                    "name",
+                    "column_names",
+                    "column_types",
+                    "temporary",
+                ]
+                .map(String::from)
+                .into(),
+                rows,
+            },
+        })
+    }
+
     pub(super) fn show_tables(&self) -> Table {
         let mut names: Vec<_> = if self.schema_only {
             vec![]

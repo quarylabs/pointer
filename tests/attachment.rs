@@ -1,7 +1,99 @@
 use pointer::{
     Session,
-    Value::{Int, Text},
+    Value::{Bool, Int, Text, TextList},
 };
+
+#[test]
+fn show_all_lists_declared_names_and_typed_columns_across_catalogs() {
+    let mut db = Session::default();
+    let empty = db.execute_one("show all").unwrap();
+    assert_eq!(
+        empty.names,
+        [
+            "database",
+            "schema",
+            "name",
+            "column_names",
+            "column_types",
+            "temporary"
+        ]
+    );
+    assert!(empty.rows.is_empty());
+    db.execute(
+        r#"attach ':memory:' as Side;
+        begin; create schema side.MiX; commit;
+        create table "all"(i int);
+        create table side.t(z bool);
+        create table side.mix.T(A int, B varchar);
+        use SIDE"#,
+    )
+    .unwrap();
+    let expected = [
+        vec![
+            Text("Side".into()),
+            Text("MiX".into()),
+            Text("T".into()),
+            TextList(vec![Some("A".into()), Some("B".into())]),
+            TextList(vec![Some("INTEGER".into()), Some("VARCHAR".into())]),
+            Bool(false),
+        ],
+        vec![
+            Text("Side".into()),
+            Text("main".into()),
+            Text("t".into()),
+            TextList(vec![Some("z".into())]),
+            TextList(vec![Some("BOOLEAN".into())]),
+            Bool(false),
+        ],
+        vec![
+            Text("memory".into()),
+            Text("main".into()),
+            Text("all".into()),
+            TextList(vec![Some("i".into())]),
+            TextList(vec![Some("INTEGER".into())]),
+            Bool(false),
+        ],
+    ];
+    for sql in [
+        "show all tables",
+        "SHOW ALL",
+        "describe all",
+        "describe all tables",
+        "desc all",
+        "desc all tables",
+    ] {
+        let result = db.execute_one(sql).unwrap();
+        assert_eq!(result.names, empty.names);
+        assert_eq!(result.rows, expected, "{sql}");
+    }
+    assert_eq!(
+        db.execute_one("show tables").unwrap().rows,
+        [[Text("t".into())]]
+    );
+    db.execute_one("use memory").unwrap();
+    assert_eq!(
+        db.execute_one(r#"describe "all""#).unwrap().rows[0][0],
+        Text("i".into())
+    );
+}
+
+#[test]
+fn show_all_uses_transaction_snapshots_and_private_ddl() {
+    let mut db = Session::default();
+    db.execute("attach ':memory:' as d; begin; create table d.mine(i int)")
+        .unwrap();
+    let mut peer = db.connect();
+    peer.execute_one("create table d.theirs(i int)").unwrap();
+    assert_eq!(
+        db.execute_one("show all").unwrap().rows[0][2],
+        Text("mine".into())
+    );
+    db.execute_one("rollback").unwrap();
+    assert_eq!(
+        db.execute_one("show all").unwrap().rows[0][2],
+        Text("theirs".into())
+    );
+}
 
 #[test]
 fn attached_writes_complete_names_from_both_catalogs() {

@@ -105,6 +105,7 @@ impl Session {
 }
 
 pub(super) enum Prefix {
+    AllCatalogs,
     Either(String),
     Catalog(String),
 }
