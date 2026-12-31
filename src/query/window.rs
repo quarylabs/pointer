@@ -38,6 +38,7 @@ impl Predicate {
             }
             Self::Leaf(expr, slots) => {
                 expr.bind_scope(names, aliases, offset, input_width, columns)?;
+                expr.initialize_random();
                 for alias in aliases {
                     if std::mem::take(&mut alias.used) {
                         slots.push(alias.slot);
@@ -111,6 +112,11 @@ impl Qualify {
         let Relation::Derived(query) = &source.relation else {
             return false;
         };
+        if query.name_mode == super::NameMode::Selector
+            && (!source.columns.is_empty() || super::columns::may_be_suffixed(alias))
+        {
+            return false;
+        }
         let [Term::Select { items, .. }] = query.terms.as_slice() else {
             return false;
         };
@@ -142,6 +148,10 @@ impl Qualify {
             else {
                 return false;
             };
+            // A capture alias can generate a source name that shadows the rank.
+            if query.name_mode == super::NameMode::Selector && name.contains('\\') {
+                return false;
+            }
             if name.eq_ignore_ascii_case(alias) {
                 // A source column shadows the window alias. Skip its order keys
                 // only when that column proves no row can survive QUALIFY.
