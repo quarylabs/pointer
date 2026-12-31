@@ -32,6 +32,7 @@ enum GroupKey {
     Bool(bool),
     Text(Box<str>),
     TextList(Box<[Option<String>]>),
+    TextMap(Box<[(String, String)]>),
     Number(u64),
     Integer([u8; 16]),
 }
@@ -47,6 +48,7 @@ impl GroupKey {
             Value::Bool(b) => return Self::Bool(*b),
             Value::Text(s) => return Self::Text(s.as_str().into()),
             Value::TextList(v) => return Self::TextList(v.as_slice().into()),
+            Value::TextMap(v) => return Self::TextMap(v.as_slice().into()),
             Value::TinyInt(_)
             | Value::SmallInt(_)
             | Value::Int(_)
@@ -1853,9 +1855,6 @@ impl Catalog {
         let mut keys = vec![];
         for key in &q.order {
             for i in key.resolve(std::slice::from_ref(&names)).ok()? {
-                if table.types[slots[i]] == Type::TextList {
-                    return None;
-                }
                 keys.push((slots[i], key));
             }
         }

@@ -85,6 +85,14 @@ categories as VARCHAR columns `keyword_name` and `keyword_category`. A keyword
 can appear in multiple categories. This describes the upstream grammar, not
 which statements Pointer implements.
 
+`duckdb_functions()` describes the pinned Linux amd64 DuckDB shared library's
+built-ins, including its bundled extensions. It expands the definitions generated
+offline by `src/query/system/functions.sql` into one row per overload. OIDs are
+from that snapshot, not live session identifiers. This metadata does not register
+executable functions or track dynamically loaded extensions or user macros.
+VARCHAR lists support integer subscripts (one-based, negative from the end,
+NULL for zero or out of bounds).
+
 range(end), range(start, end) and range(start, end, step) exclude the end.
 The generate_series table function takes the same integer arguments but includes
 the end when reached exactly. NULL bounds or steps produce no rows.

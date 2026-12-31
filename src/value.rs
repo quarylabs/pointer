@@ -17,6 +17,7 @@ pub(crate) enum Type {
     Double,
     Text,
     TextList,
+    TextMap,
 }
 impl Type {
     pub fn integer(self) -> bool {
@@ -67,7 +68,20 @@ pub enum Value {
     Real(f64),
     Text(String),
     TextList(Vec<Option<String>>),
+    TextMap(Vec<(String, String)>),
 }
+fn nested_text(f: &mut fmt::Formatter, s: &str) -> fmt::Result {
+    if s.is_empty()
+        || s.eq_ignore_ascii_case("NULL")
+        || s.trim() != s
+        || s.contains([',', '[', ']', '\'', '"', '\\', '(', ')', '{', '}', ':', '='])
+    {
+        write!(f, "'{}'", s.replace('\\', "\\\\").replace('\'', "\\'"))
+    } else {
+        f.write_str(s)
+    }
+}
+
 impl fmt::Display for Value {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
@@ -81,6 +95,18 @@ impl fmt::Display for Value {
             Self::Float(n) => write!(f, "{n:?}"),
             Self::Real(n) => write!(f, "{n:?}"),
             Self::Text(s) => write!(f, "{s}"),
+            Self::TextMap(entries) => {
+                f.write_str("{")?;
+                for (i, (key, value)) in entries.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(", ")?;
+                    }
+                    nested_text(f, key)?;
+                    f.write_str("=")?;
+                    nested_text(f, value)?;
+                }
+                f.write_str("}")
+            }
             Self::TextList(items) => {
                 write!(f, "[")?;
                 for (i, item) in items.iter().enumerate() {
@@ -89,15 +115,7 @@ impl fmt::Display for Value {
                     }
                     match item {
                         None => write!(f, "NULL")?,
-                        Some(s)
-                            if s.is_empty()
-                                || s.eq_ignore_ascii_case("NULL")
-                                || s.trim() != s
-                                || s.contains([',', '[', ']', '\'', '"', '\\']) =>
-                        {
-                            write!(f, "'{}'", s.replace('\\', "\\\\").replace('\'', "\\'"))?
-                        }
-                        Some(s) => write!(f, "{s}")?,
+                        Some(s) => nested_text(f, s)?,
                     }
                 }
                 write!(f, "]")
@@ -119,6 +137,7 @@ impl Value {
             Self::Real(_) => Type::Double,
             Self::Text(_) => Type::Text,
             Self::TextList(_) => Type::TextList,
+            Self::TextMap(_) => Type::TextMap,
         }
     }
     pub(crate) fn number(n: &str) -> Result<Self> {
@@ -234,6 +253,14 @@ impl Value {
         match (self, other) {
             (Self::Text(a), Self::Text(b)) => Ok(a.cmp(b)),
             (Self::Bool(a), Self::Bool(b)) => Ok(a.cmp(b)),
+            (Self::TextMap(a), Self::TextMap(b)) => Ok(a.cmp(b)),
+            (Self::TextList(a), Self::TextList(b)) => {
+                // Nested NULLs sort after non-NULL elements.
+                fn key(s: &Option<String>) -> (bool, Option<&str>) {
+                    (s.is_none(), s.as_deref())
+                }
+                Ok(a.iter().map(key).cmp(b.iter().map(key)))
+            }
             _ => {
                 let (a, b) = (self.real()?, other.real()?);
                 // DuckDB treats all NaNs as equal and greater than +infinity.

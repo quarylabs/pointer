@@ -511,7 +511,7 @@ fn typed_input(left: Type, right: Type) -> Type {
 pub(super) fn union_type(left: Type, right: Type) -> Type {
     use Type::*;
     match (left, right) {
-        (Text, t) | (t, Text) if !matches!(t, Mixed | TextList) => Text,
+        (Text, t) | (t, Text) if !matches!(t, Mixed | TextList | TextMap) => Text,
         _ => input_type(left, right),
     }
 }

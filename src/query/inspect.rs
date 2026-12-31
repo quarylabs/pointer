@@ -143,6 +143,7 @@ impl Type {
             Self::Double => "DOUBLE",
             Self::Text => "VARCHAR",
             Self::TextList => "VARCHAR[]",
+            Self::TextMap => "MAP(VARCHAR, VARCHAR)",
             Self::Null | Self::Mixed => return Err("invalid stored type".into()),
         }
         .into())
@@ -203,6 +204,7 @@ impl Expr {
             }
             Self::Abs(x) => format!("abs({})", x.default_sql()?),
             Self::Cast(x, ty) => format!("CAST({} AS {})", x.default_sql()?, ty.sql_name()?),
+            Self::ListIndex(x, i) => format!("({})[{}]", x.default_sql()?, i.default_sql()?),
             Self::Slash(l, _, r) => format!("({} / {})", l.default_sql()?, r.default_sql()?),
             Self::Binary(l, op, r) => format!("({} {op} {})", l.default_sql()?, r.default_sql()?),
             Self::And(l, r) => format!("({} AND {})", l.default_sql()?, r.default_sql()?),
