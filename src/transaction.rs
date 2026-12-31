@@ -1,5 +1,6 @@
 use super::variables::{Action, Lookups};
 use super::{Catalog, Output, Parser, Result, Session};
+use super::{attachment::SharedCatalog, query::Statement};
 use std::sync::Arc;
 
 pub(super) enum Command {
@@ -65,13 +66,31 @@ impl Parser {
 }
 
 pub(super) struct Transaction {
-    base: Catalog,
-    working: Catalog,
+    active: Snapshot,
+    writer: Option<Writer>,
     pending: Option<super::query::PendingAppend>,
     aborted: bool,
 }
 
-impl Transaction {
+enum Writer {
+    Active,
+    Other(SharedCatalog, Box<Snapshot>),
+}
+
+struct Snapshot {
+    base: Catalog,
+    working: Catalog,
+}
+
+impl Snapshot {
+    fn new(target: &SharedCatalog) -> Self {
+        let base = target.lock().unwrap().clone();
+        Self {
+            working: base.clone(),
+            base,
+        }
+    }
+
     fn publish(self, committed: &mut Catalog) -> Result<()> {
         // Stage all changes before publishing any, including both sides of a rename.
         let mut next = committed.clone();
@@ -188,10 +207,9 @@ impl Session {
                     self.abort();
                     return Err("transaction already active".into());
                 }
-                let base = self.active_catalog().lock().unwrap().clone();
                 self.transaction = Some(Transaction {
-                    working: base.clone(),
-                    base,
+                    active: Snapshot::new(self.active_catalog()),
+                    writer: None,
                     pending: None,
                     aborted: false,
                 });
@@ -200,9 +218,17 @@ impl Session {
                 let mut tx = self.transaction.take().ok_or("no active transaction")?;
                 if matches!(command, Command::Commit) && !tx.aborted {
                     if let Some(batch) = tx.pending.take() {
-                        batch.flush(&mut tx.working)?;
+                        batch.flush(&mut tx.active.working)?;
                     }
-                    tx.publish(&mut self.active_catalog().lock().unwrap())?;
+                    match tx.writer {
+                        Some(Writer::Other(target, snapshot)) => {
+                            snapshot.publish(&mut target.lock().unwrap())?
+                        }
+                        Some(Writer::Active) => tx
+                            .active
+                            .publish(&mut self.active_catalog().lock().unwrap())?,
+                        None => {}
+                    }
                 }
             }
             Command::Sql(action, current_threads, current_null_order, lookups) => {
@@ -224,6 +250,55 @@ impl Session {
         Ok(Output::default())
     }
 
+    pub(super) fn run_statement(&mut self, stmt: Statement) -> Result<Output> {
+        let read = matches!(stmt, Statement::Read(_));
+        if !read && !matches!(stmt, Statement::Threads(_)) {
+            let active = self.active_catalog();
+            let target = match &stmt {
+                Statement::CreateSchema(Some(db), name, _) => {
+                    if db.eq_ignore_ascii_case("system") {
+                        return Err("Binder Error: Cannot create schema in system catalog".into());
+                    }
+                    if db.eq_ignore_ascii_case("temp") {
+                        return Err(format!(
+                            r#"Invalid Input Error: Cannot create non-temporary entry "{name}" in temporary catalog"#
+                        ));
+                    }
+                    self.lookup_catalog(db).ok_or_else(|| {
+                        format!(r#"Catalog Error: "{db}" is not a catalog or schema"#)
+                    })?
+                }
+                _ => active.clone(),
+            };
+            let local = Arc::ptr_eq(active, &target);
+            if let Some(tx) = &mut self.transaction {
+                // Reads stay on the selected snapshot even when another catalog owns the writes.
+                let writer = tx.writer.get_or_insert_with(|| {
+                    if local {
+                        Writer::Active
+                    } else {
+                        Writer::Other(target.clone(), Box::new(Snapshot::new(&target)))
+                    }
+                });
+                match writer {
+                    Writer::Active if local => {}
+                    Writer::Other(db, snapshot) if Arc::ptr_eq(db, &target) => {
+                        return snapshot.working.run(stmt, None);
+                    }
+                    _ => {
+                        return Err(
+                            "a single transaction can only write to a single attached database"
+                                .into(),
+                        );
+                    }
+                }
+            } else if !local {
+                return target.lock().unwrap().run(stmt, None);
+            }
+        }
+        self.with_catalog(read, |catalog, pending| catalog.run(stmt, pending))
+    }
+
     pub(super) fn with_catalog<T>(
         &mut self,
         read_only: bool,
@@ -238,9 +313,9 @@ impl Session {
             return run(&mut self.active_catalog().lock().unwrap(), None);
         };
         if read_only && let Some(batch) = tx.pending.take() {
-            batch.flush(&mut tx.working)?;
+            batch.flush(&mut tx.active.working)?;
         }
-        run(&mut tx.working, Some(&mut tx.pending))
+        run(&mut tx.active.working, Some(&mut tx.pending))
     }
 }
 
@@ -265,8 +340,11 @@ mod append_tests {
             let mut db = start();
             db.execute_one(sql).unwrap();
             let tx = db.transaction.as_ref().unwrap();
-            let key = tx.base.tables.keys().next().unwrap();
-            assert!(Arc::ptr_eq(&tx.base.tables[key], &tx.working.tables[key]));
+            let key = tx.active.base.tables.keys().next().unwrap();
+            assert!(Arc::ptr_eq(
+                &tx.active.base.tables[key],
+                &tx.active.working.tables[key]
+            ));
             db.execute_one("rollback").unwrap();
             assert_eq!(
                 db.execute_one("select * from t").unwrap().rows,

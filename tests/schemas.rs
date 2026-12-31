@@ -62,11 +62,117 @@ fn creation_checks_schema_in_the_selected_catalog() {
         "create schema main",
         "create schema pg_catalog",
         "create schema information_schema",
-        "create schema side.other",
+        "create schema missing.other",
         "from side.s.t",
     ] {
         assert!(db.execute_one(sql).is_err(), "{sql}");
     }
+}
+
+#[test]
+fn qualified_schema_creation_targets_only_the_named_catalog() {
+    let mut db = Session::default();
+    db.execute(
+        r#"attach ':memory:' as "Side.Db";
+        create schema "Side.Db"."a.b";
+        create schema if not exists "SIDE.DB"."A.B";
+        create schema "Side.Db.a.b";
+        create table "Side.Db.a.b".t as select 1 as i"#,
+    )
+    .unwrap();
+    assert!(db.execute_one(r#"create table "a.b".t(i int)"#).is_err());
+    db.execute(
+        r#"use "Side.Db";
+        create table "a.b".t as select 2 as i;
+        begin; create schema memory.x"#,
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one(r#"select current_database(), i from "a.b".t"#)
+            .unwrap()
+            .rows,
+        [vec![Text("Side.Db".into()), Int(2)]]
+    );
+    db.execute(
+        r#"commit; use memory;
+        create table x.t as select * from "Side.Db.a.b".t"#,
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select current_database(), i from x.t")
+            .unwrap()
+            .rows,
+        [vec![Text("memory".into()), Int(1)]]
+    );
+}
+
+#[test]
+fn qualified_schema_errors_do_not_fall_back_to_the_active_catalog() {
+    let mut db = Session::default();
+    db.execute(
+        "attach ':memory:' as side; create schema side.s;
+        create schema if not exists side.pg_catalog",
+    )
+    .unwrap();
+    for (sql, message) in [
+        (
+            "create schema if not exists Missing.s",
+            r#""Missing" is not a catalog or schema"#,
+        ),
+        (
+            "create schema side.S",
+            r#"Schema with name "S" already exists"#,
+        ),
+        ("create schema side.main", "already exists"),
+        ("create schema side.information_schema", "already exists"),
+        ("create schema system.s", "system catalog"),
+        ("create schema temp.s", "temporary catalog"),
+    ] {
+        assert!(db.execute_one(sql).unwrap_err().contains(message), "{sql}");
+    }
+    assert!(db.execute_one("create schema side.s.child").is_err());
+    db.execute_one("create schema s").unwrap();
+}
+
+#[test]
+fn qualified_schemas_have_one_transactional_writer() {
+    let mut db = Session::default();
+    db.execute(
+        "attach ':memory:' as side; begin; create schema side.s;
+        create schema if not exists SIDE.S",
+    )
+    .unwrap();
+    let mut peer = db.connect();
+    peer.execute_one("use side").unwrap();
+    assert!(peer.execute_one("create table s.t(i int)").is_err());
+    db.execute_one("commit").unwrap();
+    peer.execute(
+        "begin; create schema side.local; create table local.t(i int); commit;
+        create table s.t(i int)",
+    )
+    .unwrap();
+
+    db.execute(
+        "begin; create schema side.a; rollback;
+        begin; create schema side.a",
+    )
+    .unwrap();
+    assert!(db.execute_one("create table t(i int)").is_err());
+    db.execute("commit; begin; create schema memory.b").unwrap();
+    assert!(db.execute_one("create schema side.a").is_err());
+    db.execute("commit; create schema b").unwrap();
+    peer.execute_one("create schema a").unwrap();
+}
+
+#[test]
+fn conflicting_qualified_schema_commit_publishes_nothing() {
+    let mut db = Session::default();
+    db.execute("attach ':memory:' as d; begin; create schema d.a; create schema d.b")
+        .unwrap();
+    let mut peer = db.connect();
+    peer.execute("use d; create schema b").unwrap();
+    assert!(db.execute_one("commit").is_err());
+    peer.execute_one("create schema a").unwrap();
 }
 
 #[test]

@@ -63,6 +63,17 @@ impl Session {
         )
     }
 
+    pub(super) fn lookup_catalog(&self, name: &str) -> Option<SharedCatalog> {
+        if name.eq_ignore_ascii_case(self.committed.lock().unwrap().database_name()) {
+            return Some(self.committed.clone());
+        }
+        self.attachments
+            .lock()
+            .unwrap()
+            .get(&name.to_ascii_lowercase())
+            .cloned()
+    }
+
     pub(super) fn change_catalog(&mut self, action: Action) -> Result<()> {
         match action {
             Action::Attach(name) => {
@@ -84,17 +95,9 @@ impl Session {
                 attached.insert(key, Arc::new(Mutex::new(catalog)));
             }
             Action::Use(name) => {
-                let catalog =
-                    if name.eq_ignore_ascii_case(self.committed.lock().unwrap().database_name()) {
-                        self.committed.clone()
-                    } else {
-                        self.attachments
-                            .lock()
-                            .unwrap()
-                            .get(&name.to_ascii_lowercase())
-                            .cloned()
-                            .ok_or_else(|| format!("unknown database {name}"))?
-                    };
+                let catalog = self
+                    .lookup_catalog(&name)
+                    .ok_or_else(|| format!("unknown database {name}"))?;
                 self.selected = Some(Selection { name, catalog });
             }
         }
