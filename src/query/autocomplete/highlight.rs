@@ -3,7 +3,8 @@
 //! comments, statement boundaries and unfinished tokens.
 use super::{Catalog, Expr, Output, Result, Table, Token, Type, Value, grammar};
 
-const OPERATORS: &[u8] = b"+-*/%^<>=~!@&|\\";
+const OPERATORS: &[u8] = b"+-*/%^<>=~!@&|";
+const PEG_OPERATORS: &[u8] = b"+-*/%^<>=~!@&|\\";
 const SINGLE: &[u8] = b"(){}[],:?$#";
 
 fn quoted(bytes: &[u8], prefix: usize) -> Option<usize> {
@@ -85,6 +86,7 @@ fn number(b: &[u8]) -> usize {
 
 fn scan<'a>(
     sql: &'a str,
+    operators: &[u8],
     mut emit: impl FnMut(usize, &'static str, &'a str, bool) -> Result<()>,
 ) -> Result<bool> {
     let mut pos = 0;
@@ -134,14 +136,14 @@ fn scan<'a>(
             b'.' if !b.get(1).is_some_and(u8::is_ascii_digit) => (1, "OPERATOR"),
             b'0'..=b'9' | b'.' => (number(b), "NUMBER_LITERAL"),
             b':' if matches!(b.get(1), Some(b':' | b'='))
-                && !b.get(2).is_some_and(|c| OPERATORS.contains(c)) =>
+                && !b.get(2).is_some_and(|c| operators.contains(c)) =>
             {
                 (2, "OPERATOR")
             }
-            c if rest.starts_with(":=") || OPERATORS.contains(&c) => {
+            c if rest.starts_with(":=") || operators.contains(&c) => {
                 let mut end = 1;
                 while end < b.len()
-                    && OPERATORS.contains(&b[end])
+                    && operators.contains(&b[end])
                     && !b[end..].starts_with(b"--")
                     && !b[end..].starts_with(b"/*")
                 {
@@ -162,7 +164,7 @@ fn scan<'a>(
                     .iter()
                     .position(|&c| {
                         c.is_ascii_whitespace()
-                            || OPERATORS.contains(&c)
+                            || operators.contains(&c)
                             || (c != b'$' && SINGLE.contains(&c))
                             || b"';`\".".contains(&c)
                     })
@@ -184,20 +186,16 @@ fn scan<'a>(
 // (8//**/2), stop at a nested closing delimiter, or read past a bare CR.
 // Keep these comments and unsupported dollar tags opaque to it.
 pub(crate) fn execution_tokens(sql: &str) -> Result<Vec<Token>> {
-    use sqlparser::{ast::DollarQuotedString, dialect::DuckDbDialect, tokenizer::Tokenizer};
+    use crate::numeric::tokenize;
+    use sqlparser::ast::DollarQuotedString;
 
-    let ordinary = |part: &str| {
-        Tokenizer::new(&DuckDbDialect {}, part)
-            .tokenize()
-            .map_err(|e| e.to_string())
-    };
     let mut tokens = Vec::new();
     let mut start = 0;
     if (sql.contains('\r') && sql.contains("--"))
         || (sql.contains('$') && !sql.is_ascii())
         || sql.contains("/*")
     {
-        scan(sql, |pos, label, word, unfinished| {
+        scan(sql, OPERATORS, |pos, label, word, unfinished| {
             if label == "STRING_LITERAL" && word.starts_with('$') {
                 let n = dollar_marker(word.as_bytes()).unwrap();
                 let tag = &word[1..n - 1];
@@ -207,7 +205,7 @@ pub(crate) fn execution_tokens(sql: &str) -> Result<Vec<Token>> {
                 if unfinished {
                     return Err("unterminated dollar-quoted string".into());
                 }
-                tokens.extend(ordinary(&sql[start..pos])?);
+                tokens.extend(tokenize(&sql[start..pos])?);
                 tokens.push(Token::DollarQuotedString(DollarQuotedString {
                     tag: Some(tag.into()),
                     value: word[n..word.len() - n].into(),
@@ -216,7 +214,7 @@ pub(crate) fn execution_tokens(sql: &str) -> Result<Vec<Token>> {
                 if unfinished {
                     return Err("unterminated block comment".into());
                 }
-                tokens.extend(ordinary(&sql[start..pos])?);
+                tokens.extend(tokenize(&sql[start..pos])?);
             } else {
                 return Ok(());
             }
@@ -225,9 +223,9 @@ pub(crate) fn execution_tokens(sql: &str) -> Result<Vec<Token>> {
         })?;
     }
     if start == 0 {
-        tokens = ordinary(sql)?;
+        tokens = tokenize(sql)?;
     } else {
-        tokens.extend(ordinary(&sql[start..])?);
+        tokens.extend(tokenize(&sql[start..])?);
     }
     tokens.retain(|t| !matches!(t, Token::Whitespace(_)));
     Ok(tokens)
@@ -237,7 +235,7 @@ fn highlight(sql: &str) -> Result<Vec<crate::Row>> {
     let mut starts = Vec::new();
     let mut labels = Vec::new();
     let mut words = Vec::new();
-    let unfinished = scan(sql, |pos, label, word, _| {
+    let unfinished = scan(sql, OPERATORS, |pos, label, word, _| {
         if words.len() >= super::super::MAX_PRODUCT_ROWS {
             return Err("token limit".into());
         }
@@ -269,16 +267,14 @@ fn highlight(sql: &str) -> Result<Vec<crate::Row>> {
 impl Catalog {
     pub(in crate::query) fn sql_tokenize(&self, mut arg: Expr) -> Result<Table> {
         arg.bind(&[], &[])?;
-        let rows = if self.schema_only {
-            vec![]
-        } else {
-            match arg.eval(&[])? {
-                Value::Text(sql) => highlight(&sql)?,
-                Value::Null => {
-                    return Err("sql_auto_complete first parameter cannot be NULL".into());
-                }
-                _ => return Err("sql_tokenize requires VARCHAR".into()),
+        // DuckDB evaluates table-function arguments at bind time, even for skipped CTAS.
+        let rows = match arg.eval(&[])? {
+            Value::Text(_) if self.schema_only => vec![],
+            Value::Text(sql) => highlight(&sql)?,
+            Value::Null => {
+                return Err("sql_auto_complete first parameter cannot be NULL".into());
             }
+            _ => return Err("sql_tokenize requires VARCHAR".into()),
         };
         Ok(Table {
             types: vec![Type::Int, Type::Text, Type::Text],
@@ -352,20 +348,26 @@ fn parser_sql(sql: &str) -> std::borrow::Cow<'_, str> {
 // Only autocomplete emits END_OF_INPUT_AUTOCOMPLETE, so the parser behavior
 // reports lexical errors but never reaches the Program matcher.
 fn check_peg_input(sql: &str) -> Result<()> {
-    scan(&parser_sql(sql), |_, label, word, unfinished| {
-        if unfinished {
-            match label {
-                "COMMENT" => return Err(format!("unterminated /* comment at or near \"{word}\"")),
-                "IDENTIFIER" => return Err("unterminated quoted identifier".into()),
-                // Dollar strings use PushToken, not the throwing OnLastToken.
-                "STRING_LITERAL" if !word.starts_with('$') => {
-                    return Err("unterminated string literal".into());
+    scan(
+        &parser_sql(sql),
+        PEG_OPERATORS,
+        |_, label, word, unfinished| {
+            if unfinished {
+                match label {
+                    "COMMENT" => {
+                        return Err(format!("unterminated /* comment at or near \"{word}\""));
+                    }
+                    "IDENTIFIER" => return Err("unterminated quoted identifier".into()),
+                    // Dollar strings use PushToken, not the throwing OnLastToken.
+                    "STRING_LITERAL" if !word.starts_with('$') => {
+                        return Err("unterminated string literal".into());
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
-        }
-        Ok(())
-    })?;
+            Ok(())
+        },
+    )?;
     Ok(())
 }
 

@@ -248,6 +248,41 @@ fn carriage_return_ends_line_comment_before_nested_comment() {
 }
 
 #[test]
+fn tokenizer_rejects_subqueries_even_in_skipped_ctas() {
+    let mut db = Session::default();
+    db.execute_one("create table t(i int)").unwrap();
+    for prefix in ["", "create table if not exists t as "] {
+        let sql = format!("{prefix}select * from sql_tokenize((select 'select 1'))");
+        assert_eq!(
+            db.execute_one(&sql).err().as_deref(),
+            Some("Table function cannot contain subqueries")
+        );
+    }
+    db.execute_one("select (select 1) from sql_tokenize('select')")
+        .unwrap();
+}
+
+#[test]
+fn skipped_ctas_checks_tokenizer_arguments_without_replacing_target() {
+    let mut db = Session::default();
+    db.execute("create table t(i int); insert into t values (9)")
+        .unwrap();
+    let invalid = "cast(cast('bad' as int) as varchar)";
+    for arg in [invalid, "NULL", "42"] {
+        let sql = format!("create table if not exists t as select * from sql_tokenize({arg})");
+        assert!(db.execute_one(&sql).is_err(), "{sql}");
+    }
+    let empty = format!("select 1 in (select start from sql_tokenize({invalid}) limit 0)");
+    assert!(db.execute_one(&empty).is_err());
+    db.execute_one("create table if not exists t as select * from sql_tokenize('select 1')")
+        .unwrap();
+    assert_eq!(
+        db.execute_one("select * from t").unwrap().rows,
+        [vec![Int(9)]]
+    );
+}
+
+#[test]
 fn backticks_end_words_and_shield_comment_markers() {
     let sql = "select 1 AS`a/*b*/`, 2 AS`c/*`";
     let out = Session::default().execute_one(sql).unwrap();
@@ -259,6 +294,27 @@ fn backticks_end_words_and_shield_comment_markers() {
             (7, "NUMBER_LITERAL", "1"),
             (9, "KEYWORD", "AS"),
             (11, "IDENTIFIER", "`a/*b*/`"),
+        ],
+    );
+}
+
+#[test]
+fn numeric_separators_only_normalize_in_executable_spans() {
+    let sql = "select 1_2, $🦆$3_4$🦆$, 5_6/* 7_8 */+9_0";
+    let out = Session::default().execute_one(sql).unwrap();
+    assert_eq!(out.rows, [vec![Int(12), text("3_4"), Int(146)]]);
+    check(
+        sql,
+        &[
+            (0, "KEYWORD", "select"),
+            (7, "NUMBER_LITERAL", "1_2"),
+            (10, "OPERATOR", ","),
+            (12, "STRING_LITERAL", "$🦆$3_4$🦆$"),
+            (27, "OPERATOR", ","),
+            (29, "NUMBER_LITERAL", "5_6"),
+            (32, "COMMENT", "/* 7_8 */"),
+            (41, "OPERATOR", "+"),
+            (42, "NUMBER_LITERAL", "9_0"),
         ],
     );
 }
