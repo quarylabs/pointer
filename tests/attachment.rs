@@ -305,3 +305,16 @@ fn restart_keeps_only_the_temporary_root() {
     db.execute("USE temporary; CHECKPOINT").unwrap();
     db.restart().unwrap();
 }
+
+#[test]
+fn attachments_inherit_only_the_hosts_csv_access() {
+    let mut db = Session::with_csv_reader(|_| Ok("i\n7\n".into()));
+    let switch = "ATTACH ':memory:' AS other; USE other";
+    let query = "SELECT i FROM read_csv('data/csv/example.csv', header=true)";
+    db.execute(switch).unwrap();
+    assert_eq!(db.execute_one(query).unwrap().rows, [[Int(7)]]);
+
+    let mut isolated = Session::default();
+    isolated.execute(switch).unwrap();
+    assert!(isolated.execute_one(query).is_err());
+}

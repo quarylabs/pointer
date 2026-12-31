@@ -14,6 +14,7 @@ pub(super) fn integer_average(sum: i128, count: usize) -> f64 {
     (quotient as f64 / (1_u128 << shift) as f64).copysign(sum as f64)
 }
 
+#[derive(Clone)]
 pub(crate) enum Reduction {
     Avg {
         counts: Vec<usize>,
@@ -44,6 +45,7 @@ impl Aggregate {
             arg,
             kind: super::AggregateKind::Reduce(kind),
             distinct: false,
+            filter: None,
         }
     }
 }
@@ -55,6 +57,7 @@ enum Endpoint {
     AnyValue,
 }
 
+#[derive(Clone)]
 pub(crate) struct Position {
     endpoint: Endpoint,
     pub(super) keys: Vec<super::SortKey<(Expr, Type)>>,
@@ -124,20 +127,12 @@ impl Parser {
             }
         }
         self.expect(Token::RParen)?;
-        let filter = if self.function("filter") {
-            self.keyword("where");
-            let predicate = self.expr(0, 0)?;
-            self.expect(Token::RParen)?;
-            Some(predicate)
-        } else {
-            None
-        };
         Ok(Some(Aggregate::reduction(
             arg,
             Reduction::Positional(Box::new(Position {
                 endpoint,
                 keys,
-                filter,
+                filter: None,
                 best: vec![],
             })),
         )))
@@ -309,8 +304,8 @@ impl Reduction {
             Self::Positional(position) => position.update(state, value, row, group)?,
             Self::ArgExtreme { key, max, best } => {
                 let candidate = key.eval(row)?;
-                if best.len() == group {
-                    best.push(Value::Null);
+                if group >= best.len() {
+                    best.resize(group + 1, Value::Null);
                 }
                 let current = &mut best[group];
                 let better = if *max {
