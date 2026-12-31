@@ -423,6 +423,37 @@ enum Dependency {
 }
 
 impl Expr {
+    // Compare after binding: qualifications disappear, but slot identity, types
+    // and operand order still matter. Never infer equivalence from row values.
+    fn same_group_expr(&self, other: &Self) -> bool {
+        use Expr::*;
+        let same_args = |a: &[Expr], b: &[Expr]| {
+            a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.same_group_expr(y))
+        };
+        match (self, other) {
+            (Slot(a), Slot(b)) => a == b,
+            // CONCAT can distinguish signed zero even when numeric equality cannot.
+            (Literal(Value::Real(a)), Literal(Value::Real(b))) => a.to_bits() == b.to_bits(),
+            (Literal(Value::Float(a)), Literal(Value::Float(b))) => a.to_bits() == b.to_bits(),
+            (Literal(a), Literal(b)) => a == b,
+            (Parameter(a), Parameter(b)) | (Variable(a), Variable(b)) => Arc::ptr_eq(a, b),
+            (Threads(a), Threads(b)) => Arc::ptr_eq(a, b),
+            (Neg(a), Neg(b)) | (Abs(a), Abs(b)) | (Not(a), Not(b)) => a.same_group_expr(b),
+            (IsNull(a, x), IsNull(b, y)) => x == y && a.same_group_expr(b),
+            (Cast(a, x), Cast(b, y)) => x == y && a.same_group_expr(b),
+            (Binary(a, op, b), Binary(c, other, d)) => {
+                op == other && a.same_group_expr(c) && b.same_group_expr(d)
+            }
+            (And(a, b), And(c, d)) | (Or(a, b), Or(c, d)) | (NullIf(a, b), NullIf(c, d)) => {
+                a.same_group_expr(c) && b.same_group_expr(d)
+            }
+            (Concat(a), Concat(b)) => same_args(a, b),
+            (Coalesce(a, x), Coalesce(b, y)) => x == y && same_args(a, b),
+            (Between(a), Between(b)) => same_args(a.as_slice(), b.as_slice()),
+            _ => false,
+        }
+    }
+
     fn widened_negation(value: &Value) -> Option<Type> {
         match value {
             Value::TinyInt(i8::MIN) => Some(Type::SmallInt),

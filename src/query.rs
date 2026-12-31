@@ -2696,9 +2696,28 @@ impl Catalog {
             Some(Expr::Slot(slot)) => Some(*slot),
             _ => None,
         };
-        // Inside an expression, input names take precedence over SELECT aliases.
-        // Bare ORDER BY names still resolve against the visible output.
-        if !sort_exprs.is_empty() {
+        let mut key_outputs: Vec<_> = group_output.into_iter().collect();
+        if let Some(key) = &group
+            && !matches!(key, Expr::Slot(_))
+        {
+            for (i, expr) in exprs.iter_mut().enumerate() {
+                if !matches!(expr, Expr::Literal(_)) && expr.same_group_expr(key) {
+                    *expr = Expr::Literal(Value::Null);
+                    key_outputs.push(i);
+                }
+            }
+            for expr in sort_exprs.iter_mut() {
+                expr.bind(&names, &columns)?;
+                if !expr.same_group_expr(key) {
+                    return Err("ungrouped expression in ORDER BY".into());
+                }
+                key_outputs.push(types.len());
+                types.push(key.ty(&columns));
+                *expr = Expr::Literal(Value::Null);
+            }
+        } else if !sort_exprs.is_empty() {
+            // Inside an expression, input names take precedence over SELECT aliases.
+            // Bare ORDER BY names still resolve against the visible output.
             if group.is_some() || !aggregates.is_empty() || !windows.is_empty() || qualify.is_some()
             {
                 return Err(
@@ -2973,7 +2992,7 @@ impl Catalog {
                             out.rows.push(project(&widened)?);
                         } else {
                             let mut output = project(row)?;
-                            if let Some(i) = group_output {
+                            for &i in &key_outputs {
                                 output[i] = value.clone();
                             }
                             out.rows.push(output);
