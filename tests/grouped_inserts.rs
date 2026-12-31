@@ -1,6 +1,68 @@
 use pointer::{Session, Value::*};
 
 #[test]
+fn grouped_order_keeps_the_key_out_of_the_result() {
+    let mut db = Session::default();
+    let source = "from (values (2),(1),(2),(null),(null),(null)) t(k) group by k";
+    let counts = db
+        .execute_one(&format!(
+            "select count(*) as n {source} order by k desc nulls first, k, 1"
+        ))
+        .unwrap();
+    assert_eq!(counts.names, ["n"]);
+    assert_eq!(
+        counts.rows,
+        [vec![BigInt(3)], vec![BigInt(2)], vec![BigInt(1)]]
+    );
+    let page = db
+        .execute_one(&format!(
+            "select * from (select count(*) as n {source} order by k limit 1 offset 1) p"
+        ))
+        .unwrap();
+    assert_eq!(page.names, ["n"]);
+    assert_eq!(page.rows, [vec![BigInt(2)]]);
+    let exists = db
+        .execute_one(&format!(
+            "select exists(select count(*) {source} order by k limit 1 offset 2)"
+        ))
+        .unwrap();
+    assert_eq!(exists.rows, [vec![Bool(true)]]);
+}
+
+#[test]
+fn grouped_order_respects_output_aliases_and_distinct() {
+    let mut db = Session::default();
+    let source = "from (values (2),(1),(1),(3)) t(k) group by k";
+    let counts = db
+        .execute_one(&format!("select count(*) as k {source} order by k"))
+        .unwrap();
+    assert_eq!(
+        counts.rows,
+        [vec![BigInt(1)], vec![BigInt(1)], vec![BigInt(2)]]
+    );
+    let distinct = db
+        .execute_one(&format!("select distinct count(*) {source} order by k"))
+        .unwrap();
+    assert_eq!(distinct.rows, [vec![BigInt(2)], vec![BigInt(1)]]);
+}
+
+#[test]
+fn grouped_order_rejects_non_keys_even_without_rows() {
+    let mut db = Session::default();
+    let sql = "select count(*) from (values (1,2)) t(k,x) where false group by k";
+    for order in ["x", "k, x", "missing", "k, 2"] {
+        assert!(
+            db.execute_one(&format!("{sql} order by {order}")).is_err(),
+            "{order}"
+        );
+    }
+    assert!(
+        db.execute_one(&format!("{sql} union all select 1 order by k"))
+            .is_err()
+    );
+}
+
+#[test]
 fn text_grouping_keeps_first_occurrences_and_preserves_source() {
     let mut db = Session::default();
     db.execute(
@@ -185,13 +247,14 @@ fn integer_predicates_and_concat_preserve_width_nulls_and_errors() {
     db.execute("create table t(i bigint); insert into t values (-7),(null),(9);")
         .unwrap();
     assert_eq!(
-        db.execute_one("select concat('x', (i+1)//2, i%0) from t where i%3 <> 0")
+        db.execute_one("select concat('x', (i+1)//2, i%null) from t where i%3 <> 0")
             .unwrap()
             .rows,
         [vec![Text("x-3".into())]]
     );
     for sql in [
         "select concat(i//0) from t",
+        "select concat(i%0) from t",
         "select i from t where i+9223372036854775807 > 0",
         "select concat(2147483647+1) from t",
     ] {
