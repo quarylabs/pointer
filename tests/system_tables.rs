@@ -42,36 +42,6 @@ fn keyword_categories_preserve_overlapping_entries() {
 }
 
 #[test]
-fn binding_distinguishes_zero_arguments_from_a_bare_table() {
-    let mut db = Session::default();
-    assert!(db.execute_one("FROM duckdb_keywords(1)").is_err());
-    assert!(db.execute_one("FROM duckdb_keywords").is_err());
-    db.execute("CREATE TABLE duckdb_keywords AS FROM duckdb_keywords() LIMIT 0")
-        .unwrap();
-    let columns = db.execute_one("DESCRIBE duckdb_keywords").unwrap();
-    assert_eq!(columns.rows.len(), 2);
-    for column in columns.rows {
-        assert_eq!(column[1], text("VARCHAR"));
-    }
-    assert!(
-        db.execute_one("FROM duckdb_keywords")
-            .unwrap()
-            .rows
-            .is_empty()
-    );
-    assert_eq!(
-        db.execute_one("FROM duckdb_keywords()").unwrap().rows.len(),
-        512
-    );
-    assert!(
-        db.execute_one(
-            "CREATE TABLE IF NOT EXISTS duckdb_keywords AS SELECT missing FROM duckdb_keywords()"
-        )
-        .is_err()
-    );
-}
-
-#[test]
 fn metadata_schemas_survive_empty_scans_and_limit_zero() {
     let mut db = Session::default();
     for (function, columns) in [
@@ -153,4 +123,34 @@ fn embedded_coordinate_definitions() {
         assert!(wkt.starts_with(&format!(r#"GEOGCRS["{name}","#)));
         assert!(wkt.ends_with(&format!(r#"ID["OGC","{code}"]]"#)));
     }
+}
+
+#[test]
+fn binding_distinguishes_zero_arguments_from_a_bare_table() {
+    let mut db = Session::default();
+    assert!(db.execute_one("FROM duckdb_keywords(1)").is_err());
+    assert!(db.execute_one("FROM duckdb_keywords").is_err());
+    db.execute("CREATE TABLE duckdb_keywords AS FROM duckdb_keywords() LIMIT 0")
+        .unwrap();
+    let columns = db.execute_one("DESCRIBE duckdb_keywords").unwrap();
+    assert_eq!(columns.rows.len(), 2);
+    for column in columns.rows {
+        assert_eq!(column[1], text("VARCHAR"));
+    }
+    assert!(
+        db.execute_one("FROM duckdb_keywords")
+            .unwrap()
+            .rows
+            .is_empty()
+    );
+    assert_eq!(
+        db.execute_one("FROM duckdb_keywords()").unwrap().rows.len(),
+        512
+    );
+    assert!(
+        db.execute_one(
+            "CREATE TABLE IF NOT EXISTS duckdb_keywords AS SELECT missing FROM duckdb_keywords()"
+        )
+        .is_err()
+    );
 }
