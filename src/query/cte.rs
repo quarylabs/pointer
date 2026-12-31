@@ -79,6 +79,19 @@ impl Query {
         names
     }
 
+    pub(crate) fn needs_snapshot(&self) -> bool {
+        !self.dependencies().0.is_empty() || self.resolves_functions()
+    }
+
+    pub(super) fn ctes_resolve_functions(&self) -> bool {
+        !self.ctes.is_empty()
+            && self
+                .dependencies()
+                .1
+                .into_iter()
+                .any(|i| self.ctes[i].query.resolves_functions())
+    }
+
     fn dependencies(&self) -> (HashSet<String>, Vec<usize>) {
         self.dependencies_for(&self.terms, &self.inputs)
     }

@@ -146,3 +146,76 @@ fn deleted_row_identity_is_not_reused_across_overlapping_snapshots() {
     assert!(c.execute_one("commit").is_err());
     assert_eq!(rows(&mut b), [vec![Value::Int(10)]]);
 }
+
+#[test]
+fn snapshot_starts_at_first_access_not_begin() {
+    for (before, pinned) in [
+        ("", false),
+        ("select 1; values (2); set variable n=3", false),
+        ("prepare p as select 1", false),
+        ("with c as (select 1) select * from c", false),
+        ("with c as (select getvariable('x')) select 1", false),
+        (
+            "with c as (select current_setting('integer_division')) select 1",
+            false,
+        ),
+        ("with c as (select getvariable('x')) select * from c", true),
+        (
+            "with c as (select current_setting('integer_division')) select * from c",
+            true,
+        ),
+        ("with c as (select * from t) select 1", false),
+        ("with c as (select * from t) select * from c", true),
+        ("with c as (select 1+1) select * from c", true),
+        ("set integer_division=true", false),
+        ("select current_setting('integer_division')", true),
+        ("prepare p as select 1/2", true),
+        ("select 1 as i order by abs(i)", true),
+        ("prepare p as select random()", true),
+        ("select case when true then random() end", true),
+        ("set variable n=1; select $n", false),
+        ("select getvariable('n')", true),
+        ("prepare p as select $1; execute p(1+1)", true),
+        (
+            "select case when i=1 then 2 end from (values (1)) v(i)",
+            false,
+        ),
+        ("set variable n = (select i from t)", true),
+        ("select * from range(1)", true),
+        ("select 1+1", true),
+        ("select -(1)", false),
+        ("select -null", true),
+        ("prepare p as select * from t", true),
+        ("show tables", true),
+        ("select * from t", true),
+    ] {
+        let mut writer = Session::default();
+        let mut reader = writer.connect();
+        writer
+            .execute("create table t(i int); insert into t values(1)")
+            .unwrap();
+        reader.execute(&format!("begin; {before}")).unwrap();
+        writer
+            .execute("begin; insert into t values(2); commit")
+            .unwrap();
+        let first = rows(&mut reader);
+        assert_eq!(first.len(), if pinned { 1 } else { 2 }, "{before}");
+        writer.execute_one("insert into t values(3)").unwrap();
+        assert_eq!(rows(&mut reader), first);
+        reader.execute_one("commit").unwrap();
+        assert_eq!(rows(&mut reader).len(), 3);
+    }
+}
+
+#[test]
+fn first_write_uses_the_latest_committed_schema_and_rows() {
+    let mut a = Session::default();
+    let mut b = a.connect();
+    a.execute("begin; commit; begin; rollback; begin").unwrap();
+    b.execute("create table t(i int); insert into t values(1)")
+        .unwrap();
+    a.execute("update t set i=2").unwrap();
+    assert_eq!(rows(&mut b), [vec![Value::Int(1)]]);
+    a.execute_one("commit").unwrap();
+    assert_eq!(rows(&mut b), [vec![Value::Int(2)]]);
+}

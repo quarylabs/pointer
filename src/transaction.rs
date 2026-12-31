@@ -18,6 +18,20 @@ pub(super) enum Command {
     ),
 }
 
+impl Command {
+    pub(super) fn needs_snapshot(&self) -> bool {
+        use super::prepared::Action as Prepared;
+        match self {
+            Self::Sql(action, ..) => action.needs_snapshot(),
+            Self::Prepared(Prepared::Execute(_, args, ..)) => {
+                args.iter().any(|(_, expr)| expr.needs_snapshot())
+            }
+            Self::Prepared(Prepared::Prepare(_, _, needs_snapshot)) => *needs_snapshot,
+            _ => false,
+        }
+    }
+}
+
 impl Parser {
     pub(super) fn command(&mut self) -> Result<Command> {
         if self.keyword("checkpoint") {
@@ -60,14 +74,27 @@ impl Parser {
     }
 }
 
+#[derive(Default)]
 pub(super) struct Transaction {
-    base: Catalog,
-    working: Catalog,
-    pending: Option<super::query::PendingAppend>,
+    snapshot: Option<Snapshot>,
     aborted: bool,
 }
 
-impl Transaction {
+struct Snapshot {
+    base: Catalog,
+    working: Catalog,
+    pending: Option<super::query::PendingAppend>,
+}
+
+impl Snapshot {
+    fn new(base: Catalog) -> Self {
+        Self {
+            working: base.clone(),
+            base,
+            pending: None,
+        }
+    }
+
     fn publish(self, committed: &mut Catalog) -> Result<()> {
         // Stage all changes before publishing any, including both sides of a rename.
         let mut next = committed.clone();
@@ -129,6 +156,13 @@ impl Session {
     }
 
     pub(super) fn run(&mut self, command: Command) -> Result<Output> {
+        if let Some(tx) = &mut self.transaction
+            && !tx.aborted
+            && tx.snapshot.is_none()
+            && command.needs_snapshot()
+        {
+            tx.snapshot = Some(Snapshot::new(self.committed.lock().unwrap().clone()));
+        }
         match command {
             Command::BindDivision(tokens) => {
                 let mode = self.division_mode();
@@ -170,17 +204,14 @@ impl Session {
                     self.abort();
                     return Err("transaction already active".into());
                 }
-                let base = self.committed.lock().unwrap().clone();
-                self.transaction = Some(Transaction {
-                    working: base.clone(),
-                    base,
-                    pending: None,
-                    aborted: false,
-                });
+                self.transaction = Some(Transaction::default());
             }
             Command::Commit | Command::Rollback => {
-                let mut tx = self.transaction.take().ok_or("no active transaction")?;
-                if matches!(command, Command::Commit) && !tx.aborted {
+                let tx = self.transaction.take().ok_or("no active transaction")?;
+                if matches!(command, Command::Commit)
+                    && !tx.aborted
+                    && let Some(mut tx) = tx.snapshot
+                {
                     if let Some(batch) = tx.pending.take() {
                         batch.flush(&mut tx.working)?;
                     }
@@ -211,7 +242,11 @@ impl Session {
         read_only: bool,
         run: impl FnOnce(&mut Catalog, Option<&mut Option<super::query::PendingAppend>>) -> Result<T>,
     ) -> Result<T> {
-        let Some(tx) = &mut self.transaction else {
+        let Some(tx) = self
+            .transaction
+            .as_mut()
+            .and_then(|tx| tx.snapshot.as_mut())
+        else {
             if read_only && Arc::strong_count(&self.committed) > 1 {
                 // Keep a consistent view without locking out other connections during evaluation.
                 let mut snapshot = self.committed.lock().unwrap().clone();
@@ -246,7 +281,7 @@ mod append_tests {
         ] {
             let mut db = start();
             db.execute_one(sql).unwrap();
-            let tx = db.transaction.as_ref().unwrap();
+            let tx = db.transaction.as_ref().unwrap().snapshot.as_ref().unwrap();
             assert!(Arc::ptr_eq(&tx.base.tables["t"], &tx.working.tables["t"]));
             db.execute_one("rollback").unwrap();
             assert_eq!(

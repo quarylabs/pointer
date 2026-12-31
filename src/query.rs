@@ -240,6 +240,79 @@ pub(super) struct Query {
     offset: Option<RowCount>,
 }
 
+// DuckDB resolves functions (including arithmetic operators) through the catalog,
+// but literal SELECT and VALUES statements need no database transaction.
+impl Expr {
+    pub(super) fn needs_snapshot(&self) -> bool {
+        !self.all_nodes(&|node| match node {
+            Self::Literal(_)
+            | Self::Parameter(_)
+            | Self::Variable {
+                catalog_function: false,
+                ..
+            }
+            | Self::Column(..)
+            | Self::Cast(..)
+            | Self::Not(_)
+            | Self::IsNull(..)
+            | Self::And(..)
+            | Self::Or(..)
+            | Self::Case(_)
+            | Self::Between(_)
+            | Self::Coalesce(..)
+            | Self::Binary(
+                _,
+                Token::Eq | Token::Neq | Token::Lt | Token::Gt | Token::LtEq | Token::GtEq,
+                _,
+            ) => true,
+            Self::Neg(x) => matches!(
+                **x,
+                Self::Literal(
+                    Value::Int(_)
+                        | Value::BigInt(_)
+                        | Value::HugeInt(_)
+                        | Value::Float(_)
+                        | Value::Real(_)
+                )
+            ),
+            _ => false,
+        })
+    }
+}
+
+impl Query {
+    fn resolves_functions(&self) -> bool {
+        self.ctes_resolve_functions()
+            || [&self.limit, &self.offset]
+                .into_iter()
+                .any(|n| matches!(n, Some(RowCount::Expression(e)) if e.needs_snapshot()))
+            || self.sort_exprs.iter().any(Expr::needs_snapshot)
+            || self.terms.iter().any(|term| match term {
+                Term::Grouped(query) => query.resolves_functions(),
+                Term::Values(rows) => rows.iter().flatten().any(Expr::needs_snapshot),
+                Term::Select {
+                    items,
+                    sources,
+                    filter,
+                    group,
+                    qualify,
+                    ..
+                } => {
+                    sources.iter().any(FromItem::resolves_functions)
+                        || filter.as_ref().is_some_and(Expr::needs_snapshot)
+                        || group.as_ref().is_some_and(Expr::needs_snapshot)
+                        || qualify.is_some()
+                        || items.iter().any(|item| match item {
+                            Item::Expression(expr, _) => expr.needs_snapshot(),
+                            Item::Star | Item::QualifiedStar(_) => false,
+                            _ => true,
+                        })
+                }
+                _ => true,
+            })
+    }
+}
+
 #[derive(Clone)]
 enum RowCount {
     Literal(usize),
@@ -631,6 +704,21 @@ impl Aggregate {
 pub(super) struct FromItem {
     first: Source,
     joins: Vec<(Join, Source, Condition)>,
+}
+
+impl FromItem {
+    fn resolves_functions(&self) -> bool {
+        let accesses_catalog = |source: &Source| match &source.relation {
+            Relation::Table(_) => false, // Checked after resolving CTE names.
+            Relation::Derived(query) => query.resolves_functions(),
+            _ => true,
+        };
+        accesses_catalog(&self.first)
+            || self.joins.iter().any(|(_, source, condition)| {
+                accesses_catalog(source)
+                    || matches!(condition, Condition::On(expr) if expr.needs_snapshot())
+            })
+    }
 }
 
 #[derive(Clone)]

@@ -13,6 +13,22 @@ pub(super) enum Action {
     SetQuery(String, Query),
 }
 
+impl Action {
+    pub(super) fn needs_snapshot(&self) -> bool {
+        match self {
+            Self::Statement(Statement::Read(query)) | Self::SetQuery(_, query) => {
+                query.needs_snapshot()
+            }
+            Self::IntegerDivision(_, value) | Self::Statement(Statement::Threads(value)) => {
+                value.as_ref().is_some_and(Expr::needs_snapshot)
+            }
+            Self::Statement(_) => true,
+            Self::Set(_, expr) => expr.needs_snapshot(),
+            Self::Reset(_) | Self::NullOrder(_) => false,
+        }
+    }
+}
+
 // A batch parses up front. Resolve names in expression order at statement
 // start so nested calls and assignments see the previous statement's values.
 #[derive(Default)]
@@ -87,7 +103,10 @@ impl Parser {
             required,
             value: value.clone(),
         });
-        Expr::Variable(value)
+        Expr::Variable {
+            slot: value,
+            catalog_function: !required,
+        }
     }
 
     fn parameter(&mut self) -> Option<String> {

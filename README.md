@@ -234,9 +234,13 @@ Explicit targets also work with DO NOTHING; partial indexes are unsupported.
 Each `Session::default()` creates an isolated database. `session.connect()`
 opens a second connection to the same database, not to the caller's uncommitted
 state. Statements autocommit individually unless enclosed in BEGIN and COMMIT
-or ROLLBACK (each optionally followed by TRANSACTION). BEGIN snapshots the
-catalog and rows. Writes copy affected tables on demand. Parse and execution
-errors abort the transaction; COMMIT then rolls back, as does disconnecting.
+or ROLLBACK (each optionally followed by TRANSACTION). The first catalog access
+after BEGIN snapshots the catalog and rows, not BEGIN itself. For example,
+`SELECT 1` does not start a snapshot, but reading a table or resolving a
+catalog function fixes it until COMMIT or ROLLBACK. Explicit
+`immediate_transaction_mode` is not supported. Writes copy affected tables on
+demand. Parse and execution errors abort the transaction; COMMIT then rolls
+back, as does disconnecting.
 
 Prepared statements are private to each connection. For example:
 `PREPARE p AS SELECT $1, $1 IS NULL; EXECUTE p(NULL); DEALLOCATE p;`.
