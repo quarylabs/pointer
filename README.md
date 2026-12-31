@@ -22,7 +22,8 @@ Column names bind to row slots before projection. The catalog, typed values,
 casts and row executor are Rust. Tables support TINYINT (i8), SMALLINT (i16),
 INT (i32), BIGINT (i64), HUGEINT (i128), FLOAT, DOUBLE,
 VARCHAR, BOOLEAN and NULL; inserts cast all rows before appending. Queries support
-arithmetic, / vs //, % (NULL for a zero divisor), abs, comparisons, IS [NOT] NULL, simple WHERE, aliases,
+arithmetic, / vs //, % (zero divisor raises an integer error or yields floating-point NaN),
+abs, comparisons, IS [NOT] NULL/UNKNOWN/TRUE/FALSE, IS [NOT] DISTINCT FROM, simple WHERE, aliases,
 comma products, VALUES, derived queries and UNION ALL. ORDER BY accepts
 output names (including names from other UNION ALL branches) and one-based
 positions, or ALL for every output column in order, with ASC/DESC and
@@ -40,6 +41,8 @@ input columns take precedence over SELECT aliases. Bare names still refer to
 output columns. Computed keys are not output columns or ordinal targets.
 After sorting the combined result, OFFSET skips rows and LIMIT caps the
 remaining rows. Both accept nonnegative integers, alone or in either order.
+Instead of LIMIT, use `FETCH FIRST [count] ROWS ONLY` (NEXT and ROW also
+work). The count defaults to one. OFFSET accepts an optional ROW or ROWS.
 
 WITH definitions are local to their query and can reference earlier definitions.
 They support column aliases, nested scopes, CREATE TABLE AS WITH and INSERT INTO
@@ -108,7 +111,8 @@ to disable escaping (the default). ILIKE uses simple lowercase, not collation.
 Each comma-separated source can chain CROSS JOIN or INNER, LEFT, RIGHT,
 FULL, SEMI and ANTI JOIN with ON or USING (key, ...). Nested loops test candidate pairs before
 outer join NULL padding and WHERE filtering. SEMI and ANTI return only left
-columns. USING matches all listed keys by equality and emits each key once
+columns. NATURAL joins use all shared visible column names as USING keys
+and require at least one shared name. USING matches all listed keys by equality and emits each key once
 in its left position for * and bare references (right value for RIGHT,
 coalesced for FULL). Qualified columns and table.* retain both inputs.
 No lateral references, hash joins or filter pushdown.
@@ -132,9 +136,10 @@ Each of these single-expression aggregates accepts DISTINCT independently, per g
 or across the filtered input without GROUP BY. NULL inputs are ignored;
 with no non-NULL inputs COUNT returns zero and the others return NULL.
 
-Grouped and ungrouped queries also support numeric AVG and WEIGHTED_AVG (DOUBLE),
+Grouped and ungrouped queries also support numeric AVG, WEIGHTED_AVG and STDDEV_SAMP (DOUBLE),
 BOOL_AND, BOOL_OR, FIRST, LAST, ANY_VALUE, ARG_MIN, ARG_MAX and STRING_AGG.
-These return NULL on empty input. FIRST and LAST include NULLs; ANY_VALUE
+These return NULL on empty input. STDDEV_SAMP ignores NULLs and returns NULL
+for fewer than two observations. FIRST and LAST include NULLs; ANY_VALUE
 takes the first non-NULL value. These three accept independent input orderings
 and filters, e.g. `first(v ORDER BY k DESC NULLS LAST, id) FILTER (WHERE active)`.
 Values and keys are evaluated even on rows excluded by the aggregate
@@ -144,8 +149,12 @@ add a unique final key to break ties. ARG_MIN and ARG_MAX ignore
 rows with either argument NULL and keep the first tie. STRING_AGG skips NULL
 values and accepts a literal separator (default comma, NULL yields NULL);
 output is limited to 64 MiB per aggregate across groups. Only FIRST, LAST
-and ANY_VALUE accept aggregate-local ORDER BY and FILTER. None of these
-additional functions accept DISTINCT.
+and ANY_VALUE accept aggregate-local ORDER BY. None of these additional
+functions accept DISTINCT.
+
+All aggregates accept FILTER (WHERE predicate) or FILTER (predicate)
+after evaluating their arguments but before checking DISTINCT. False and NULL
+skip that aggregate only; groups remain even if no rows match.
 
 Range and generate_series values and counts use BIGINT. Integer and boolean
 sums use checked HUGEINT. Floating sums and all products use DOUBLE.
@@ -158,12 +167,13 @@ integer literal resolves to INT before later rows are considered. BOOLEAN-to-int
 and integer-to-BOOLEAN casts are not supported. Integer arithmetic checks overflow
 at the wider operand width; integer comparisons and grouping stay exact.
 
-Ungrouped SELECT items can use ROW_NUMBER(), RANK() and DENSE_RANK() with
+Ungrouped SELECT items can use ROW_NUMBER(), RANK(), DENSE_RANK() and PERCENT_RANK() with
 inline OVER (optional PARTITION BY and ORDER BY expression lists). Ranking
 runs after WHERE and before outer ordering and LIMIT. NULL keys group together
 and sort last by default in either direction. ROW_NUMBER breaks ties in input
-order; RANK leaves gaps after ties and DENSE_RANK does not. Results use INT
-in this pilot. Use a derived table to rank grouped results. Named windows
+order; RANK leaves gaps after ties and DENSE_RANK does not. These return INT.
+PERCENT_RANK returns DOUBLE: (rank − 1) / (partition size − 1), or zero
+for a singleton. Use a derived table to rank grouped results. Named windows
 and frames are not supported.
 
 QUALIFY filters ranked rows before outer ordering and LIMIT. It can reference
@@ -281,6 +291,15 @@ Read it with `current_setting('threads')` (INT in this pilot). RESET or SET
 to DEFAULT restores Rust's available parallelism at database creation, capped
 at 64. The pilot accepts integer counts from 1 to 64.
 
+`preserve_insertion_order` defaults to true. SET (or SET GLOBAL) and
+PRAGMA change the database default. SET SESSION overrides it for one
+connection. RESET SESSION or SET SESSION to DEFAULT removes the override;
+unqualified RESET restores the global default. Neither scope rolls back.
+`current_setting('preserve_insertion_order')` returns the effective BOOLEAN.
+When false, top-level UNION ALL without ORDER BY can append the smaller result to the
+larger one, including for INSERT and CREATE TABLE AS. This may change which
+rows LIMIT selects. Use ORDER BY when order matters.
+
 Range generation and non-aggregate, ungrouped filtering and projection
 partition inputs of at least 32,768 rows into ordered slices when the array
 of row headers fits in 8 MiB. Larger arrays stay on the calling thread to
@@ -296,6 +315,10 @@ Types are checked mostly at evaluation, not planned statically. Decimal literals
 use f64, FLOAT casts round through f32, UNION ALL checks width but only
 partially applies type promotion, and identifier, cast and error behavior are incomplete.
 Prefer AS for aliases. No performance or general SQL compatibility claim.
+
+Numeric SQL literals allow single underscores between digits, including in
+fractions and exponents (`1_2.3_4e+0_2`). In a SELECT list, `1__2` instead
+means `1 AS __2`. This syntax does not change casts from strings.
 
 ## Reproduce the pilot
 

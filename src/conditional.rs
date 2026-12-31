@@ -15,41 +15,52 @@ struct Arm {
 }
 
 impl Expr {
-    // Only evaluate expressions that need neither binding nor a row.
+    // Bind a copy of the whole constant tree: arithmetic can narrow, and
+    // binding the original would erase casts needed by DESCRIBE.
+    fn literal_tree(&self) -> Option<Self> {
+        let child = |x: &Self| x.literal_tree().map(Box::new);
+        Some(match self {
+            Self::Literal(v) => Self::Literal(v.clone()),
+            Self::Cast(x, ty) => Self::Cast(child(x)?, *ty),
+            Self::Abs(x) => Self::Abs(child(x)?),
+            Self::Neg(x) => Self::Neg(child(x)?),
+            Self::Not(x) => Self::Not(child(x)?),
+            Self::IsNull(x, n) => Self::IsNull(child(x)?, *n),
+            Self::IsTruth(x, t, n) => Self::IsTruth(child(x)?, *t, *n),
+            Self::Binary(l, op, r) => Self::Binary(child(l)?, op.clone(), child(r)?),
+            Self::NullIf(l, r) => Self::NullIf(child(l)?, child(r)?),
+            Self::Distinct(l, r, n) => Self::Distinct(child(l)?, child(r)?, *n),
+            _ => return None,
+        })
+    }
+
     pub(super) fn literal_expression(&self) -> bool {
-        match self {
-            Self::Literal(_) => true,
-            Self::Cast(x, _) | Self::Abs(x) | Self::Neg(x) | Self::Not(x) | Self::IsNull(x, _) => {
-                x.literal_expression()
-            }
-            Self::Binary(l, _, r) | Self::NullIf(l, r) => {
-                l.literal_expression() && r.literal_expression()
-            }
-            _ => false,
-        }
+        self.literal_tree().is_some()
+    }
+
+    pub(super) fn literal_value(&self) -> Option<Value> {
+        self.literal_tree()?.eval_constant().ok()
     }
 
     fn known_non_null(&self) -> bool {
-        self.literal_expression() && self.eval(&[]).is_ok_and(|v| v != Value::Null)
+        self.literal_value().is_some_and(|v| v != Value::Null)
     }
 
     pub(super) fn constant_filter(&self) -> Option<bool> {
-        self.literal_expression()
-            .then(|| self.matches_filter(&[], true).ok())
-            .flatten()
+        let mut test = self.literal_tree()?;
+        test.bind(&[], &[]).ok()?;
+        test.matches_filter(&[], true).ok()
     }
 }
 
 fn constant_condition(operand: Option<&Expr>, op: &Token, test: &Expr) -> Option<bool> {
     match operand {
         None => test.constant_filter(),
-        Some(left) if left.literal_expression() && test.literal_expression() => left
-            .eval(&[])
-            .ok()?
-            .binary(op, &test.eval(&[]).ok()?)
+        Some(left) => left
+            .literal_value()?
+            .binary(op, &test.literal_value()?)
             .ok()
             .map(|v| v == Value::Bool(true)),
-        _ => None,
     }
 }
 
