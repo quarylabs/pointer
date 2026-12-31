@@ -134,6 +134,31 @@ impl Fallback {
 }
 
 impl Input {
+    pub(crate) fn volatile_projection(&self) -> bool {
+        use super::{Item, Term};
+        self.is_scalar()
+            && self.query.terms.iter().any(|term| {
+                let Term::Select { items, .. } = term else {
+                    return false;
+                };
+                items.iter().any(|item| {
+                    let Item::Expression(expr, _) = item else {
+                        return false;
+                    };
+                    expr.is_volatile()
+                        || !expr.all_nodes(&|node| {
+                            let Expr::Scalar(cell) = node else {
+                                return true;
+                            };
+                            !self.query.inputs.iter().any(|input| {
+                                matches!(&input.target, Target::Scalar(c) if Arc::ptr_eq(c, cell))
+                                    && input.volatile_projection()
+                            })
+                        })
+                })
+            })
+    }
+
     pub(super) fn is_scalar(&self) -> bool {
         matches!(self.target, Target::Scalar(_))
     }
@@ -574,12 +599,12 @@ impl Predicate {
         ))
     }
 
-    pub(crate) fn depends_only_on(&self, slot: Option<usize>) -> bool {
-        self.probe.depends_only_on(slot)
+    pub(crate) fn all_nodes(&self, check: &impl Fn(&Expr) -> bool) -> bool {
+        self.probe.all_nodes(check)
             && match &self.candidates {
                 Candidates::Query(_) | Candidates::Bound(_) => true,
                 Candidates::Expressions(xs) | Candidates::List(xs, _) => {
-                    xs.iter().all(|x| x.depends_only_on(slot))
+                    xs.iter().all(|x| x.all_nodes(check))
                 }
             }
     }

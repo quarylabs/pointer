@@ -118,7 +118,9 @@ impl Qualify {
         scope.extend_from_slice(columns);
         scope.extend_from_slice(types);
         self.predicate
-            .bind_scope(names, aliases, self.windows.len(), columns.len(), &scope)
+            .bind_scope(names, aliases, self.windows.len(), columns.len(), &scope)?;
+        self.predicate.initialize_random();
+        Ok(())
     }
 
     pub(super) fn filter(

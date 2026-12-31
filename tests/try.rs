@@ -195,3 +195,27 @@ fn qualify_can_fold_a_negated_constant_alias_before_ranking() {
         .rows;
     assert_eq!(rows, [vec![Int(1)]]);
 }
+
+#[test]
+fn try_rejects_volatile_children_without_consuming_streams() {
+    let mut db = Session::default();
+    db.execute_one("select setseed(0.42)").unwrap();
+    for sql in [
+        "select try(random())",
+        "select try(coalesce(1, random()))",
+        "select try(setseed(0))",
+        "select try((select random()))",
+        "select try((select (select random())))",
+    ] {
+        assert!(
+            db.execute_one(sql).unwrap_err().contains("volatile"),
+            "{sql}"
+        );
+    }
+    assert_eq!(
+        db.execute_one("select random(), try('bad'::int)")
+            .unwrap()
+            .rows,
+        [vec![Real(0.747204143391125), Null]]
+    );
+}

@@ -25,7 +25,8 @@ VARCHAR, BOOLEAN and NULL; inserts cast all rows before appending. Queries suppo
 arithmetic, / vs //, % (NULL for a zero divisor), abs, comparisons, IS [NOT] NULL, simple WHERE, aliases,
 comma products, VALUES, derived queries and UNION ALL.
 Scalar TRY(expr) returns NULL for the current row on numeric cast failures,
-checked arithmetic overflow or division-by-zero errors. Parse, binding,
+checked arithmetic overflow or division-by-zero errors. TRY rejects volatile
+functions such as random() and setseed(). Parse, binding,
 unsupported operation and resource errors still fail the statement. ORDER BY accepts
 output names (including names from other UNION ALL branches) and one-based
 positions, or ALL for every output column in order, with ASC/DESC and
