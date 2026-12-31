@@ -1,6 +1,6 @@
 use super::{
-    Catalog, MAX_PRODUCT_ROWS, Parser, Query, Relation, Result, StoredTable, Table, Term, Token,
-    Type, Value,
+    Catalog, MAX_PRODUCT_ROWS, NameMode, Parser, Query, Relation, Result, StoredTable, Table, Term,
+    Token, Type, Value,
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -52,21 +52,21 @@ impl Parser {
     }
 }
 
-// Multiple consumers can refer to the same CTE. Preserve spelling if any
-// consumer needs it for selector binding.
+// Use the strongest naming requirement across all consumers of a CTE.
 #[derive(Default)]
 struct Sources {
-    names: HashMap<String, bool>,
+    names: HashMap<String, NameMode>,
 }
 
 impl Sources {
-    fn add(&mut self, name: String, preserve_names: bool) {
-        *self.names.entry(name).or_default() |= preserve_names;
+    fn add(&mut self, name: String, mode: NameMode) {
+        let current = self.names.entry(name).or_default();
+        *current = (*current).max(mode);
     }
 
     fn extend(&mut self, other: Self) {
-        for (name, preserve) in other.names {
-            self.add(name, preserve);
+        for (name, mode) in other.names {
+            self.add(name, mode);
         }
     }
 }
@@ -74,11 +74,11 @@ impl Sources {
 impl Query {
     // Walk backwards so a definition can only use earlier bindings. Nested
     // queries contribute just their free names, not names they shadow.
-    fn source_names(terms: &[Term], preserve: bool) -> Sources {
+    fn source_names(terms: &[Term], mode: NameMode) -> Sources {
         let mut names = Sources::default();
         for term in terms {
             if let Term::Grouped(q) = term {
-                names.extend(q.dependencies(preserve).0);
+                names.extend(q.dependencies(mode).0);
             } else if let Term::Select { sources, .. } = term {
                 for chain in sources {
                     for source in
@@ -86,9 +86,9 @@ impl Query {
                     {
                         match &source.relation {
                             Relation::Table(name) => {
-                                names.add(name.clone(), preserve);
+                                names.add(name.clone(), mode);
                             }
-                            Relation::Derived(q) => names.extend(q.dependencies(preserve).0),
+                            Relation::Derived(q) => names.extend(q.dependencies(mode).0),
                             Relation::Range(..)
                             | Relation::Autocomplete(_)
                             | Relation::Csv(_)
@@ -101,19 +101,19 @@ impl Query {
         names
     }
 
-    fn dependencies(&self, inherited: bool) -> (Sources, Vec<(usize, bool)>) {
-        self.dependencies_for(&self.terms, &self.inputs, inherited || self.preserve_names)
+    fn dependencies(&self, inherited: NameMode) -> (Sources, Vec<(usize, NameMode)>) {
+        self.dependencies_for(&self.terms, &self.inputs, inherited.max(self.name_mode))
     }
 
     fn dependencies_for(
         &self,
         terms: &[Term],
         inputs: &[super::membership::Input],
-        preserve: bool,
-    ) -> (Sources, Vec<(usize, bool)>) {
-        let mut sources = Self::source_names(terms, preserve);
+        mode: NameMode,
+    ) -> (Sources, Vec<(usize, NameMode)>) {
+        let mut sources = Self::source_names(terms, mode);
         for input in inputs {
-            sources.extend(input.query.dependencies(false).0);
+            sources.extend(input.query.dependencies(NameMode::Folded).0);
         }
         let mut used = vec![];
         for (index, cte) in self.ctes.iter().enumerate().rev() {
@@ -125,10 +125,10 @@ impl Query {
                     // Only the recursive member shadows an outer seed with the same name.
                     inputs.extend(Self::source_names(
                         &cte.query.terms[..1],
-                        required || cte.query.preserve_names,
+                        required.max(cte.query.name_mode),
                     ));
                     for input in &cte.query.inputs[..cte.query.anchor_inputs] {
-                        inputs.extend(input.query.dependencies(false).0);
+                        inputs.extend(input.query.dependencies(NameMode::Folded).0);
                     }
                 }
                 sources.extend(inputs);
@@ -143,14 +143,14 @@ impl Catalog {
         // Catalog clones share the original tables. Bindings never enter the
         // transaction or replace the target of an INSERT.
         let mut scope = self.clone();
-        let (_, mut used) = q.dependencies(false);
+        let (_, mut used) = q.dependencies(NameMode::Folded);
         for (index, mut cte) in std::mem::take(&mut q.ctes).into_iter().enumerate() {
-            if let Some(&(next, preserve)) = used.last()
+            if let Some(&(next, mode)) = used.last()
                 && next == index
             {
                 used.pop();
                 let name = cte.name.clone();
-                cte.query.preserve_names |= preserve;
+                cte.query.name_mode = cte.query.name_mode.max(mode);
                 let table = cte.evaluate(&scope, catalog)?;
                 scope.bind_cte(name, table);
             }
@@ -176,7 +176,7 @@ impl Cte {
                 .dependencies_for(
                     &self.query.terms[1..],
                     &self.query.inputs[self.query.anchor_inputs..],
-                    self.query.preserve_names,
+                    self.query.name_mode,
                 )
                 .0
                 .names
@@ -201,20 +201,20 @@ impl Cte {
                 terms: vec![member],
                 inputs: step_inputs.into(),
                 membership: self.query.membership,
-                preserve_names: self.query.preserve_names,
+                name_mode: self.query.name_mode,
                 ..Query::default()
             })
         } else {
             None
         };
-        let preserve_names = self.query.preserve_names;
+        let disambiguate = self.query.name_mode == NameMode::Selector;
         let mut result = scope.scoped_query(self.query, catalog, super::Destination::Read, None)?;
         let names = &mut result.data.names;
         if self.columns.len() > names.len() {
             return Err("too many column aliases".into());
         }
         names[..self.columns.len()].clone_from_slice(&self.columns);
-        if preserve_names {
+        if disambiguate {
             super::columns::unique_names(names);
         }
         let Some(step) = step else {

@@ -114,7 +114,7 @@ impl Qualify {
         let Relation::Derived(query) = &source.relation else {
             return false;
         };
-        if query.preserve_names
+        if query.name_mode == super::NameMode::Selector
             && (!source.columns.is_empty() || super::columns::may_be_suffixed(alias))
         {
             return false;
@@ -151,7 +151,7 @@ impl Qualify {
                 return false;
             };
             // A capture alias can generate a source name that shadows the rank.
-            if query.preserve_names && name.contains('\\') {
+            if query.name_mode == super::NameMode::Selector && name.contains('\\') {
                 return false;
             }
             if name.eq_ignore_ascii_case(alias) {
