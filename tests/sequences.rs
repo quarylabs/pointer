@@ -573,13 +573,13 @@ fn runtime_page_bounds_filters_for_discarded_projections() {
 
 #[test]
 fn computed_insert_page_uses_runtime_sequence_offset() {
-    use pointer::Value::Text;
     let mut s = Session::default();
+    // A full scan of the combined table would exceed the million-row limit.
     s.execute(
-        "create sequence s start 9999;
-         create table src as select i, concat('old',i) v from range(10000) t(i);
+        "create sequence s start 500000;
+         create table src as select i, concat('old',i) v from range(500001) t(i);
          create table dst as select * from src;
-         insert into dst select i-1, concat('new',i-1) from src",
+         insert into dst select i+1, concat('new',i+1) from src",
     )
     .unwrap();
     let page = s
@@ -588,11 +588,11 @@ fn computed_insert_page_uses_runtime_sequence_offset() {
     assert_eq!(
         page.rows,
         [
-            vec![BigInt(9999), Text("old9999".into())],
-            vec![BigInt(-1), Text("new-1".into())],
+            vec![BigInt(500000), pointer::Value::Text("old500000".into())],
+            vec![BigInt(1), pointer::Value::Text("new1".into())]
         ]
     );
-    scalar(&mut s, "select currval('s')", 9999);
+    scalar(&mut s, "select currval('s')", 500000);
 }
 
 #[test]
