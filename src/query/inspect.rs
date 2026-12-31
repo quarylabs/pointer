@@ -61,8 +61,8 @@ impl Parser {
 }
 
 impl Catalog {
-    pub(super) fn show_tables(&self, visible: &Result<bool>) -> Result<Table> {
-        let mut names: Vec<_> = if self.schema_only || !visible.clone()? {
+    pub(super) fn show_tables(&self, visible: bool) -> Table {
+        let mut names: Vec<_> = if !visible {
             vec![]
         } else {
             self.tables
@@ -71,13 +71,13 @@ impl Catalog {
                 .collect()
         };
         names.sort_unstable();
-        Ok(Table {
+        Table {
             types: vec![Type::Text],
             data: Output {
                 names: vec!["name".into()],
                 rows: names.into_iter().map(|n| vec![Value::Text(n)]).collect(),
             },
-        })
+        }
     }
 
     pub(super) fn describe(&self, name: &str) -> Result<Table> {

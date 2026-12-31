@@ -2362,9 +2362,9 @@ impl Catalog {
                     };
                     self.scoped_query(*query, catalog, inner, Some(&mut grouped_aliases))?
                 }
-                Term::ShowTables(visible) => {
-                    catalog.show_tables(visible.get().expect("listing bound"))?
-                }
+                Term::ShowTables(visible) => catalog.show_tables(
+                    !self.schema_only && visible.get().expect("listing bound").clone()?,
+                ),
                 Term::Describe(name) => catalog.describe(&name)?,
                 Term::Values(rows) => {
                     let width = rows[0].len();

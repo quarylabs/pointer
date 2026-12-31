@@ -244,6 +244,12 @@ fn show_tables_checks_live_attachments_without_replacing_the_snapshot() {
     assert_eq!(db.execute_one("FROM old").unwrap().rows, [[Int(11)]]);
     db.execute_one("CREATE TABLE IF NOT EXISTS old AS SELECT * FROM (SHOW TABLES)")
         .unwrap();
+    assert_eq!(
+        db.execute_one("SELECT EXISTS (SELECT * FROM (SHOW TABLES) WHERE FALSE)")
+            .unwrap()
+            .rows,
+        [[pointer::Value::Bool(false)]]
+    );
     assert_eq!(db.execute_one("SELECT 42").unwrap().rows, [[Int(42)]]);
     assert!(
         db.execute_one("SHOW TABLES")
