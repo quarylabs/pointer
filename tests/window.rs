@@ -118,6 +118,17 @@ fn check(sql: &str, expected: &[&str]) {
 }
 
 #[test]
+fn repeated_cte_references_keep_partition_averages_independent() {
+    check(
+        "with w as (
+            select i, avg(i) over (partition by i%2) as a from range(5) t(i)
+            qualify i > a and count(*) over () = 5
+         ) select * from w union all select * from w order by i",
+        &["3,2.0", "3,2.0", "4,2.0", "4,2.0"],
+    );
+}
+
+#[test]
 fn aggregates_repeat_on_original_rows_and_ignore_null_arguments() {
     check(
         "select id, count(*) over (partition by k), count(v) over (partition by k),

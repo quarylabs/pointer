@@ -11,12 +11,14 @@ pub(super) struct PartitionValues {
     values: Vec<Value>,
 }
 
+#[derive(Clone)]
 pub(crate) struct Qualify {
     predicate: Predicate,
     pub(super) windows: Vec<Window>,
 }
 
 // Keep alias evaluation behind the same short-circuit as matches_filter.
+#[derive(Clone)]
 enum Predicate {
     And(Box<Self>, Box<Self>),
     Or(Box<Self>, Box<Self>),
@@ -231,17 +233,20 @@ impl Qualify {
     }
 }
 
+#[derive(Clone)]
 enum Ranking {
     RowNumber,
     Rank,
     DenseRank,
 }
 
+#[derive(Clone)]
 enum Function {
     Ranking(Ranking),
     Aggregate(Aggregate),
 }
 
+#[derive(Clone)]
 pub(crate) struct Window {
     function: Function,
     result_type: Type,
