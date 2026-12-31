@@ -1,4 +1,4 @@
-use super::variables::Lookup;
+use super::variables::Lookups;
 use super::{Command, Expr, Output, Parser, Result, Session, Token, Type, Value};
 use std::{
     collections::HashMap,
@@ -10,7 +10,8 @@ pub(super) type Slot = Arc<OnceLock<(Type, Value)>>;
 #[derive(Default)]
 pub(super) struct Parameters {
     pub(crate) unsupported_row: bool,
-    highest_position: usize,
+    pub(super) highest_position: usize,
+    positional: bool,
     slots: HashMap<String, Slot>,
 }
 
@@ -20,16 +21,19 @@ pub(super) enum Action {
         String,
         Vec<(Option<String>, Expr)>,
         Option<Arc<OnceLock<i32>>>,
-        Vec<Lookup>,
+        Lookups,
     ),
     Deallocate(String),
 }
 
-pub(super) struct Template(Vec<Token>);
+pub(super) struct Template {
+    tokens: Vec<Token>,
+    integer_division: Option<bool>,
+}
 
 impl Parameters {
     fn named(&self) -> bool {
-        self.highest_position == 0
+        !self.positional
     }
 }
 
@@ -39,7 +43,8 @@ impl Template {
     fn instantiate(&self, random: super::random::Connection) -> Result<(Command, Parameters)> {
         let mut parser = Parser {
             random,
-            tokens: self.0.clone().into_iter(),
+            tokens: self.tokens.clone().into_iter(),
+            prepared_division: self.integer_division,
             parameters: Some(Parameters::default()),
             ..Default::default()
         };
@@ -80,6 +85,7 @@ impl Parser {
                     .map_err(|_| "invalid parameter index")?
                     .get()
             };
+            params.positional = true;
             params.highest_position = params.highest_position.max(position);
             position.to_string()
         };
@@ -103,17 +109,24 @@ impl Parser {
                 .iter()
                 .take_while(|t| **t != Token::SemiColon)
                 .count();
-            let template = Template(self.tokens.by_ref().take(len).collect());
+            let template = Template {
+                tokens: self.tokens.by_ref().take(len).collect(),
+                integer_division: None,
+            };
             let (command, params) = template.instantiate(self.random.clone())?;
             let query = match command {
                 Command::BindError(message) => {
                     self.bind_error = Some(message);
                     None
                 }
-                Command::Sql(
-                    super::variables::Action::Statement(super::query::Statement::Read(q)),
-                    ..,
-                ) if q.has_row_inputs() => Some(Box::new(q)),
+                Command::Sql(action, ..) => match *action {
+                    super::variables::Action::Statement(super::query::Statement::Read(q))
+                        if q.has_row_inputs() =>
+                    {
+                        Some(Box::new(q))
+                    }
+                    _ => None,
+                },
                 _ => None,
             };
             return Ok(Some(Action::Prepare(
@@ -160,12 +173,20 @@ impl Parser {
 impl Session {
     pub(super) fn run_prepared(&mut self, action: Action) -> Result<Output> {
         match action {
-            Action::Prepare(name, template, query, unsupported_row) => {
+            Action::Prepare(name, mut template, query, unsupported_row) => {
                 if let Some(query) = query {
                     self.with_catalog(true, |catalog, _| query.check_row_inputs(catalog))?;
                 }
                 if unsupported_row {
                     return Err("unsupported row value".into());
+                }
+                // Rebuilding the AST must not reinterpret operators under EXECUTE's settings.
+                template.integer_division = Some(matches!(
+                    self.division_mode(),
+                    super::variables::DivisionMode::Integer
+                ));
+                if template.tokens.contains(&Token::Div) {
+                    template.instantiate(self.random.clone())?;
                 }
                 self.prepared.insert(name, template);
             }

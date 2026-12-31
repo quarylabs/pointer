@@ -2,13 +2,15 @@ use super::{
     Catalog, Destination, Expr, GroupKey, HashSet, Parser, Query, Result, Token, Type, Value,
 };
 use std::collections::HashMap;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 mod correlation;
 
-type QueryResult = Arc<OnceLock<super::Table>>;
+// Recursive members reuse the parsed expressions but refresh their inputs each iteration.
+type QueryResult = Arc<Mutex<Option<super::Table>>>;
 
-pub(crate) type Scalar = Arc<OnceLock<(Type, Value)>>;
+pub(crate) type Scalar = Arc<Mutex<Option<(Type, Value)>>>;
 
+#[derive(Clone)]
 enum Target {
     Membership(QueryResult),
     Scalar(Scalar),
@@ -16,8 +18,9 @@ enum Target {
 }
 
 // Each enclosing query runs its uncorrelated inputs once, against its own snapshot.
+#[derive(Clone)]
 pub(crate) struct Input {
-    query: Query,
+    pub(super) query: Query,
     pub(super) term: usize,
     multi_column: bool,
     target: Target,
@@ -304,16 +307,17 @@ impl Input {
         Ok(())
     }
 
-    pub(crate) fn materialize(self, catalog: &Catalog) -> Result<()> {
+    pub(crate) fn materialize(self, scope: &Catalog, catalog: &Catalog) -> Result<()> {
         let table = if self.unused || matches!(self.target, Target::Exists(_)) {
-            catalog.query_for_destination(self.query, Destination::exists(), None)?
+            scope.scoped_query(self.query, catalog, Destination::exists(), None)?
         } else {
-            catalog.query(self.query)?
+            scope.scoped_query(self.query, catalog, Destination::Read, None)?
         };
         match self.target {
-            Target::Exists(cell) => cell
-                .set((Type::Bool, Value::Bool(!table.data.rows.is_empty())))
-                .map_err(|_| "repeated EXISTS input".into()),
+            Target::Exists(cell) => {
+                *cell.lock().unwrap() =
+                    Some((Type::Bool, Value::Bool(!table.data.rows.is_empty())));
+            }
             Target::Scalar(cell) => {
                 let [ty] = table.types.as_slice() else {
                     return Err("scalar subquery must return one column".into());
@@ -334,14 +338,15 @@ impl Input {
                     .next()
                     .unwrap_or(Value::Null);
                 let ty = *ty;
-                cell.set((ty, coerce(value, ty)?))
-                    .map_err(|_| "repeated scalar input".into())
+                *cell.lock().unwrap() = Some((ty, coerce(value, ty)?));
             }
-            Target::Membership(result) => result.set(table).map_err(|_| "repeated IN input".into()),
+            Target::Membership(result) => *result.lock().unwrap() = Some(table),
         }
+        Ok(())
     }
 }
 
+#[derive(Clone)]
 enum Candidates {
     Expressions(Vec<Expr>),
     List(Vec<Expr>, Type),
@@ -360,12 +365,14 @@ enum Candidates {
     },
 }
 
+#[derive(Clone)]
 struct MismatchField {
     ty: Type,
     first: Option<GroupKey>,
     varied: bool,
 }
 
+#[derive(Clone)]
 struct RowKeys {
     types: Vec<Type>,
     complete: RowIndex,
@@ -373,7 +380,7 @@ struct RowKeys {
 }
 
 // Each index contains only the non-NULL columns shared by one RHS pattern.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct RowIndex {
     keys: HashSet<Vec<GroupKey>>,
     postings: OnceLock<Vec<HashMap<GroupKey, Vec<usize>>>>,
@@ -429,6 +436,7 @@ impl RowIndex {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct Predicate {
     probe: Vec<Expr>,
     candidates: Candidates,
@@ -445,7 +453,11 @@ impl Parser {
         }
         let values =
             self.at_keyword(first, "values") && tokens.get(first + 1) == Some(&Token::LParen);
-        if !self.at_keyword(first, "select") && !self.at_keyword(first, "from") && !values {
+        if !self.at_keyword(first, "select")
+            && !self.at_keyword(first, "from")
+            && !self.at_keyword(first, "with")
+            && !values
+        {
             return false;
         }
 
@@ -908,18 +920,18 @@ impl Predicate {
         let mut ty = self.probe[0].ty(columns);
         match &mut self.candidates {
             Candidates::Query(result, op) => {
-                let table = result.get().ok_or("unresolved IN query")?;
+                let table = result.lock().unwrap().take().ok_or("unresolved IN query")?;
                 if table.types.len() != self.probe.len() {
                     return Err("IN subquery column count mismatch".into());
                 }
                 if self.probe.len() > 1 {
-                    self.candidates = Candidates::rows(&self.probe, columns, table, op)?;
+                    self.candidates = Candidates::rows(&self.probe, columns, &table, op)?;
                     return Ok(());
                 }
                 ty = query_type(&self.probe[0], columns, table.types[0])?;
                 let mut keys = HashSet::new();
-                for row in &table.data.rows {
-                    keys.insert(GroupKey::new(&coerce(row[0].clone(), ty)?));
+                for value in table.data.rows.into_iter().flatten() {
+                    keys.insert(GroupKey::new(&coerce(value, ty)?));
                 }
                 self.candidates = Candidates::Bound(keys);
             }

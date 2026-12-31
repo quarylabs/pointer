@@ -18,6 +18,7 @@ pub(super) fn column_names() -> Vec<String> {
     .to_vec()
 }
 
+#[derive(Clone)]
 pub(super) struct Arguments {
     sql: Expr,
     fuzzy: usize,

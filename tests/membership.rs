@@ -1,6 +1,21 @@
 use pointer::{Session, Value::*};
 
 #[test]
+fn recursive_row_membership_refreshes_the_query_each_iteration() {
+    let out = Session::default()
+        .execute_one(
+            "with recursive r(i) as (
+                select 1 union all
+                select i+1 from r where i<3 and (i,1) in (
+                    with t as (select i from r) select i,1 from t
+                )
+            ) select * from r order by i",
+        )
+        .unwrap();
+    assert_eq!(out.rows, [vec![Int(1)], vec![Int(2)], vec![Int(3)]]);
+}
+
+#[test]
 fn membership_values_keep_fitting_literals_narrow_before_string_conversion() {
     let mut db = Session::default();
     assert_eq!(
