@@ -238,25 +238,39 @@ pub(super) enum BranchRole {
     Result,
 }
 
-impl Case {
-    pub(super) fn source_expressions(&self) -> impl Iterator<Item = (&Expr, BranchRole)> {
-        let test_role = if self.operand.is_some() {
-            BranchRole::Comparison
-        } else {
-            BranchRole::Predicate
-        };
-        self.operand
-            .iter()
-            .map(|expr| (expr, BranchRole::Comparison))
-            .chain(self.arms.iter().flat_map(move |arm| {
-                arm.tests
-                    .iter()
-                    .map(move |(_, test)| (test, test_role))
-                    .chain(std::iter::once((&arm.result, BranchRole::Result)))
-            }))
-            .chain(std::iter::once((&self.fallback, BranchRole::Result)))
+impl Expr {
+    pub(super) fn visit_branches<'a>(
+        &'a self,
+        mut visit: impl FnMut(&'a Expr, BranchRole) -> Option<()>,
+    ) -> Option<()> {
+        match self {
+            Self::Case(case) => {
+                let role = if let Some(expr) = &case.operand {
+                    visit(expr, BranchRole::Comparison)?;
+                    BranchRole::Comparison
+                } else {
+                    BranchRole::Predicate
+                };
+                for arm in &case.arms {
+                    for (_, test) in &arm.tests {
+                        visit(test, role)?;
+                    }
+                    visit(&arm.result, BranchRole::Result)?;
+                }
+                visit(&case.fallback, BranchRole::Result)?;
+            }
+            Self::Coalesce(args, _) => {
+                for arg in args {
+                    visit(arg, BranchRole::Result)?;
+                }
+            }
+            _ => unreachable!(),
+        }
+        Some(())
     }
+}
 
+impl Case {
     pub(super) fn results(&self) -> impl Iterator<Item = &Expr> {
         std::iter::once(&self.fallback).chain(self.arms.iter().map(|a| &a.result))
     }

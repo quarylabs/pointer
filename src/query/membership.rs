@@ -607,7 +607,7 @@ impl Predicate {
         let mut operand = |expr: &Expr, input: &mut InputType| {
             if let Expr::Parameter(slot) = expr {
                 binder.defer(slot);
-                pending.push(slot.clone());
+                pending.push(slot.index);
                 Some(Type::Null)
             } else {
                 let ty = binder.infer(expr)?;
@@ -646,7 +646,7 @@ impl Predicate {
             input = InputType::Native(ty);
         }
         for slot in pending {
-            binder.coerce(&slot, input)?;
+            binder.coerce(slot, input)?;
         }
         Some(Type::Bool)
     }

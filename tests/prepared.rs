@@ -1,6 +1,33 @@
 use pointer::{Session, Value::*};
 
 #[test]
+fn distinct_inference_preserves_operand_order_and_integer_literal_width() {
+    for (expr, integer, small) in [
+        ("$1 is distinct from $1::int", 1, 7),
+        ("$1::int is distinct from $1", 7, 7),
+        ("? is distinct from (1::smallint + 1)", 7, 1),
+        ("(1 + 1::smallint) is distinct from ?", 7, 1),
+        ("? is distinct from (1::smallint + 1::int)", 1, 7),
+        ("? is distinct from (1::smallint + 40000)", 1, 7),
+    ] {
+        let mut db = Session::default();
+        db.execute(&format!(
+            "create table flags(b bool); set variable x=1;
+             prepare p as insert into flags values ({expr}) returning getvariable('x');
+             set variable x=7"
+        ))
+        .unwrap();
+        for (arg, expected) in [("2", integer), ("2::smallint", small)] {
+            assert_eq!(
+                db.execute_one(&format!("execute p({arg})")).unwrap().rows,
+                [[Int(expected)]],
+                "{expr}: {arg}"
+            );
+        }
+    }
+}
+
+#[test]
 fn prepared_insert_infers_is_predicate_arguments() {
     let mut db = Session::default();
     db.execute(
@@ -1898,4 +1925,28 @@ fn fdiv_metadata_uses_the_quotient_width() {
         );
     }
     assert_eq!(db.execute_one("execute p").unwrap().rows, [vec![Float(2.)]]);
+}
+
+#[test]
+fn returning_matches_argument_types_by_placeholder_not_execution_order() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(a int,b smallint); set variable x=1;
+         prepare p as insert into t values($2,$1) returning a,b,getvariable('x');
+         prepare q as insert into t values($wide,$narrow) returning a,b,getvariable('x');
+         set variable x=7",
+    )
+    .unwrap();
+    for (call, expected) in [
+        ("p(3::smallint,4)", 1),
+        ("p(3,4::smallint)", 7),
+        ("q(narrow:=3::smallint,wide:=4)", 1),
+        ("q(narrow:=3,wide:=4::smallint)", 7),
+    ] {
+        assert_eq!(
+            db.execute_one(&format!("execute {call}")).unwrap().rows,
+            [[Int(4), SmallInt(3), Int(expected)]],
+            "{call}"
+        );
+    }
 }

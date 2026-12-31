@@ -267,12 +267,15 @@ impl Query {
             return None;
         };
         // Only seed the disposable PREPARE AST. EXECUTE instantiates fresh slots.
-        let signature = self.insert_parameter_types(slots)?;
-        for (name, _, input) in signature.reusable(tokens)? {
-            let InputType::Native(ty) = input? else {
+        let signature = self.insert_parameter_types(slots.len())?;
+        if !signature.reusable(tokens) {
+            return None;
+        }
+        for slot in slots.values() {
+            let InputType::Native(ty) = signature.input(slot.index)? else {
                 return None;
             };
-            slots.get(&name)?.set((ty, Value::Null)).ok()?;
+            slot.bind((ty, Value::Null));
         }
         for item in items {
             let Item::Expression(expr, _) = item else {
@@ -300,32 +303,41 @@ impl Query {
     }
 
     pub(super) fn reads_table(&self, catalog: &Catalog) -> bool {
-        self.inputs.iter().any(|input| input.reads_table(catalog))
-            || self.terms.iter().any(|term| {
-                let sources = match term {
-                    Term::Grouped(query) => return query.reads_table(catalog),
-                    Term::Select { sources, .. } => sources,
-                    _ => return false,
-                };
-                sources.iter().any(|from| {
-                    std::iter::once(&from.first)
-                        .chain(from.joins.iter().map(|(_, source, _)| source))
-                        .any(|source| match &source.relation {
-                            Relation::Derived(query) => query.reads_table(catalog),
-                            Relation::Prepared(_, MetadataSource::PgView) => {
-                                catalog.tables.contains_key("pg_prepared_statements")
-                            }
-                            other => matches!(other, Relation::Table(_)),
-                        })
-                })
-            })
+        let reads = |source: &Source| match &source.relation {
+            Relation::Derived(query) => query.reads_table(catalog),
+            Relation::Prepared(_, MetadataSource::PgView) => {
+                catalog.tables.contains_key("pg_prepared_statements")
+            }
+            other => matches!(other, Relation::Table(_)),
+        };
+        for input in &self.inputs {
+            if input.reads_table(catalog) {
+                return true;
+            }
+        }
+        for term in &self.terms {
+            match term {
+                Term::Grouped(query) if query.reads_table(catalog) => return true,
+                Term::Select { sources, .. } => {
+                    for from in sources {
+                        if reads(&from.first)
+                            || from.joins.iter().any(|(_, source, _)| reads(source))
+                        {
+                            return true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
     }
 
     pub(super) fn bind_membership_source(
         mut self,
         catalog: &Catalog,
-        slots: &HashMap<String, crate::prepared::Slot>,
-    ) -> Result<Option<SourceSignature>> {
+        slots: usize,
+    ) -> Result<Option<SourceParameters>> {
         let mut schema = catalog.clone();
         schema.mode = QueryMode::BindOnly;
         let local;
@@ -343,14 +355,14 @@ impl Query {
         Ok(signature)
     }
 
-    pub(super) fn insert_parameter_types(
-        &self,
-        slots: &HashMap<String, crate::prepared::Slot>,
-    ) -> Option<SourceSignature> {
-        if slots.is_empty() {
-            return Some(SourceSignature::default());
+    pub(super) fn insert_parameter_types(&self, slots: usize) -> Option<SourceParameters> {
+        if slots == 0 {
+            return Some(SourceParameters::default());
         }
-        let mut binder = SourceParameters::default();
+        let mut binder = SourceParameters {
+            types: vec![None; slots],
+            ..Default::default()
+        };
         match self.terms.as_slice() {
             [Term::Values(rows)] => {
                 for row in rows {
@@ -375,81 +387,78 @@ impl Query {
             }
             _ => return None,
         }
-        let types = slots
-            .iter()
-            .map(|(name, slot)| {
-                let &(index, ty) = binder.types.get(&Arc::as_ptr(slot))?;
-                Some((name.clone(), index, ty))
-            })
-            .collect::<Option<_>>()?;
-        Some(SourceSignature {
-            types,
-            rebind: binder.rebind,
-            occurrences: binder.occurrences,
-        })
-    }
-}
-
-// Known parameter types suffice for the INSERT count, but don't guarantee
-// that RETURNING can reuse values bound at PREPARE.
-#[derive(Default)]
-pub(super) struct SourceSignature {
-    types: Vec<(String, usize, Option<InputType>)>,
-    rebind: bool,
-    occurrences: usize,
-}
-
-impl SourceSignature {
-    pub(super) fn reusable(
-        self,
-        tokens: &[Token],
-    ) -> Option<Vec<(String, usize, Option<InputType>)>> {
-        // A slot can also occur outside the expressions we inferred (e.g. WHERE).
-        let total = tokens
-            .iter()
-            .filter(|t| matches!(t, Token::Placeholder(_)))
-            .count();
-        (!self.rebind && total == self.occurrences).then_some(self.types)
+        for ty in &binder.types {
+            (*ty)?;
+        }
+        Some(binder)
     }
 }
 
 // A slot is shared by all occurrences in a template. Seeing another occurrence
 // after its input type was pinned forces DuckDB to rebind at EXECUTE.
-type SlotId = *const std::sync::OnceLock<(Type, Value)>;
-
 #[derive(Default)]
-struct SourceParameters {
+pub(super) struct SourceParameters {
     index: usize,
     rebind: bool,
     occurrences: usize,
-    types: HashMap<SlotId, (usize, Option<InputType>)>,
+    types: Vec<Option<(usize, Option<InputType>)>>,
 }
 
 impl SourceParameters {
-    fn bind(&mut self, slot: &crate::prepared::Slot, ty: Option<InputType>) {
-        self.occurrences += 1;
-        self.rebind |= self
-            .types
-            .insert(Arc::as_ptr(slot), (self.index, ty))
-            .is_some();
+    // Known types suffice for INSERT count. Reuse also requires binding
+    // all occurrences, including those outside the projection (e.g. WHERE).
+    pub(super) fn reusable(&self, tokens: &[Token]) -> bool {
+        let mut total = 0;
+        for token in tokens {
+            if matches!(token, Token::Placeholder(_)) {
+                total += 1;
+            }
+        }
+        !self.rebind && total == self.occurrences
     }
 
-    fn conditional<'a>(
+    pub(super) fn resolve(
         &mut self,
-        children: impl Iterator<Item = (&'a Expr, super::conditional::BranchRole)>,
-    ) -> Option<Type> {
+        table: &StoredTable,
+        columns: Option<&[String]>,
+    ) -> Result<()> {
+        for ty in &mut self.types {
+            let (index, cast) = ty.as_mut().expect("inferred parameter");
+            let slot = match columns {
+                Some(columns) => table.slot(columns.get(*index).ok_or("wrong insert width")?)?,
+                None => *index,
+            };
+            if cast.is_none() {
+                *cast = Some(InputType::Native(
+                    table.column_type(slot).ok_or("wrong insert width")?,
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn input(&self, index: usize) -> Option<InputType> {
+        self.types.get(index)?.as_ref()?.1
+    }
+
+    fn bind(&mut self, slot: &crate::prepared::Slot, ty: Option<InputType>) {
+        self.occurrences += 1;
+        self.rebind |= self.types[slot.index].replace((self.index, ty)).is_some();
+    }
+
+    fn conditional(&mut self, expr: &Expr) -> Option<Type> {
         use super::conditional::BranchRole;
         // CASE and COALESCE bind children in order, then coerce bare result
         // parameters to the common type. Explicit casts bind immediately.
         let mut pending = Vec::new();
         let mut common = Type::Null;
         let mut input = InputType::Native(Type::Null);
-        for (expr, role) in children {
+        expr.visit_branches(|expr, role| {
             if role != BranchRole::Comparison
                 && let Expr::Parameter(slot) = expr
             {
                 self.defer(slot);
-                pending.push((slot, role));
+                pending.push((slot.index, role));
             } else {
                 let ty = self.infer(expr)?;
                 if role == BranchRole::Result {
@@ -457,7 +466,8 @@ impl SourceParameters {
                     input = input.combine(InputType::of(expr, ty), None);
                 }
             }
-        }
+            Some(())
+        })?;
         for (slot, role) in pending {
             let ty = if role == BranchRole::Predicate {
                 InputType::Native(Type::Bool)
@@ -471,17 +481,14 @@ impl SourceParameters {
 
     fn defer(&mut self, slot: &crate::prepared::Slot) {
         self.occurrences += 1;
-        self.rebind |= self.types.contains_key(&Arc::as_ptr(slot));
+        self.rebind |= self.types[slot.index].is_some();
     }
 
-    fn coerce(&mut self, slot: &crate::prepared::Slot, common: InputType) -> Option<()> {
+    fn coerce(&mut self, index: usize, common: InputType) -> Option<()> {
         if matches!(common, InputType::Native(Type::Mixed | Type::Null)) {
             return None;
         }
-        let (_, ty) = self
-            .types
-            .entry(Arc::as_ptr(slot))
-            .or_insert((self.index, Some(common)));
+        let (_, ty) = self.types[index].get_or_insert((self.index, Some(common)));
         self.rebind |= *ty != Some(common);
         Some(())
     }
@@ -508,18 +515,14 @@ impl SourceParameters {
                 }
                 *ty
             }
-            Expr::Case(case) => self.conditional(case.source_expressions())?,
-            Expr::Coalesce(args, _) => self.conditional(
-                args.iter()
-                    .map(|expr| (expr, super::conditional::BranchRole::Result)),
-            )?,
+            Expr::Case(_) | Expr::Coalesce(..) => self.conditional(expr)?,
             Expr::Literal(value) | Expr::Decimal(value, ..) => value.ty(),
             Expr::Neg(x) | Expr::Abs(x) | Expr::Floor(x) => self.infer(x)?,
             Expr::NullIf(left, right) => {
                 // DuckDB expands the left argument twice.
-                let count = self.types.len();
+                let count = self.occurrences;
                 let ty = self.infer(left)?;
-                self.rebind |= self.types.len() != count;
+                self.rebind |= self.occurrences != count;
                 if let Expr::Parameter(slot) = right.as_ref() {
                     if matches!(ty, Type::Null | Type::Mixed) {
                         return None;
@@ -547,10 +550,15 @@ impl SourceParameters {
             }
             Expr::Distinct(l, r, _) => {
                 match (l.as_ref(), r.as_ref()) {
-                    (Expr::Parameter(slot), other) | (other, Expr::Parameter(slot)) => {
+                    (Expr::Parameter(slot), other) => {
+                        self.defer(slot);
+                        let ty = self.infer(other)?;
+                        self.coerce(slot.index, InputType::of(other, ty))?;
+                    }
+                    (other, Expr::Parameter(slot)) => {
                         let ty = self.infer(other)?;
                         self.defer(slot);
-                        self.coerce(slot, InputType::of(other, ty))?;
+                        self.coerce(slot.index, InputType::of(other, ty))?;
                     }
                     _ => {
                         self.infer(l)?;
@@ -3658,13 +3666,13 @@ fn prepared_table(snapshot: super::prepared::Snapshot, pg: bool) -> Table {
 }
 
 impl Catalog {
-    pub(super) fn prepared_types(&self, query: Query) -> Option<Vec<String>> {
-        self.query(query)
-            .ok()?
-            .types
-            .into_iter()
-            .map(Type::prepared_name)
-            .collect()
+    pub(super) fn prepared_types(&self, query: Query) -> Option<Value> {
+        let table = self.query(query).ok()?;
+        let mut names = Vec::with_capacity(table.types.len());
+        for ty in table.types {
+            names.push(Some(ty.prepared_name()?));
+        }
+        Some(Value::TextList(names))
     }
 }
 

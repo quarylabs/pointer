@@ -393,17 +393,16 @@ impl StoredTable {
         self.table.types.get(slot).copied()
     }
 
-    pub(crate) fn bind_returning(
-        &self,
-        name: &str,
-        items: Vec<Returning>,
-    ) -> Result<Option<Vec<String>>> {
+    pub(crate) fn bind_returning(&self, name: &str, items: Vec<Returning>) -> Result<Value> {
         let bound = Projection::bind(self, name, items)?;
-        Ok(bound
-            .exprs
-            .iter()
-            .map(|expr| expr.infer_type(&self.table.types, true).prepared_name())
-            .collect())
+        let mut names = Vec::with_capacity(bound.exprs.len());
+        for expr in &bound.exprs {
+            let Some(name) = expr.infer_type(&self.table.types, true).prepared_name() else {
+                return Ok(Value::Null);
+            };
+            names.push(Some(name));
+        }
+        Ok(Value::TextList(names))
     }
 
     pub(super) fn prepare_insert(

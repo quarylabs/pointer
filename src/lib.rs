@@ -36,7 +36,7 @@ pub struct Session {
     random: random::Connection,
     default_null_order: query::NullOrder,
     temporary_owner: bool,
-    variables: HashMap<String, variables::Variable>,
+    variables: HashMap<String, prepared::Slot>,
     prepared: HashMap<String, prepared::Entry>,
     committed: Arc<Mutex<Catalog>>,
     transaction: Option<Transaction>,
