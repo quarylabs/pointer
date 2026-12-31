@@ -2,9 +2,9 @@ use super::{Result, Row, Type, Value};
 
 // Keep only original observations as anchors. The bounding pair advances
 // monotonically, clamping to the first/last pair for extrapolation.
-pub(super) fn apply(
+pub(super) fn apply<'a>(
     indices: &[usize],
-    keys: &[Value],
+    key: impl Fn(usize) -> &'a Value,
     output: &mut [Row],
     slot: usize,
 ) -> Result<()> {
@@ -12,7 +12,7 @@ pub(super) fn apply(
     let anchors: Vec<_> = indices
         .iter()
         .enumerate()
-        .filter(|&(_, &i)| valid(&keys[i]) && valid(&output[i][slot]))
+        .filter(|&(_, &i)| valid(key(i)) && valid(&output[i][slot]))
         .map(|(pos, _)| pos)
         .collect();
     if anchors.is_empty() {
@@ -20,7 +20,7 @@ pub(super) fn apply(
     }
     let mut left = 0;
     for (pos, &i) in indices.iter().enumerate() {
-        if output[i][slot] != Value::Null || !valid(&keys[i]) {
+        if output[i][slot] != Value::Null || !valid(key(i)) {
             continue;
         }
         while left + 2 < anchors.len() && anchors[left + 1] < pos {
@@ -31,13 +31,7 @@ pub(super) fn apply(
             output[a][slot].clone()
         } else {
             let b = indices[anchors[left + 1]];
-            interpolate(
-                &keys[i],
-                &keys[a],
-                &keys[b],
-                &output[a][slot],
-                &output[b][slot],
-            )?
+            interpolate(key(i), key(a), key(b), &output[a][slot], &output[b][slot])?
         };
     }
     Ok(())

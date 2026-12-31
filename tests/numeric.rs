@@ -224,3 +224,73 @@ fn described_numeric_defaults_preserve_variable_width() {
     let out = db.execute_one(&format!("select {bits}, {ty}")).unwrap();
     assert_eq!(out.rows, [vec![TinyInt(8), Text("TINYINT".into())]]);
 }
+
+#[test]
+fn exists_keeps_hidden_input_order_and_outer_aliases_without_evaluating_unused_calls() {
+    let mut db = Session::default();
+    let out = db.execute_one(
+        "select exists(select factorial(-1) from range(3) t(i) order by i limit 1),
+         exists((select floor(i) as n, factorial(-1) from range(3) t(i) order by i limit 1) order by n)"
+    ).unwrap();
+    assert_eq!(out.rows, [vec![Bool(true), Bool(true)]]);
+    assert!(
+        db.execute_one("select floor(i) from (values (1,2)) t(i,k) group by k")
+            .is_err()
+    );
+}
+
+#[test]
+fn typeof_does_not_reserve_a_random_stream_or_make_an_alias_volatile() {
+    let results = Session::default()
+        .execute(
+            "select setseed(0.5); select random(); select setseed(0.5);
+         select typeof(random()) as t from range(1)
+         qualify t='DOUBLE' and row_number() over ()=1;
+         select random()",
+        )
+        .unwrap();
+    assert_eq!(results[3].rows, [vec![Text("DOUBLE".into())]]);
+    assert_eq!(results[1].rows, results[4].rows);
+}
+
+#[test]
+fn hidden_order_after_star_does_not_materialize_unrelated_subqueries() {
+    let mut db = Session::default();
+    let out = db
+        .execute_one(
+            "select exists(select a.*, (select 1 union all select 2)
+         from range(1) a(i), range(1) b(j) order by j)",
+        )
+        .unwrap();
+    assert_eq!(out.rows, [vec![Bool(true)]]);
+    assert!(
+        db.execute_one(
+            "select exists(select a.*, (select 1 union all select 2)
+         from (values (1,2)) a(i,j) order by expr2)"
+        )
+        .unwrap_err()
+        .contains("More than one row")
+    );
+}
+
+#[test]
+fn scalar_and_input_sort_keys_share_the_hidden_projection() {
+    let mut db = Session::default();
+    let out = db
+        .execute_one("select floor(i) as f from range(4) t(i) order by i%2, i desc")
+        .unwrap();
+    assert_eq!(out.names, ["f"]);
+    assert_eq!(
+        out.rows,
+        [
+            vec![Real(2.)],
+            vec![Real(0.)],
+            vec![Real(3.)],
+            vec![Real(1.)]
+        ]
+    );
+    assert!(
+        db.execute_one("select exists(select distinct 1 order by cast('bad' as int))")
+            .is_err()
+    );
+}
