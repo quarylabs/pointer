@@ -157,3 +157,41 @@ fn conditional_group_keys_and_aggregates() {
         [vec![Int(2)], vec![Null], vec![Int(1)]]
     );
 }
+
+#[test]
+fn quoted_conditional_calls_preserve_identifiers_and_lazy_branches() {
+    let mut db = Session::default();
+    let out = db
+        .execute_one(
+            r#"select "if", "nullif", "iF"(true, "NuLlIf"("if", "nullif"), 'bad'::bigint),
+                      "ifnull"("nullif", 0)
+               from (values (2, 2), (3, 4)) t("if", "nullif")"#,
+        )
+        .unwrap();
+    assert_eq!(
+        out.rows,
+        [
+            vec![Int(2), Int(2), Null, Int(2)],
+            vec![Int(3), Int(4), BigInt(3), Int(4)]
+        ]
+    );
+    for sql in [
+        r#"select "coalesce"(1, 2)"#,
+        r#"select "if"(true, 1)"#,
+        r#"select "nullif"(1, 2, 3)"#,
+        r#"select "if"(true, 1, missing)"#,
+    ] {
+        assert!(db.execute_one(sql).is_err(), "{sql}");
+    }
+}
+
+#[test]
+fn prepared_quoted_conditionals_rebind_on_execute() {
+    let mut db = Session::default();
+    db.execute_one(r#"prepare p as select "IF"($1::boolean, "NULLIF"($2::int, 0), 'bad'::int)"#)
+        .unwrap();
+    for (sql, expected) in [("execute p(true, 0)", Null), ("execute p(true, 5)", Int(5))] {
+        assert_eq!(db.execute_one(sql).unwrap().rows, [vec![expected]]);
+    }
+    assert!(db.execute_one("execute p(false, 5)").is_err());
+}
