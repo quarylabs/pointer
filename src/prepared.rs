@@ -6,7 +6,38 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
-pub(super) type Slot = Arc<OnceLock<(Type, Value)>>;
+pub(super) type Slot = Arc<Binding>;
+
+#[derive(Default)]
+pub(super) struct Binding {
+    // Only parameters use the index. Re-parsing a template preserves first-use order.
+    pub(super) index: usize,
+    value: OnceLock<(Type, Value)>,
+    // Session variables retain the input signature as well as the runtime value.
+    input: Option<InputType>,
+}
+
+impl Binding {
+    pub(super) fn variable(ty: Type, value: Value, input: InputType) -> Slot {
+        Arc::new(Self {
+            index: 0,
+            value: OnceLock::from((ty, value)),
+            input: Some(input),
+        })
+    }
+
+    pub(super) fn get(&self) -> Option<&(Type, Value)> {
+        self.value.get()
+    }
+
+    pub(super) fn bind(&self, data: (Type, Value)) {
+        self.value.get_or_init(|| data);
+    }
+
+    fn copy_from(&self, saved: &Self) {
+        self.bind(saved.get().expect("resolved binding").clone());
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Parameters {
@@ -25,23 +56,14 @@ pub(super) struct InsertBinding {
     items: Vec<Returning>,
     has_parameter: bool,
     columns: Option<Vec<String>>,
-    plain_values: Option<Vec<Vec<Expr>>>,
+    source: super::query::Query,
     conflict: Option<Box<ConflictClause>>,
-    source: InsertSource,
+    check_values: bool,
+    membership: bool,
+    slots: usize,
+    can_reuse: bool,
     threads: Option<Arc<OnceLock<i32>>>,
     lookups: Lookups,
-}
-
-enum InsertSource {
-    Inferred {
-        signature: Option<super::query::SourceSignature>,
-        width: Result<Option<usize>>,
-    },
-    Membership {
-        query: super::query::Query,
-        slots: HashMap<String, Slot>,
-        can_reuse: bool,
-    },
 }
 
 pub(super) enum Action {
@@ -86,13 +108,15 @@ impl InputType {
             Expr::Neg(x) | Expr::Abs(x) | Expr::Floor(x) | Expr::NullIf(x, _) => {
                 Self::of(x, runtime)
             }
-            Expr::Case(case) if matches!(runtime, Type::Double | Type::Mixed) => {
-                Self::branches(case.source_expressions().filter_map(|(expr, role)| {
-                    (role == super::conditional::BranchRole::Result).then_some(expr)
-                }))
-            }
-            Expr::Coalesce(args, _) if matches!(runtime, Type::Double | Type::Mixed) => {
-                Self::branches(args.iter())
+            Expr::Case(_) | Expr::Coalesce(..) if matches!(runtime, Type::Double | Type::Mixed) => {
+                let mut input = Self::Native(Type::Null);
+                expr.visit_branches(|child, role| {
+                    if role == super::conditional::BranchRole::Result {
+                        input = input.combine(Self::of(child, Type::Double), None);
+                    }
+                    Some(())
+                });
+                input
             }
             Expr::Variable(slot) | Expr::Parameter(slot) => {
                 Self::Native(slot.get().map_or(runtime, |v| v.0))
@@ -109,16 +133,18 @@ impl InputType {
                 if [left, right].contains(&Self::Native(Type::Mixed)) {
                     return Self::Native(runtime);
                 }
+                if *op != Token::Div && left.runtime().integer() && right.runtime().integer() {
+                    use super::InferredType;
+                    let operand = |expr: &Expr, input: Self| match expr {
+                        Expr::Literal(Value::Int(n)) => InferredType::Literal(*n),
+                        _ => InferredType::Typed(input.runtime()),
+                    };
+                    return Self::Native(operand(l, left).combine(operand(r, right)).resolve());
+                }
                 left.combine(right, Some(op))
             }
             _ => Self::Native(runtime),
         }
-    }
-
-    fn branches<'a>(results: impl Iterator<Item = &'a Expr>) -> Self {
-        results.fold(Self::Native(Type::Null), |input, expr| {
-            input.combine(Self::of(expr, Type::Double), None)
-        })
     }
 
     fn decimal_parts(self) -> Option<(usize, usize)> {
@@ -168,7 +194,7 @@ impl InputType {
 
 struct BoundReturning {
     schema: Arc<()>,
-    types: HashMap<String, InputType>,
+    types: super::query::SourceParameters,
     values: Vec<Slot>,
     division: Option<Slot>,
 }
@@ -196,7 +222,7 @@ impl Template {
                 let SqlAction::Statement(Statement::Insert(
                     table,
                     columns,
-                    mut source,
+                    source,
                     alias,
                     conflict,
                     items,
@@ -204,8 +230,6 @@ impl Template {
                 else {
                     return Ok(None);
                 };
-                let signature = source.insert_parameter_types(&params.slots);
-                let width = source.insert_width(signature.is_some());
                 let can_reuse = !items.is_empty()
                     && conflict.is_none()
                     && !source.reads_table()
@@ -216,39 +240,28 @@ impl Template {
                 } else {
                     lookups.variables.split_off(params.returning_lookup_start)
                 };
-                let plain_values = if params.slots.is_empty()
+                let check_values = params.slots.is_empty()
                     && lookups.variables.is_empty()
                     && conflict.is_none()
-                {
-                    source.take_plain_values()
-                } else {
-                    None
-                };
-                let source = if params.source_membership && plain_values.is_none() {
+                    && source.is_plain_values();
+                let membership = params.source_membership && !check_values;
+                if membership {
                     // These slots belong only to the PREPARE binder, never EXECUTE.
-                    for slot in params
-                        .slots
-                        .values()
-                        .chain(lookups.variables.iter().map(|lookup| &lookup.value))
-                    {
-                        slot.get_or_init(|| (Type::Null, Value::Null));
+                    for slot in params.slots.values() {
+                        slot.bind((Type::Null, Value::Null));
                     }
-                    InsertSource::Membership {
-                        query: source,
-                        slots: params.slots.clone(),
-                        can_reuse,
+                    for lookup in &lookups.variables {
+                        lookup.value.bind((Type::Null, Value::Null));
                     }
-                } else {
-                    InsertSource::Inferred {
-                        signature: if can_reuse { signature } else { None },
-                        width,
-                    }
-                };
+                }
                 Some(Box::new(InsertBinding {
                     columns,
-                    plain_values,
-                    conflict,
                     source,
+                    membership,
+                    conflict,
+                    check_values,
+                    slots: params.slots.len(),
+                    can_reuse,
                     threads,
                     // Source and conflict lookups can still depend on EXECUTE arguments.
                     lookups: Lookups {
@@ -319,9 +332,14 @@ impl Parser {
             params.highest_position = params.highest_position.max(position);
             position.to_string()
         };
-        Ok(Expr::Parameter(
-            params.slots.entry(name).or_default().clone(),
-        ))
+        let index = params.slots.len();
+        let slot = params.slots.entry(name).or_insert_with(|| {
+            Arc::new(Binding {
+                index,
+                ..Default::default()
+            })
+        });
+        Ok(Expr::Parameter(slot.clone()))
     }
 
     pub(super) fn prepared_action(&mut self) -> Result<Option<Action>> {
@@ -391,7 +409,7 @@ impl Parser {
 }
 
 impl Session {
-    fn bind_insert(
+    fn bind_insert_returning(
         &mut self,
         insert: InsertBinding,
         tokens: &[Token],
@@ -405,34 +423,35 @@ impl Session {
             value.get_or_init(|| self.committed.lock().unwrap().threads.count());
         }
         let division = insert.lookups.division.clone();
-        let values: Vec<_> = insert
-            .lookups
-            .variables
-            .iter()
-            .map(|lookup| lookup.value.clone())
-            .collect();
+        let mut values = Vec::new();
+        for lookup in &insert.lookups.variables {
+            values.push(lookup.value.clone());
+        }
         self.resolve_variables(insert.lookups)?;
         self.with_catalog(true, |catalog, _| {
             let table = catalog
                 .tables
                 .get(&insert.table)
                 .ok_or_else(|| format!("unknown table {}", insert.table))?;
-            let (signature, width) = match insert.source {
-                InsertSource::Membership {
-                    query,
-                    slots,
-                    can_reuse,
-                } => {
-                    let (signature, width) = query.bind_membership_source(catalog, &slots)?;
-                    (signature.filter(|_| can_reuse), width)
-                }
-                InsertSource::Inferred { signature, width } => (signature, width?),
+            let mut source = insert.source;
+            let (signature, width, plain_values) = if insert.membership {
+                let (signature, width) = source.bind_membership_source(catalog, insert.slots)?;
+                (signature, width, None)
+            } else {
+                let signature = source.insert_parameter_types(insert.slots);
+                let width = source.insert_width(signature.is_some())?;
+                let rows = if insert.check_values {
+                    source.take_plain_values()
+                } else {
+                    None
+                };
+                (signature, width, rows)
             };
             let slots = table.insert_slots(insert.columns.as_deref(), width)?;
             if let Some(clause) = insert.conflict {
                 table.conflict_target(&clause)?;
             }
-            if let Some(rows) = insert.plain_values {
+            if let Some(rows) = plain_values {
                 let bind_only = rows.iter().flatten().any(|expr| {
                     expr.is_volatile()
                         || !expr.all_nodes(&|node| {
@@ -458,25 +477,16 @@ impl Session {
                 insert.alias.as_deref().unwrap_or(&insert.table),
                 insert.items,
             )?;
-            let Some(source) = signature
-                .filter(|_| !values.is_empty() || division.is_some())
-                .and_then(|s| s.reusable(tokens))
-            else {
+            let Some(mut types) = signature else {
                 return Ok(None);
             };
-            let mut types = HashMap::new();
-            for (key, index, cast) in source {
-                let slot = match &slots {
-                    Some(slots) => *slots.get(index).ok_or("wrong insert width")?,
-                    None => index,
-                };
-                let ty = cast
-                    .or_else(|| table.column_type(slot).map(InputType::Native))
-                    .ok_or("wrong insert width")?;
-                if types.insert(key, ty).is_some_and(|prev| prev != ty) {
-                    return Ok(None);
-                }
+            if !insert.can_reuse
+                || (values.is_empty() && division.is_none())
+                || !types.reusable(tokens)
+            {
+                return Ok(None);
             }
+            types.resolve(table, slots.as_deref())?;
             Ok(Some(Arc::new(BoundReturning {
                 schema: table.schema.clone(),
                 division,
@@ -500,7 +510,7 @@ impl Session {
                 }
                 if let Some(insert) = returning {
                     let insert = *insert;
-                    template.returning = self.bind_insert(insert, &template.tokens)?;
+                    template.returning = self.bind_insert_returning(insert, &template.tokens)?;
                 }
                 self.prepared.insert(name, template);
             }
@@ -532,21 +542,23 @@ impl Session {
                         .ok_or("unknown or duplicate parameter")?;
                     let value = expr.eval_constant()?;
                     let ty = expr.ty(&[]);
-                    bound = bound.filter(|b| b.types.get(&key) == Some(&InputType::of(&expr, ty)));
-                    slot.get_or_init(|| (ty, value));
+                    bound = bound
+                        .filter(|b| b.types.input(slot.index) == Some(InputType::of(&expr, ty)));
+                    slot.bind((ty, value));
                 }
                 for (name, slot) in params.slots {
                     let value = self
                         .variables
                         .get(&name)
                         .ok_or_else(|| format!("Values were not provided for parameter {name}"))?;
-                    bound = bound.filter(|b| b.types.get(&name) == Some(&value.input));
-                    slot.get_or_init(|| value.data.clone());
+                    bound = bound.filter(|b| b.types.input(slot.index) == value.input);
+                    slot.copy_from(value);
                 }
                 // A changed argument type or target schema forces a fresh bind.
                 if let Some(bound) = bound
                     && let Command::Sql(action, _, _, lookups) = &mut command
                     && let SqlAction::Statement(Statement::Insert(name, ..)) = action.as_ref()
+                    && lookups.variables.len() == bound.values.len()
                     && self.with_catalog(true, |catalog, _| {
                         Ok(catalog
                             .tables
@@ -555,19 +567,13 @@ impl Session {
                     })?
                 {
                     if let (Some(slot), Some(saved)) = (&lookups.division, &bound.division) {
-                        slot.get_or_init(|| {
-                            saved.get().expect("resolved division setting").clone()
-                        });
+                        slot.copy_from(saved);
                     }
-                    for (lookup, saved) in lookups
-                        .variables
-                        .drain(params.returning_lookup_start..)
-                        .zip(&bound.values)
-                    {
-                        lookup.value.get_or_init(|| {
-                            saved.get().expect("resolved RETURNING lookup").clone()
-                        });
+                    for (index, saved) in bound.values.iter().enumerate() {
+                        let lookup = &lookups.variables[index];
+                        lookup.value.copy_from(saved);
                     }
+                    lookups.variables.clear();
                 }
                 return self.run(command);
             }

@@ -1,14 +1,8 @@
 use super::{
     Expr, Output, Parser, Result, Session, Token, Type, Value,
-    prepared::InputType,
+    prepared::{Binding, InputType, Slot},
     query::{NullOrder, Query, Statement},
 };
-use std::sync::{Arc, OnceLock};
-
-pub(super) struct Variable {
-    pub(super) data: (Type, Value),
-    pub(super) input: InputType,
-}
 
 pub(super) enum Action {
     Statement(Statement),
@@ -23,25 +17,25 @@ pub(super) enum Action {
 // start so nested calls and assignments see the previous statement's values.
 #[derive(Default)]
 pub(super) struct Lookups {
-    pub(super) division: Option<super::prepared::Slot>,
+    pub(super) division: Option<Slot>,
     pub(super) variables: Vec<Lookup>,
 }
 
 impl Lookups {
     pub(super) fn bind_division(&self, mode: impl FnOnce() -> DivisionMode) {
-        if let Some(slot) = &self.division {
-            slot.get_or_init(|| {
-                let value = match mode() {
-                    DivisionMode::Floating => Value::Bool(false),
-                    DivisionMode::Integer => Value::Bool(true),
-                    DivisionMode::Null => Value::Null,
-                };
-                (Type::Bool, value)
-            });
+        if let Some(slot) = &self.division
+            && slot.get().is_none()
+        {
+            let value = match mode() {
+                DivisionMode::Floating => Value::Bool(false),
+                DivisionMode::Integer => Value::Bool(true),
+                DivisionMode::Null => Value::Null,
+            };
+            slot.bind((Type::Bool, value));
         }
     }
 
-    pub(super) fn division_slot(&mut self) -> super::prepared::Slot {
+    pub(super) fn division_slot(&mut self) -> Slot {
         self.division.get_or_insert_default().clone()
     }
 }
@@ -82,12 +76,12 @@ impl DivisionMode {
 pub(super) struct Lookup {
     name: Expr,
     required: bool,
-    pub(super) value: Arc<OnceLock<(Type, Value)>>,
+    pub(super) value: Slot,
 }
 
 impl Parser {
     pub(super) fn lookup(&mut self, name: Expr, required: bool) -> Expr {
-        let value = Arc::new(OnceLock::new());
+        let value = Slot::default();
         self.lookups.variables.push(Lookup {
             name,
             required,
@@ -249,7 +243,7 @@ impl Session {
         for mut lookup in lookups.variables {
             let value = match lookup.name.eval_constant()? {
                 Value::Text(name) => match self.variables.get(&name.to_ascii_lowercase()) {
-                    Some(value) => value.data.clone(),
+                    Some(value) => value.get().expect("assigned variable").clone(),
                     None if lookup.required => {
                         return Err(format!("Values were not provided for parameter {name}"));
                     }
@@ -258,7 +252,7 @@ impl Session {
                 Value::Null => (Type::Null, Value::Null),
                 _ => return Err("getvariable requires a constant VARCHAR name".into()),
             };
-            lookup.value.get_or_init(|| value);
+            lookup.value.bind(value);
         }
         Ok(())
     }
@@ -291,13 +285,8 @@ impl Session {
             Action::Set(name, mut expr) => {
                 let value = expr.eval_constant()?;
                 let ty = expr.ty(&[]);
-                self.variables.insert(
-                    name,
-                    Variable {
-                        data: (ty, value),
-                        input: InputType::of(&expr, ty),
-                    },
-                );
+                self.variables
+                    .insert(name, Binding::variable(ty, value, InputType::of(&expr, ty)));
             }
             Action::SetQuery(name, query) => {
                 let signature = query.scalar_input();
@@ -314,13 +303,14 @@ impl Session {
                 let ty = table.types.remove(0);
                 self.variables.insert(
                     name,
-                    Variable {
-                        data: (ty, value),
-                        input: match (ty, signature) {
+                    Binding::variable(
+                        ty,
+                        value,
+                        match (ty, signature) {
                             (Type::Double, Some(input)) => input,
                             _ => InputType::Native(ty),
                         },
-                    },
+                    ),
                 );
             }
         }

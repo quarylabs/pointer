@@ -1,6 +1,80 @@
 use pointer::{Session, Value::*};
 
 #[test]
+fn distinct_inference_preserves_operand_order_and_integer_literal_width() {
+    for (expr, integer, small) in [
+        ("$1 is distinct from $1::int", 1, 7),
+        ("$1::int is distinct from $1", 7, 7),
+        ("? is distinct from (1::smallint + 1)", 7, 1),
+        ("(1 + 1::smallint) is distinct from ?", 7, 1),
+        ("? is distinct from (1::smallint + 1::int)", 1, 7),
+        ("? is distinct from (1::smallint + 40000)", 1, 7),
+    ] {
+        let mut db = Session::default();
+        db.execute(&format!(
+            "create table flags(b bool); set variable x=1;
+             prepare p as insert into flags values ({expr}) returning getvariable('x');
+             set variable x=7"
+        ))
+        .unwrap();
+        for (arg, expected) in [("2", integer), ("2::smallint", small)] {
+            assert_eq!(
+                db.execute_one(&format!("execute p({arg})")).unwrap().rows,
+                [[Int(expected)]],
+                "{expr}: {arg}"
+            );
+        }
+    }
+}
+
+#[test]
+fn prepared_insert_infers_is_predicate_arguments() {
+    let mut db = Session::default();
+    db.execute(
+        "create table flags(b bool); set variable x=1;
+         prepare p as insert into flags values (? is true) returning b,getvariable('x');
+         prepare q as insert into flags values (1 is not distinct from ?) returning b,getvariable('x');
+         set variable x=7",
+    ).unwrap();
+    for (call, x) in [
+        ("p(true)", 1),
+        ("p(1)", 7),
+        ("q(1::bigint)", 7),
+        ("q(1)", 1),
+    ] {
+        assert_eq!(
+            db.execute_one(&format!("execute {call}")).unwrap().rows,
+            [[Bool(true), Int(x)]],
+            "{call}"
+        );
+    }
+}
+
+#[test]
+fn empty_membership_inputs_still_check_supplied_argument_types() {
+    for input in ["select ?", "values (?)"] {
+        let mut db = Session::default();
+        db.execute(&format!(
+            "create table flags(b bool);
+             prepare p as insert into flags select true in
+                 (select 1::double in ({input}) limit 0) returning b"
+        ))
+        .unwrap();
+        assert!(db.execute_one("execute p(true)").is_err(), "{input}");
+        assert!(
+            db.execute_one("select * from flags")
+                .unwrap()
+                .rows
+                .is_empty()
+        );
+        assert_eq!(
+            db.execute_one("execute p(2)").unwrap().rows,
+            [[Bool(false)]]
+        );
+    }
+}
+
+#[test]
 fn prepared_insert_binds_subqueries_in_the_source_cte_scope() {
     let mut db = Session::default();
     db.execute(
@@ -10,6 +84,14 @@ fn prepared_insert_binds_subqueries_in_the_source_cte_scope() {
     )
     .unwrap();
     assert_eq!(db.execute_one("execute p").unwrap().rows, [[Int(42)]]);
+    db.execute(
+        "create table flags(b bool);
+         prepare q as insert into flags with a as
+             (select 1::double in (values (1), (?) union all select true) as b)
+             select b from a returning b",
+    )
+    .unwrap();
+    assert_eq!(db.execute_one("execute q(2)").unwrap().rows, [[Bool(true)]]);
 }
 
 #[test]
@@ -92,6 +174,46 @@ fn prepared_insert_reuses_bindings_but_not_random_values() {
         [[Int(1)]]
     );
     assert_eq!(db.execute_one("execute s(0.0)").unwrap().rows, [[Int(7)]]);
+}
+
+#[test]
+fn insert_values_wrappers_are_not_target_columns() {
+    let mut db = Session::default();
+    db.execute(
+        r#"create table t("values" int, b int);
+           insert into t (values) values (1);
+           insert into t as dst ("values", b) (values (2, 3));
+           insert into t (values, b) values (4, 5);
+           prepare p as insert into t ((values ($1, $2), ($2, $1)));
+           execute p(6, 7)"#,
+    )
+    .unwrap();
+    for sql in [
+        "insert into t (values (8, 9)",
+        "insert into t (values,) values (8, 9)",
+        "insert into t (values (8, 9)) values (10, 11)",
+    ] {
+        assert!(db.execute_one(sql).is_err(), "{sql}");
+    }
+    assert_eq!(
+        db.execute_one("select * from t order by 1").unwrap().rows,
+        [
+            vec![Int(1), Null],
+            vec![Int(2), Int(3)],
+            vec![Int(4), Int(5)],
+            vec![Int(6), Int(7)],
+            vec![Int(7), Int(6)],
+        ]
+    );
+}
+
+#[test]
+fn insert_values_wrappers_respect_query_depth() {
+    let mut db = Session::default();
+    db.execute_one("create table t(i int)").unwrap();
+    let insert = |n| format!("insert into t {}values (1){}", "(".repeat(n), ")".repeat(n));
+    db.execute_one(&insert(24)).unwrap();
+    assert!(db.execute_one(&insert(25)).is_err());
 }
 
 #[test]
@@ -367,6 +489,18 @@ fn division_setting_does_not_defer_values_width_validation() {
         "wrong insert width"
     );
     assert_eq!(db.execute_one("execute p").unwrap().rows, [[Bool(true)]]);
+
+    db.execute("create table flags(b bool); prepare p as select ?")
+        .unwrap();
+    assert_eq!(
+        db.execute_one(
+            "prepare p as insert into flags values (current_setting('integer_division'), ?)
+             returning b, current_setting('integer_division')",
+        )
+        .unwrap_err(),
+        "wrong insert width"
+    );
+    assert_eq!(db.execute_one("execute p(42)").unwrap().rows, [[Int(42)]]);
 }
 
 #[test]
@@ -1103,4 +1237,28 @@ fn membership_binding_does_not_evaluate_select_or_returning() {
         assert!(db.execute_one(stmt).is_err());
     }
     assert!(db.execute_one("select * from t").unwrap().rows.is_empty());
+}
+
+#[test]
+fn returning_matches_argument_types_by_placeholder_not_execution_order() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(a int,b smallint); set variable x=1;
+         prepare p as insert into t values($2,$1) returning a,b,getvariable('x');
+         prepare q as insert into t values($wide,$narrow) returning a,b,getvariable('x');
+         set variable x=7",
+    )
+    .unwrap();
+    for (call, expected) in [
+        ("p(3::smallint,4)", 1),
+        ("p(3,4::smallint)", 7),
+        ("q(narrow:=3::smallint,wide:=4)", 1),
+        ("q(narrow:=3,wide:=4::smallint)", 7),
+    ] {
+        assert_eq!(
+            db.execute_one(&format!("execute {call}")).unwrap().rows,
+            [[Int(4), SmallInt(3), Int(expected)]],
+            "{call}"
+        );
+    }
 }

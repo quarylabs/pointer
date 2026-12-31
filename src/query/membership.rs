@@ -51,11 +51,9 @@ impl ProjectionScope<'_> {
             Expr::Literal(v) | Expr::Decimal(v, ..) => Some(v.ty()),
             Expr::Cast(_, ty) => Some(*ty),
             Expr::Neg(x) if x.literal_expression() => {
-                // Evaluation before binding still uses INT for fitting literals.
                 let ty = self.projection_type(x)?;
                 let wider = x
-                    .eval(&[])
-                    .ok()
+                    .literal_value()
                     .and_then(|value| value.cast(ty).ok())
                     .as_ref()
                     .and_then(Expr::widened_negation);
@@ -175,14 +173,11 @@ impl Input {
         use super::{Item, RowCount, Term};
         let constant_count = |count: &RowCount, null_value: usize| match count {
             RowCount::Literal(n) => Some(*n),
-            RowCount::Expression(x) if x.literal_expression() => {
-                match x.eval(&[]).ok()?.cast(Type::Int).ok()? {
-                    Value::Int(n) => usize::try_from(n).ok(),
-                    Value::Null => Some(null_value),
-                    _ => None,
-                }
-            }
-            _ => None,
+            RowCount::Expression(x) => match x.literal_value()?.cast(Type::Int).ok()? {
+                Value::Int(n) => usize::try_from(n).ok(),
+                Value::Null => Some(null_value),
+                _ => None,
+            },
         };
         let q = &self.query;
         if self.is_scalar()
@@ -313,17 +308,9 @@ impl Input {
     }
 
     pub(crate) fn materialize(self, scope: &Catalog, catalog: &Catalog) -> Result<()> {
-        self.resolve(scope, catalog, false)
-    }
-
-    pub(super) fn bind_schema(self, scope: &Catalog, catalog: &Catalog) -> Result<()> {
         // A sibling UNION branch must not determine an unresolved input's
         // comparison type. Still bind every branch and validate its width.
-        let unresolved = self.query.untyped_input();
-        self.resolve(scope, catalog, unresolved)
-    }
-
-    fn resolve(self, scope: &Catalog, catalog: &Catalog, unresolved: bool) -> Result<()> {
+        let unresolved = scope.schema_only && self.query.untyped_input();
         let signature = match self.target {
             Target::Scalar(_) => self.query.scalar_input(),
             _ => None,
@@ -378,16 +365,22 @@ impl Input {
     }
 }
 
+impl Expr {
+    pub(super) fn untyped_parameter(&self) -> bool {
+        matches!(self, Self::Parameter(slot) if slot.get().is_none_or(|(ty, _)| *ty == Type::Null))
+    }
+}
+
 impl Query {
     fn untyped_input(&self) -> bool {
         self.terms.iter().any(|term| match term {
             super::Term::Grouped(query) => query.untyped_input(),
             super::Term::Values(rows) => rows
                 .iter()
-                .any(|row| matches!(row.as_slice(), [Expr::Parameter(_)])),
+                .any(|row| matches!(row.as_slice(), [expr] if expr.untyped_parameter())),
             super::Term::Select { items, .. } => matches!(
                 items.as_slice(),
-                [super::Item::Expression(Expr::Parameter(_), _)]
+                [super::Item::Expression(expr, _)] if expr.untyped_parameter()
             ),
             _ => false,
         })
@@ -440,9 +433,17 @@ impl Parser {
                 }
             }
             if tokens.get(pos) != Some(&Token::RParen)
-                && !["union", "except", "intersect", "order", "limit", "offset"]
-                    .iter()
-                    .any(|k| self.at_keyword(pos, k))
+                && ![
+                    "union",
+                    "except",
+                    "intersect",
+                    "order",
+                    "limit",
+                    "offset",
+                    "fetch",
+                ]
+                .iter()
+                .any(|k| self.at_keyword(pos, k))
             {
                 return false;
             }
@@ -610,7 +611,7 @@ impl Predicate {
         let mut operand = |expr: &Expr, input: &mut InputType| {
             if let Expr::Parameter(slot) = expr {
                 binder.defer(slot);
-                pending.push(slot.clone());
+                pending.push(slot.index);
                 Some(Type::Null)
             } else {
                 let ty = binder.infer(expr)?;
@@ -649,7 +650,7 @@ impl Predicate {
             input = InputType::Native(ty);
         }
         for slot in pending {
-            binder.coerce(&slot, input)?;
+            binder.coerce(slot, input)?;
         }
         Some(Type::Bool)
     }
