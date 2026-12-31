@@ -6,6 +6,7 @@ mod prepared;
 mod query;
 mod random;
 mod regexp;
+mod sequence;
 mod threads;
 mod transaction;
 mod value;
@@ -64,6 +65,7 @@ impl Session {
 
 #[derive(Clone, Default)]
 struct Catalog {
+    sequences: sequence::Registry,
     csv: Option<Arc<CsvReader>>,
     checkpoint: Option<Arc<Mutex<std::fs::File>>>,
     schema_only: bool,
@@ -74,9 +76,12 @@ struct Catalog {
 #[derive(Default)]
 struct Parser {
     random: random::Connection,
+    // Batches parse up front, but binding failures belong to one statement.
     bind_error: Option<&'static str>,
+    sequence_calls: Vec<Arc<sequence::Call>>,
     inputs: Vec<membership::Input>,
     query_depth: u8,
+    cte_sequence: bool,
     expanded_tokens: usize,
     outer_depth: u8,
     current_null_order: Option<Arc<OnceLock<query::NullOrder>>>,
@@ -177,6 +182,12 @@ impl Parser {
             }
         {
             self.conditional_call(depth + 1)?
+        } else if let Some(function) = ["nextval", "currval", "setval"]
+            .into_iter()
+            .find(|f| self.function(f))
+        {
+            self.cte_sequence = true;
+            self.sequence_call(function, depth)?
         } else if self.function("concat") {
             let mut args = vec![self.expr(0, depth + 1)?];
             while self.eat(Token::Comma) {
@@ -189,7 +200,7 @@ impl Parser {
             let windows = self.qualify_windows.take();
             let name = self.expr(0, depth + 1)?;
             if name.is_volatile() {
-                return Err("getvariable requires a constant VARCHAR name".into());
+                self.bind_error = Some("getvariable requires a constant VARCHAR name");
             }
             self.qualify_windows = windows;
             self.expect(Token::RParen)?;
@@ -356,6 +367,7 @@ impl Parser {
 }
 #[derive(Clone)]
 struct Binding {
+    referenced: std::cell::Cell<bool>,
     table: Option<String>,
     name: String,
     slot: usize,
@@ -370,6 +382,7 @@ impl Binding {
             name,
             slot,
             visible: Some(slot),
+            referenced: std::cell::Cell::new(false),
         }
     }
 
@@ -401,18 +414,23 @@ impl Binding {
     }
 
     fn resolve(&self, qualifier: &Option<String>) -> Option<usize> {
-        if qualifier.is_none() {
+        let slot = if qualifier.is_none() {
             self.visible
         } else if qualifier == &self.table {
             Some(self.slot)
         } else {
             None
+        };
+        if slot.is_some() {
+            self.referenced.set(true);
         }
+        slot
     }
 }
 
 #[derive(Clone)]
 enum Expr {
+    Sequence(Arc<sequence::Call>, Vec<Expr>),
     Random(Arc<random::Stream>),
     SetSeed(random::Connection, Box<Expr>),
     Case(Box<Case>),
@@ -515,7 +533,12 @@ impl Expr {
     }
 
     fn is_volatile(&self) -> bool {
-        !self.all_nodes(&|node| !matches!(node, Self::Random(_) | Self::SetSeed(..)))
+        !self.all_nodes(&|node| {
+            !matches!(
+                node,
+                Self::Random(_) | Self::SetSeed(..) | Self::Sequence(..)
+            )
+        })
     }
 
     fn all_nodes(&self, check: &impl Fn(&Expr) -> bool) -> bool {
@@ -525,7 +548,9 @@ impl Expr {
         match self {
             Self::Case(case) => case.all_nodes(check),
             Self::Coalesce(args, _) => args.iter().all(|x| x.all_nodes(check)),
-            Self::Concat(args) | Self::Like(_, args) => args.iter().all(|arg| arg.all_nodes(check)),
+            Self::Sequence(_, args) | Self::Concat(args) | Self::Like(_, args) => {
+                args.iter().all(|arg| arg.all_nodes(check))
+            }
             Self::Regex(call) => call.args.iter().all(|arg| arg.all_nodes(check)),
             Self::Variable(_) | Self::Parameter(_) | Self::Literal(_) | Self::Setting(..) => true,
             Self::Column(..) | Self::Slot(_) | Self::Random(_) | Self::Scalar(_) => true,
@@ -626,7 +651,9 @@ impl Expr {
                         return Err(format!("ambiguous alias {name}"));
                     }
                     if alias.volatile {
-                        return Err(format!("alias {name} has side effects"));
+                        return Err(format!(
+                            "Alias {name} referenced - but the expression has side effects"
+                        ));
                     }
                     alias.used = true;
                     input_width + alias.slot
@@ -635,7 +662,7 @@ impl Expr {
                 };
                 *self = Self::Slot(offset + slot);
             }
-            Self::Concat(args) | Self::Like(_, args) => {
+            Self::Sequence(_, args) | Self::Concat(args) | Self::Like(_, args) => {
                 for arg in args.iter_mut() {
                     arg.bind_scope(names, aliases, offset, input_width, columns)?;
                 }
@@ -829,6 +856,7 @@ impl Expr {
             Self::Slot(i) => columns[*i],
             Self::Variable(slot) | Self::Parameter(slot) => slot.get().expect("parameter bound").0,
             Self::Literal(v) => v.ty(),
+            Self::Sequence(..) => Type::BigInt,
             Self::Setting(threads::Setting::Threads, _) => Type::Int,
             Self::Setting(threads::Setting::PreserveInsertionOrder, _) => Type::Bool,
             Self::Random(_) => Type::Double,
@@ -1039,6 +1067,7 @@ impl Expr {
                 Ok(slot.get().expect("parameter bound").1.clone())
             }
             Self::Literal(v) => Ok(v.clone()),
+            Self::Sequence(call, args) => call.eval(args, row),
             Self::Setting(setting, snapshot) => {
                 let snapshot = snapshot.get().expect("statement initialized");
                 Ok(match setting {

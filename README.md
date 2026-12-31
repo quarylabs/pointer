@@ -255,6 +255,17 @@ or NULL condition skips the update, never a new insert. All assignments see
 the same original row. All constraints are checked before publishing changes.
 Explicit targets also work with DO NOTHING; partial indexes are unsupported.
 
+CREATE [OR REPLACE] SEQUENCE and DROP SEQUENCE have their own in-memory
+namespace in main. IF NOT EXISTS and IF EXISTS are supported, along with
+START [WITH], INCREMENT [BY], [NO] MINVALUE, [NO] MAXVALUE and [NO] CYCLE.
+For example, `CREATE SEQUENCE s START 100 INCREMENT 2; SELECT nextval('s') FROM range(2)`
+returns 100 and 102. The name must be constant. NEXTVAL, CURRVAL and SETVAL
+return BIGINT. Sequence calls in column defaults run when the default is used;
+drop dependent defaults before dropping or replacing a sequence.
+DDL rolls back, but changes to an existing counter are visible to other
+connections immediately and survive rollback. Checkpoint-backed databases reject CREATE SEQUENCE. No temporary sequences, custom
+schemas, CASCADE or disk persistence.
+
 Each `Session::default()` creates an isolated database. `session.connect()`
 opens a second connection to the same database, not to the caller's uncommitted
 state. Statements autocommit individually unless enclosed in BEGIN and COMMIT

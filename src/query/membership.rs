@@ -160,11 +160,11 @@ impl Input {
         }
     }
 
-    fn inline_projection(&self) -> Option<&Expr> {
+    pub(super) fn inline_projection(&self) -> Option<&Expr> {
         use super::{Item, RowCount, Term};
         let constant_count = |count: &RowCount, null_value: usize| match count {
             RowCount::Literal(n) => Some(*n),
-            RowCount::Expression(x) => match x.literal_value()?.cast(Type::Int).ok()? {
+            RowCount::Expression(x) => match x.0.literal_value()?.cast(Type::Int).ok()? {
                 Value::Int(n) => usize::try_from(n).ok(),
                 Value::Null => Some(null_value),
                 _ => None,
@@ -560,6 +560,10 @@ pub(super) fn coerce(value: Value, ty: Type) -> Result<Value> {
 }
 
 impl Predicate {
+    pub(super) fn has_query(&self) -> bool {
+        matches!(self.candidates, Candidates::Query(_))
+    }
+
     pub(super) fn default_sql(&self) -> Result<String> {
         let (items, open, close) = match &self.candidates {
             Candidates::Expressions(xs) => (xs, "(", ")"),

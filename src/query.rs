@@ -181,6 +181,7 @@ pub(super) enum CreateMode {
 }
 
 pub(super) enum Statement {
+    Sequence(super::sequence::Ddl),
     Threads(Option<Expr>),
     Create(
         String,
@@ -202,9 +203,10 @@ pub(super) enum Statement {
     Mutate(String, Mutation, Vec<membership::Input>),
     Read(Query),
 }
+#[derive(Clone)]
 enum Destination<'a> {
     Read,
-    Insert,
+    Insert(&'a [&'a Expr]),
     Exists {
         keys: Vec<&'a SortKey>,
         needs_order: bool,
@@ -220,12 +222,14 @@ impl Destination<'_> {
     }
 }
 
-struct SelectProjection<'a> {
+struct SelectProjection<'a, 'b> {
     catalog: &'a Catalog,
-    order: &'a [SortKey],
+    sequence_page: Option<(usize, usize)>,
+    runtime_end: Option<&'b mut dyn FnMut() -> Result<usize>>,
     hidden_group: &'a mut Option<String>,
     sort_exprs: &'a mut Vec<Expr>,
     mode: Projection<'a>,
+    order: &'a [SortKey],
     deferred: Vec<membership::Input>,
 }
 
@@ -256,30 +260,59 @@ pub(super) struct Query {
 #[derive(Clone)]
 enum RowCount {
     Literal(usize),
-    Expression(Box<Expr>),
+    Expression(Box<(Expr, Vec<membership::Input>)>),
 }
 
 impl RowCount {
-    fn count(self, null_value: usize, schema_only: bool) -> Result<usize> {
-        match self {
-            Self::Literal(n) => Ok(n),
-            Self::Expression(mut expr) if schema_only => {
-                expr.bind(&[], &[])?;
-                // Negative constants fail binding, but a skipped query need not
-                // execute a failing cast to determine the page size.
-                if expr.literal_expression()
-                    && let Ok(value) = expr.eval(&[])
-                    && value.integer().is_some_and(|n| n < 0)
-                {
-                    return Err("expected nonnegative row count".into());
-                }
-                Ok(null_value)
+    fn is_dynamic(&self) -> bool {
+        matches!(self, Self::Expression(count) if count.0.has_sequence() || !count.1.is_empty())
+    }
+
+    fn fold(
+        slot: &mut Option<Self>,
+        null_value: usize,
+        scope: &Catalog,
+        catalog: &Catalog,
+    ) -> Result<Option<usize>> {
+        if !scope.schema_only && slot.as_ref().is_some_and(Self::is_dynamic) {
+            return Ok(None);
+        }
+        if let Some(count) = slot {
+            count.materialize_inputs(scope, catalog)?;
+        }
+        slot.take().map(|n| n.count(null_value, scope)).transpose()
+    }
+
+    fn materialize_inputs(&mut self, scope: &Catalog, catalog: &Catalog) -> Result<()> {
+        if let Self::Expression(count) = self {
+            for input in count.1.drain(..) {
+                input.materialize(scope, catalog)?;
             }
-            Self::Expression(mut expr) => match expr.eval_constant()?.cast(Type::Int)? {
-                Value::Int(n) if n >= 0 => Ok(n as usize),
-                Value::Null => Ok(null_value),
-                _ => Err("expected nonnegative row count".into()),
-            },
+        }
+        Ok(())
+    }
+
+    fn count(self, null_value: usize, catalog: &Catalog) -> Result<usize> {
+        let expression = match self {
+            Self::Literal(n) => return Ok(n),
+            Self::Expression(expression) => expression,
+        };
+        let (mut expr, _) = *expression;
+        if catalog.schema_only {
+            expr.bind_scope(&[], &mut [], 0, 0, &[])?;
+            if expr.literal_expression()
+                && let Ok(value) = expr.eval(&[])
+                && let Ok(Value::BigInt(n)) = value.cast(Type::BigInt)
+                && n < 0
+            {
+                return Err("expected nonnegative row count".into());
+            }
+            return Ok(null_value);
+        }
+        match expr.eval_constant()?.cast(Type::Int)? {
+            Value::Int(n) if n >= 0 => Ok(n as usize),
+            Value::Null => Ok(null_value),
+            _ => Err("expected nonnegative row count".into()),
         }
     }
 }
@@ -403,7 +436,7 @@ pub(super) enum Term {
     Grouped(Box<Query>),
     ShowTables,
     Describe(String),
-    Values(Vec<Vec<Expr>>),
+    Values(Vec<Vec<Option<Expr>>>),
     Select {
         distinct: bool,
         items: Vec<Item>,
@@ -709,6 +742,7 @@ fn copy_scan(rows: &[super::Row]) -> std::result::Result<Vec<super::Row>, TryRes
 }
 
 struct Input<'a> {
+    branch_ends: Vec<usize>,
     names: Vec<super::Binding>,
     columns: Vec<Type>,
     rows: Cow<'a, [super::Row]>,
@@ -717,6 +751,7 @@ struct Input<'a> {
 impl Input<'_> {
     fn into_owned(self) -> Input<'static> {
         Input {
+            branch_ends: self.branch_ends,
             names: self.names,
             columns: self.columns,
             rows: Cow::Owned(self.rows.into_owned()),
@@ -724,6 +759,7 @@ impl Input<'_> {
     }
 
     fn join(&mut self, kind: Join, mut right: Input<'_>, condition: Condition) -> Result<()> {
+        self.branch_ends.clear();
         let left_width = self.columns.len();
         let right_width = right.columns.len();
         let left_names = self.names.len();
@@ -862,6 +898,38 @@ struct Source {
     columns: Vec<String>,
 }
 impl Source {
+    // Only plain projections have a one-to-one mapping from items to
+    // bindings, with no internal consumers such as DISTINCT or ORDER BY.
+    fn sequence_projection(&mut self) -> Option<&mut [Item]> {
+        let Relation::Derived(query) = &mut self.relation else {
+            return None;
+        };
+        let [
+            Term::Select {
+                distinct: false,
+                items,
+                group: None,
+                qualify: None,
+                ..
+            },
+        ] = query.terms.as_mut_slice()
+        else {
+            return None;
+        };
+        if query.order.is_empty()
+            && items
+                .iter()
+                .all(|item| matches!(item, Item::Expression(..)))
+            && items
+                .iter()
+                .any(|item| matches!(item, Item::Expression(expr, _) if expr.has_sequence()))
+        {
+            Some(items)
+        } else {
+            None
+        }
+    }
+
     fn rejects_all(&self, filter: Option<&Expr>) -> bool {
         let Relation::Derived(query) = &self.relation else {
             return false;
@@ -910,7 +978,7 @@ impl Source {
                     .columns
                     .iter()
                     .position(|n| n.eq_ignore_ascii_case(name))?;
-                rows[0].get(slot)?
+                rows[0].get(slot)?.as_ref()?
             }
             _ => return None,
         };
@@ -1191,6 +1259,9 @@ impl Parser {
             if replace {
                 self.require("replace")?;
             }
+            if self.keyword("sequence") {
+                return self.create_sequence(replace);
+            }
             self.require("table")?;
             let if_missing = matches!(self.tokens.as_slice().get(1), Some(Token::Word(w)) if w.value.eq_ignore_ascii_case("not"))
                 && self.keyword("if");
@@ -1341,6 +1412,9 @@ impl Parser {
             self.require("table")?;
             Ok(Statement::Mutate(self.ident()?, self.alter()?, vec![]))
         } else if self.keyword("drop") {
+            if self.keyword("sequence") {
+                return self.drop_sequence();
+            }
             self.require("table")?;
             let if_exists = self.keyword("if");
             if if_exists {
@@ -1567,8 +1641,18 @@ impl Parser {
                                 .ok_or("expected nonnegative ORDER BY position")?,
                         ),
                         expr => {
-                            sort_exprs.push(expr);
-                            SortColumn::Expression(sort_exprs.len() - 1)
+                            if let Some(key) = expr.nextval_key()
+                                && let [Term::Select { items, .. }] = terms.as_slice()
+                                && let Some(i) = items.iter().rposition(|item| {
+                                    matches!(item, Item::Expression(x, _) if x.nextval_key() == Some(key))
+                                })
+                                && !items[..i].iter().any(|item| matches!(item, Item::Star | Item::QualifiedStar(_)))
+                            {
+                                SortColumn::Position(i + 1)
+                            } else {
+                                sort_exprs.push(expr);
+                                SortColumn::Expression(sort_exprs.len() - 1)
+                            }
                         }
                     }
                 };
@@ -1586,7 +1670,6 @@ impl Parser {
                 input.projected = Some(items.len());
             }
         }
-        let page_start = self.inputs.len();
         let mut limit = None;
         let mut offset = None;
         loop {
@@ -1601,7 +1684,12 @@ impl Parser {
                 break;
             }
         }
-        if terms.len() > 1 && self.inputs.len() != page_start {
+        if terms.len() > 1
+            && limit
+                .iter()
+                .chain(&offset)
+                .any(|count| matches!(count, RowCount::Expression(expr) if !expr.1.is_empty()))
+        {
             self.bind_error = Some("Subquery in LIMIT/OFFSET not supported in set operation");
         }
         self.query_depth = previous_depth;
@@ -1659,7 +1747,12 @@ impl Parser {
         {
             self.nonnegative_integer().map(RowCount::Literal)
         } else {
-            self.expr(0, 0).map(Box::new).map(RowCount::Expression)
+            let start = self.inputs.len();
+            let expr = self.expr(0, 0)?;
+            Ok(RowCount::Expression(Box::new((
+                expr,
+                self.inputs.split_off(start),
+            ))))
         }
     }
     fn nonnegative_integer(&mut self) -> Result<usize> {
@@ -1678,7 +1771,11 @@ impl Parser {
             self.expect(Token::LParen)?;
             let mut row = vec![];
             loop {
-                row.push(self.expr(0, 0)?);
+                row.push(if self.keyword("default") {
+                    None
+                } else {
+                    Some(self.expr(0, 0)?)
+                });
                 if !self.eat(Token::Comma) {
                     break;
                 }
@@ -1936,8 +2033,20 @@ fn top_n<T>(
 }
 
 impl Query {
+    // Grouped branches share the enclosing ORDER BY, including across UNION.
+    fn has_dynamic_page(&self) -> bool {
+        self.limit
+            .iter()
+            .chain(&self.offset)
+            .any(RowCount::is_dynamic)
+            || self
+                .terms
+                .iter()
+                .any(|term| matches!(term, Term::Grouped(q) if q.has_dynamic_page()))
+    }
+
     fn guaranteed_empty(&self) -> bool {
-        if matches!(&self.limit, Some(RowCount::Expression(x)) if matches!(**x, Expr::Literal(Value::Int(0))))
+        if matches!(&self.limit, Some(RowCount::Expression(x)) if matches!(x.0, Expr::Literal(Value::Int(0))))
         {
             return true;
         }
@@ -2110,6 +2219,7 @@ impl Catalog {
             });
         }
         match stmt {
+            Statement::Sequence(ddl) => self.sequence_ddl(ddl)?,
             Statement::Threads(value) => self.threads.set(value)?,
             Statement::Read(q) => return Ok(self.query(q)?.data),
             Statement::CreateAs(display_name, q, mode) => {
@@ -2152,7 +2262,8 @@ impl Catalog {
                 let count = i64::try_from(table.data.rows.len())
                     .map_err(|_| "created row count out of range")?;
                 result.rows.push(vec![Value::BigInt(count)]);
-                let defaults = vec![(Value::Null, None); table.types.len()];
+                let defaults =
+                    vec![(Arc::new(Expr::Literal(Value::Null)), None); table.types.len()];
                 self.tables.insert(
                     name,
                     Arc::new(StoredTable::new(display_name, table, defaults)),
@@ -2197,7 +2308,18 @@ impl Catalog {
                 {
                     return Ok(output);
                 }
-                let data = self.scoped_query(q, self, Destination::Insert, None)?.data;
+                let target = self
+                    .tables
+                    .get(&name)
+                    .ok_or_else(|| format!("unknown table {name}"))?;
+                let slots = target.insert_slots(columns)?;
+                let defaults = slots
+                    .iter()
+                    .map(|&i| target.defaults[i].as_ref())
+                    .collect::<Vec<_>>();
+                let data = self
+                    .scoped_query(q, self, Destination::Insert(&defaults), None)?
+                    .data;
                 let table = self
                     .tables
                     .get_mut(&name)
@@ -2208,7 +2330,7 @@ impl Catalog {
                     output,
                 } = table.prepare_insert(
                     alias.as_deref().unwrap_or(&name),
-                    columns,
+                    slots,
                     data,
                     conflict,
                     returning,
@@ -2245,25 +2367,88 @@ impl Catalog {
 
     fn scoped_query(
         &self,
-        mut q: Query,
+        q: Query,
         catalog: &Catalog,
         destination: Destination<'_>,
         outer_aliases: Option<&mut Vec<Vec<String>>>,
     ) -> Result<Table> {
-        if !self.schema_only && q.membership && q.guaranteed_empty() {
+        self.query_with_branches(q, catalog, destination, outer_aliases, &mut Vec::new())
+    }
+
+    fn query_with_branches(
+        &self,
+        mut q: Query,
+        catalog: &Catalog,
+        destination: Destination<'_>,
+        outer_aliases: Option<&mut Vec<Vec<String>>>,
+        branch_ends: &mut Vec<usize>,
+    ) -> Result<Table> {
+        if !self.schema_only && q.guaranteed_empty() {
             let mut scope = self.clone();
             scope.schema_only = true;
             return scope.scoped_query(q, catalog, destination, outer_aliases);
         }
         if !q.ctes.is_empty() {
-            return self.with_scope(&mut q, catalog)?.scoped_query(
+            if !self.schema_only && q.ctes.iter().any(|cte| cte.has_sequence) {
+                // Bind the consumer before a materialized CTE advances a sequence.
+                let mut scope = self.clone();
+                scope.schema_only = true;
+                if let Some(count) = &q.limit
+                    && !count.is_dynamic()
+                {
+                    let limit = count.clone().count(usize::MAX, self)?;
+                    if limit == 0 {
+                        return scope.scoped_query(q, catalog, destination, outer_aliases);
+                    }
+                    q.limit = Some(RowCount::Literal(limit));
+                }
+                scope.scoped_query(q.clone(), catalog, destination.clone(), None)?;
+            }
+            return self.with_scope(&mut q, catalog)?.query_with_branches(
                 q,
                 catalog,
                 destination,
                 outer_aliases,
+                branch_ends,
             );
         }
-        let inserting = matches!(destination, Destination::Insert);
+        let defaults = match &destination {
+            Destination::Insert(values) => Some(*values),
+            _ => None,
+        };
+        let paginated = q.limit.is_some() || q.offset.is_some();
+        // Bind before a row count (including its subqueries) can change
+        // sequence state, or a derived source can run before QUALIFY fails.
+        if !self.schema_only
+            && (q.has_dynamic_page()
+                || q.terms.iter().any(|term| {
+                    matches!(term,
+                        Term::Select { items, qualify: Some(_), .. } if items.iter().any(|item|
+                            matches!(item, Item::Expression(expr, Some(_)) if expr.has_sequence()))
+                    )
+                }))
+        {
+            let mut scope = self.clone();
+            scope.schema_only = true;
+            scope.scoped_query(
+                q.clone(),
+                catalog,
+                defaults.map_or(Destination::Read, Destination::Insert),
+                None,
+            )?;
+        }
+        // Only a foldable zero can discard the input plan. Runtime counts
+        // apply to the rows produced by it, even when they turn out to be zero.
+        let mut limit = RowCount::fold(&mut q.limit, usize::MAX, self, catalog)?;
+        let mut offset = RowCount::fold(&mut q.offset, 0, self, catalog)?.unwrap_or(0);
+        if limit == Some(0) && !self.schema_only {
+            let mut scope = self.clone();
+            scope.schema_only = true;
+            return scope.scoped_query(q, catalog, destination, outer_aliases);
+        }
+        for count in q.limit.iter_mut().chain(&mut q.offset) {
+            count.materialize_inputs(self, catalog)?;
+        }
         let (required, needs_order) = match destination {
             Destination::Exists {
                 mut keys,
@@ -2271,7 +2456,7 @@ impl Catalog {
             } if q.terms.len() == 1 => {
                 // Outer ordering supersedes an inner sort unless it selects a page.
                 // The inner ORDER BY still binds even if its keys are not evaluated.
-                let needs_order = needs_order || q.limit.is_some() || q.offset.is_some();
+                let needs_order = needs_order || paginated;
                 if needs_order {
                     keys.extend(&q.order);
                 }
@@ -2317,15 +2502,6 @@ impl Catalog {
                 input.materialize(self, catalog)?;
             }
         }
-        let limit = q
-            .limit
-            .take()
-            .map(|n| n.count(usize::MAX, self.schema_only))
-            .transpose()?;
-        let offset = q
-            .offset
-            .take()
-            .map_or(Ok(0), |n| n.count(0, self.schema_only))?;
         if !q.sort_exprs.is_empty() && !matches!(q.terms.as_slice(), [Term::Select { .. }]) {
             return Err("ORDER BY expressions require a single SELECT".into());
         }
@@ -2335,6 +2511,9 @@ impl Catalog {
             && let Some(Relation::Table(name)) = Query::direct_scan(&mut q.terms)
             && let Some(stored) = self.tables.get(name)
         {
+            if let Some(count) = q.offset {
+                offset = count.count(0, self)?;
+            }
             if stored.batch.is_some() {
                 return stored.page(offset, n);
             }
@@ -2351,18 +2530,20 @@ impl Catalog {
         }
         if q.sort_exprs.is_empty()
             && !self.schema_only
+            && q.offset.is_none()
             && let Some(n @ 1..=MAX_TOP_N) = limit
             && !q.order.is_empty()
             && let Some(page) = self.projected_page(&q, offset, n)
         {
             return Ok(page);
         }
-        // A bounded sort must keep the skipped prefix, unless LIMIT is zero.
-        let prefix = limit.map(|n| if n == 0 { 0 } else { n.saturating_add(offset) });
+        // A bounded sort must keep the skipped prefix.
+        let prefix = limit.map(|n| n.saturating_add(offset));
         // Stored columns are already cast. For a direct scan, keep references
         // to the winners instead of cloning the table before sorting it.
         if q.sort_exprs.is_empty()
             && !self.schema_only
+            && q.offset.is_none()
             && let Some(k @ 0..=MAX_TOP_N) = prefix
             && !q.order.is_empty()
             && let Some(Relation::Table(name)) = Query::direct_scan(&mut q.terms)
@@ -2406,7 +2587,25 @@ impl Catalog {
                 .preserve_insertion_order
         });
         let mut has_distinct = false;
-        let standalone = !inserting && !union && !q.membership;
+        let standalone = defaults.is_none() && !union && !q.membership;
+        let streaming = !union && q.order.is_empty() && (q.limit.is_some() || q.offset.is_some());
+        let sequence_page = limit
+            .filter(|_| !union && q.order.is_empty() && !streaming)
+            .map(|n| (n, offset));
+        let zero_limit = limit == Some(0);
+        let mut resolve_page = || -> Result<usize> {
+            if let Some(count) = q.limit.take() {
+                limit = Some(count.count(usize::MAX, self)?);
+            }
+            if let Some(count) = q.offset.take() {
+                offset = count.count(0, self)?;
+            }
+            Ok(match limit {
+                Some(0) => 0,
+                Some(n) => n.saturating_add(offset),
+                None => usize::MAX,
+            })
+        };
         for (index, term) in q.terms.into_iter().enumerate() {
             let Table {
                 types: branch_types,
@@ -2433,12 +2632,24 @@ impl Catalog {
                     let mut ordered = vec![Type::Null; width];
                     let mut numeric_strings = vec![false; width];
                     let mut has_text = vec![false; width];
+                    let default_at = |i: usize| {
+                        defaults
+                            .filter(|_| !union)
+                            .and_then(|d| d.get(i))
+                            .copied()
+                            .ok_or("DEFAULT requires direct INSERT VALUES")
+                    };
                     for row in &mut rows {
                         if row.len() != width {
                             return Err("inconsistent VALUES width".into());
                         }
                         for (i, expr) in row.iter_mut().enumerate() {
-                            expr.bind(&[], &[])?;
+                            let expr: &Expr = if let Some(x) = expr {
+                                x.bind(&[], &[])?;
+                                x
+                            } else {
+                                default_at(i)?
+                            };
                             let inferred = super::InferredType::of(expr, &[]);
                             let next = inferred.resolve();
                             if standalone {
@@ -2467,10 +2678,16 @@ impl Catalog {
                         names: (0..width).map(|i| format!("col{i}")).collect(),
                         rows: vec![],
                     };
-                    if !self.schema_only && (!standalone || limit != Some(0)) {
+                    if !self.schema_only && (!standalone || !zero_limit) {
                         for row in rows {
-                            data.rows
-                                .push(row.iter().map(|x| x.eval(&[])).collect::<Result<_>>()?);
+                            data.rows.push(
+                                row.iter()
+                                    .enumerate()
+                                    .map(|(i, x)| {
+                                        x.as_ref().map_or_else(|| default_at(i), Ok)?.eval(&[])
+                                    })
+                                    .collect::<Result<_>>()?,
+                            );
                         }
                     }
                     // Cast to the final width before sorting. Ordinary UNION combines
@@ -2509,9 +2726,15 @@ impl Catalog {
                         qualify,
                         SelectProjection {
                             catalog,
-                            order: if union { &[] } else { &q.order },
                             hidden_group: &mut hidden_group,
                             mode: projection,
+                            sequence_page: sequence_page.filter(|_| !distinct),
+                            runtime_end: if streaming && !distinct {
+                                Some(&mut resolve_page)
+                            } else {
+                                None
+                            },
+                            order: if union { &[] } else { &q.order },
                             sort_exprs: &mut q.sort_exprs,
                             deferred: deferred.remove(&index).unwrap_or_default(),
                         },
@@ -2553,6 +2776,10 @@ impl Catalog {
                     };
                 }
             }
+            // UNION ALL concatenates streams, not their partial vectors.
+            if union && q.order.is_empty() && index > 0 {
+                branch_ends.push(result.rows.len());
+            }
             branches.push(data.names);
             let mut rows = data.rows;
             // An unordered UNION ALL can grow the larger buffer instead of moving its rows.
@@ -2566,7 +2793,11 @@ impl Catalog {
         if union {
             coerce_input_rows(&types, &mut result.rows, q.membership, &[])?;
         }
+        if !result.rows.is_empty() {
+            resolve_page()?;
+        }
         if !q.order.is_empty() {
+            let prefix = limit.map(|n| n.saturating_add(offset));
             let compare = order_by(
                 &q.order,
                 hidden_group.as_deref(),
@@ -2587,6 +2818,10 @@ impl Catalog {
         if let Some(limit) = limit {
             result.rows.truncate(limit);
         }
+        branch_ends.retain_mut(|end| {
+            *end = end.saturating_sub(offset);
+            *end > 0 && *end < result.rows.len()
+        });
         // A batch keeps each result alive, even after grouping or LIMIT drops most rows.
         if result.rows.len() < result.rows.capacity() / 2 {
             result.rows.shrink_to_fit();
@@ -2606,7 +2841,7 @@ impl Catalog {
             data: result,
         };
         // Resolve UNION types before rounding DISTINCT results for reads.
-        if has_distinct && !inserting {
+        if has_distinct && defaults.is_none() {
             table.promote_wide_doubles()?;
         }
         Ok(table)
@@ -2624,7 +2859,10 @@ impl Catalog {
             input.materialize(self, catalog)?;
         }
         if let Some(predicate) = filter {
-            predicate.bind(names, types)?;
+            predicate.bind_scope(names, &mut [], 0, types.len(), types)?;
+            if !self.schema_only {
+                predicate.initialize_random();
+            }
         }
         Ok(())
     }
@@ -2637,6 +2875,7 @@ impl Catalog {
         destination: Destination<'_>,
         deferred: Vec<membership::Input>,
     ) -> Result<Input<'_>> {
+        let mut branch_ends = Vec::new();
         let qualifier = source.qualifier().map(str::to_owned);
         let table = match source.relation {
             Relation::Table(n) => self
@@ -2645,7 +2884,8 @@ impl Catalog {
                 .ok_or_else(|| format!("unknown table {n}"))?
                 .scan_table(self.schema_only)?,
             Relation::Derived(q) => {
-                let mut table = self.scoped_query(q, catalog, destination, None)?;
+                let mut table =
+                    self.query_with_branches(q, catalog, destination, None, &mut branch_ends)?;
                 table.promote_wide_doubles()?;
                 Cow::Owned(table)
             }
@@ -2689,6 +2929,7 @@ impl Catalog {
         self.bind_filter(catalog, filter, deferred, &names, &table.types)?;
         if self.schema_only {
             return Ok(Input {
+                branch_ends,
                 names,
                 columns: table.types.clone(),
                 rows: Cow::Owned(vec![]),
@@ -2724,6 +2965,7 @@ impl Catalog {
             }
         };
         Ok(Input {
+            branch_ends,
             names,
             columns,
             rows,
@@ -2748,6 +2990,7 @@ impl Catalog {
             }
         }
         Ok(input.unwrap_or_else(|| Input {
+            branch_ends: vec![],
             names: vec![],
             columns: vec![],
             rows: Cow::Owned(vec![vec![]]),
@@ -2763,6 +3006,8 @@ impl Catalog {
         SelectProjection {
             catalog,
             mode: projection,
+            sequence_page,
+            mut runtime_end,
             sort_exprs,
             deferred,
             order,
@@ -2789,18 +3034,22 @@ impl Catalog {
                 }
             }
         }
+        let mut deferred_source = None;
         let single = sources.len() == 1 && sources[0].joins.is_empty();
         let Input {
+            mut branch_ends,
             names,
             columns,
-            rows,
+            mut rows,
         } = if single {
             // A single derived source can discard values when the outer
             // EXISTS needs only its row count, not any input columns.
-            let source = sources.pop().unwrap().first;
-            let top_rank = qualify
-                .as_ref()
-                .is_some_and(|q| q.only_first_rank(&items, &source));
+            let mut source = sources.pop().unwrap().first;
+            let top_rank = filter.is_none()
+                && group.is_none()
+                && qualify
+                    .as_ref()
+                    .is_some_and(|q| q.only_first_rank(&items, &source));
             let destination = if matches!(
                 projection,
                 Projection::Exists {
@@ -2813,13 +3062,34 @@ impl Catalog {
                 && group.is_none()
                 && qualify.is_none()
                 && !items.iter().any(|item| matches!(item, Item::Window(..)))
-                || (top_rank && filter.is_none() && group.is_none())
+                || top_rank
             {
                 Destination::exists()
             } else {
                 Destination::Read
             };
-            self.scan(catalog, source, &mut filter, destination, deferred)?
+            if !self.schema_only
+                && !top_rank
+                && qualify.is_some()
+                && source.sequence_projection().is_some()
+            {
+                let mut scope = self.clone();
+                scope.schema_only = true;
+                let input = scope
+                    .scan(
+                        catalog,
+                        source.clone(),
+                        &mut None,
+                        Destination::Read,
+                        vec![],
+                    )?
+                    .into_owned();
+                self.bind_filter(catalog, &mut filter, deferred, &input.names, &input.columns)?;
+                deferred_source = Some(source);
+                input
+            } else {
+                self.scan(catalog, source, &mut filter, destination, deferred)?
+            }
         } else {
             let input = self.scan_sources(sources, catalog)?;
             self.bind_filter(catalog, &mut filter, deferred, &input.names, &input.columns)?;
@@ -2971,21 +3241,32 @@ impl Catalog {
                 }
             }
         }
+        // Resolve ordinals against the expanded visible width, before volatile projections run.
+        for key in order {
+            key.resolve(std::slice::from_ref(&out.names), hidden_group.as_deref())?;
+        }
         // Inside an expression, input names take precedence over SELECT aliases.
+        // Visible names take precedence over hidden group keys.
         if !sort_exprs.is_empty() && hidden_group.is_none() {
-            if group.is_some() || !aggregates.is_empty() || !windows.is_empty() || qualify.is_some()
-            {
-                return Err(
-                    "ORDER BY expressions require an ungrouped, non-windowed SELECT".into(),
-                );
-            }
+            let restricted = group.is_some()
+                || !aggregates.is_empty()
+                || !windows.is_empty()
+                || qualify.is_some();
             let scope = [columns.as_slice(), &types].concat();
             for expr in sort_exprs.iter_mut() {
-                // DuckDB reuses the last identical projection, not a new RNG stream.
-                if matches!(expr, Expr::Random(_))
-                    && let Some(slot) = exprs.iter().rposition(|x| matches!(x, Expr::Random(_)))
-                {
+                // A wildcard can hide the matching projection's ordinal until binding.
+                let projected = if !restricted && matches!(expr, Expr::Random(_)) {
+                    exprs.iter().rposition(|x| matches!(x, Expr::Random(_)))
+                } else {
+                    expr.nextval_key()
+                        .and_then(|key| exprs.iter().rposition(|x| x.nextval_key() == Some(key)))
+                };
+                if let Some(slot) = projected {
                     *expr = Expr::Slot(columns.len() + slot);
+                } else if restricted {
+                    return Err(
+                        "ORDER BY expressions require an ungrouped, non-windowed SELECT".into(),
+                    );
                 } else {
                     expr.bind_scope(&names, &mut aliases, 0, columns.len(), &scope)?;
                 }
@@ -3024,34 +3305,41 @@ impl Catalog {
                 (0, Some(keep))
             }
         };
-        let project = |row: &[Value]| -> Result<super::Row> {
+        let new_output = || -> Result<super::Row> {
             let mut values = Vec::new();
             values
                 .try_reserve_exact(exprs.len() + sort_exprs.len())
                 .map_err(|_| "not enough memory for projection")?;
-            let evaluate = |i: usize, expr: &Expr, scope: &[Value]| {
-                if required.as_ref().is_some_and(|keep| !keep[i]) {
-                    Ok(Value::Null)
-                } else {
-                    expr.eval(scope)
-                }
-            };
-            for expr in &exprs {
-                values.push(evaluate(values.len(), expr, row)?);
-            }
-            let scope = needs_aliases.then(|| [row, &values].concat());
-            for expr in sort_exprs.iter() {
-                if let Expr::Slot(i) = expr
-                    && *i >= columns.len()
+            Ok(values)
+        };
+        let project_column =
+            |i: usize, expr: &Expr, row: &[Value], values: &mut super::Row| -> Result<()> {
+                let value = if required.as_ref().is_some_and(|keep| !keep[i]) {
+                    Value::Null
+                } else if i < exprs.len() {
+                    expr.eval(row)?
+                } else if let Expr::Slot(slot) = expr
+                    && *slot >= columns.len()
                 {
-                    values.push(values[*i - columns.len()].clone());
-                    continue;
+                    values[*slot - columns.len()].clone()
+                } else if needs_aliases {
+                    expr.eval(&[row, &values[..exprs.len()]].concat())?
+                } else {
+                    expr.eval(row)?
+                };
+                values.push(value);
+                Ok(())
+            };
+        let project = |row: &[Value]| -> Result<super::Row> {
+            let mut values = new_output()?;
+            if required.is_none() && sort_exprs.is_empty() {
+                for expr in &exprs {
+                    values.push(expr.eval(row)?);
                 }
-                values.push(evaluate(
-                    values.len(),
-                    expr,
-                    scope.as_deref().unwrap_or(row),
-                )?);
+                return Ok(values);
+            }
+            for (i, expr) in exprs.iter().chain(sort_exprs.iter()).enumerate() {
+                project_column(i, expr, row, &mut values)?;
             }
             Ok(values)
         };
@@ -3082,6 +3370,25 @@ impl Catalog {
         }
         if self.schema_only {
             return Ok(Table { types, data: out });
+        }
+        if let Some(mut source) = deferred_source {
+            // Outer expressions, WHERE, windows and QUALIFY have now bound.
+            // Keep slot positions intact without executing discarded calls.
+            if let Some(items) = source.sequence_projection() {
+                for (item, name) in items.iter_mut().zip(&names) {
+                    if !name.referenced.get()
+                        && let Item::Expression(expr, _) = item
+                        && expr.has_sequence()
+                        // A subquery IN probe participates in the membership join.
+                        && !matches!(expr, Expr::In(predicate) if predicate.has_query())
+                    {
+                        *expr = Expr::Literal(Value::Null);
+                    }
+                }
+            }
+            let input = self.scan(catalog, source, &mut None, Destination::Read, vec![])?;
+            rows = input.rows;
+            branch_ends = input.branch_ends;
         }
         let global = group.is_none() && !aggregates.is_empty();
         if let Some(keep) = &required {
@@ -3139,33 +3446,156 @@ impl Catalog {
         if filter.is_none() && group.is_none() && aggregates.is_empty() && qualify.is_none() {
             check_union_size(prior_rows, rows.len())?;
         }
+        const VECTOR_SIZE: usize = 2048;
+        let sequences = exprs
+            .iter()
+            .chain(sort_exprs.iter())
+            .any(Expr::has_sequence);
+        let branches = || {
+            branch_ends
+                .iter()
+                .copied()
+                .chain([rows.len()])
+                .scan(0, |start, end| {
+                    let branch = &rows[*start..end];
+                    *start = end;
+                    Some(branch)
+                })
+        };
+        // DuckDB pushes small constant limits below a volatile projection only without offset.
+        let pushed = sequence_page.and_then(|(n, offset)| (n < 8192 && offset == 0).then_some(n));
+        let mut page_end = || match &mut runtime_end {
+            Some(resolve) => resolve(),
+            None => Ok(sequence_page.map_or(usize::MAX, |(n, offset)| n.saturating_add(offset))),
+        };
+        // A projected expression consumes its entire vector before the next expression runs.
+        let project_vector = |input: &[&super::Row], output: &mut Vec<super::Row>| -> Result<()> {
+            let start = output.len();
+            for _ in input {
+                output.push(new_output()?);
+            }
+            for (i, expr) in exprs.iter().chain(sort_exprs.iter()).enumerate() {
+                for (row, values) in input.iter().zip(&mut output[start..]) {
+                    project_column(i, expr, row, values)?;
+                }
+            }
+            Ok(())
+        };
         if !windows.is_empty() {
-            let mut selected = Vec::new();
-            for row in rows.iter() {
-                if let Some(x) = &filter
-                    && !x.matches_filter(row, true)?
-                {
+            // A single global sort determines the input order for QUALIFY and projection.
+            let ordered = matches!(windows.as_slice(), [(_, w)] if w.globally_ordered());
+            let deferred_projection = sequences || (ordered && exprs.iter().any(Expr::is_volatile));
+            // A potentially oversized UNION branch must finish filtering before projection.
+            // Keep WHERE and QUALIFY together on each streaming vector.
+            let unordered = sequences && windows.iter().all(|(_, window)| window.keys.is_empty());
+            let mut remaining = rows.len();
+            let ranks: Vec<_> = windows
+                .iter()
+                .map(|(i, _)| *i)
+                .filter(|i| *i < exprs.len())
+                .collect();
+            let mut ranked = 0;
+            let batches = branches()
+                .flat_map(|branch| branch.chunks(VECTOR_SIZE))
+                .take_while(|_| unordered)
+                .chain((!unordered).then_some(rows.as_ref()));
+            let mut pending = Vec::new();
+            let mut survivors = 0;
+            for batch in batches {
+                let buffer =
+                    unordered && check_union_size(prior_rows, survivors + remaining).is_err();
+                remaining -= batch.len();
+                let mut selected = Vec::new();
+                let mut ends = Vec::new();
+                for row in batch {
+                    if let Some(x) = &filter
+                        && !x.matches_filter(row, true)?
+                    {
+                        continue;
+                    }
+                    selected.push(row);
+                }
+                let mut values = Vec::new();
+                if qualify.is_some() || deferred_projection {
+                    values.resize_with(selected.len(), || vec![Value::Null; exprs.len() + hidden]);
+                } else {
+                    check_union_size(prior_rows, selected.len())?;
+                    for row in &selected {
+                        values.push(project(row)?);
+                    }
+                }
+                for (slot, window) in &windows {
+                    window.apply(&mut selected, &mut values, *slot, &columns, ranked, ordered)?;
+                }
+                ranked += selected.len();
+                if deferred_projection && !buffer {
+                    ends.extend(
+                        (0..selected.len())
+                            .step_by(VECTOR_SIZE)
+                            .map(|start| (start + VECTOR_SIZE).min(selected.len())),
+                    );
+                }
+                if let Some(q) = &qualify {
+                    q.filter(
+                        &mut selected,
+                        &mut values,
+                        &exprs,
+                        &ranks,
+                        (!deferred_projection).then_some(project),
+                        &mut ends,
+                    )?;
+                }
+                survivors += values.len();
+                check_union_size(prior_rows, survivors)?;
+                if buffer {
+                    if !selected.is_empty() {
+                        let mut kept = Vec::with_capacity(selected.len() * ranks.len());
+                        for row in values {
+                            kept.extend(ranks.iter().map(|&slot| row[slot].clone()));
+                        }
+                        pending.push((selected, kept));
+                    }
+                    if check_union_size(prior_rows, survivors + remaining).is_ok() {
+                        for (input, kept) in pending.drain(..) {
+                            let start = out.rows.len();
+                            project_vector(&input, &mut out.rows)?;
+                            for (row, saved) in out.rows[start..]
+                                .iter_mut()
+                                .zip(kept.chunks(ranks.len().max(1)))
+                            {
+                                for (&slot, rank) in ranks.iter().zip(saved) {
+                                    row[slot] = rank.clone();
+                                }
+                            }
+                        }
+                    }
                     continue;
                 }
-                selected.push(row);
-            }
-            let mut ranks = vec![];
-            if qualify.is_some() {
-                ranks.extend(windows.iter().map(|(i, _)| *i).filter(|i| *i < exprs.len()));
-                out.rows
-                    .resize_with(selected.len(), || vec![Value::Null; exprs.len() + hidden]);
-            } else {
-                check_union_size(prior_rows, selected.len())?;
-                for row in &selected {
-                    out.rows.push(project(row)?);
+                if !deferred_projection {
+                    out.rows = values;
+                    break;
                 }
-            }
-            for (slot, window) in windows {
-                window.apply(&selected, &mut out.rows, slot, &columns)?;
-            }
-            if let Some(q) = qualify {
-                q.filter(&selected, &mut out.rows, &exprs, &ranks, project)?;
-                check_union_size(prior_rows, out.rows.len())?;
+                let mut start = 0;
+                for end in ends {
+                    if start == end {
+                        continue;
+                    }
+                    let produced = out.rows.len();
+                    let count = pushed.map_or(end - start, |n| {
+                        (end - start).min(n.saturating_sub(produced))
+                    });
+                    project_vector(&selected[start..start + count], &mut out.rows)?;
+                    for (row, ranks_row) in out.rows[produced..].iter_mut().zip(&values[start..end])
+                    {
+                        for &slot in &ranks {
+                            row[slot] = ranks_row[slot].clone();
+                        }
+                    }
+                    start = end;
+                    if sequences && out.rows.len() >= page_end()? {
+                        return Ok(Table { types, data: out });
+                    }
+                }
             }
             return Ok(Table { types, data: out });
         }
@@ -3193,8 +3623,36 @@ impl Catalog {
             return Ok(Table { types, data: out });
         }
         if group.is_none() && aggregates.is_empty() {
+            if sequences {
+                let mut selected = Vec::with_capacity(rows.len().min(VECTOR_SIZE));
+                for branch in branches() {
+                    if pushed.is_some_and(|n| out.rows.len() >= n) {
+                        break;
+                    }
+                    for vector in branch.chunks(VECTOR_SIZE) {
+                        selected.clear();
+                        for row in vector {
+                            if let Some(x) = &filter
+                                && !x.matches_filter(row, true)?
+                            {
+                                continue;
+                            }
+                            selected.push(row);
+                        }
+                        let start = out.rows.len();
+                        if let Some(n) = pushed {
+                            selected.truncate(n.saturating_sub(start));
+                        }
+                        project_vector(&selected, &mut out.rows)?;
+                        if !selected.is_empty() && out.rows.len() >= page_end()? {
+                            break;
+                        }
+                    }
+                }
+                return Ok(Table { types, data: out });
+            }
             out.rows = rows.into_owned();
-            self.threads.for_rows(&mut out.rows, |_, chunk| {
+            let project_rows = |_: usize, chunk: &mut [super::Row]| -> Result<()> {
                 for row in chunk {
                     if let Some(x) = &filter
                         && !x.matches_filter(row, true)?
@@ -3212,7 +3670,27 @@ impl Catalog {
                     }
                 }
                 Ok(())
-            })?;
+            };
+            if let Some(resolve_end) = runtime_end {
+                // DuckDB's streaming limit sees the first nonempty vector
+                // after projection, then stops requesting vectors at the page end.
+                let mut produced = 0;
+                let mut scanned = 0;
+
+                for chunk in out.rows.chunks_mut(VECTOR_SIZE) {
+                    project_rows(0, chunk)?;
+                    scanned += chunk.len();
+                    produced += chunk.iter().filter(|row| !row.is_empty()).count();
+                    if produced > 0 && produced >= resolve_end()? {
+                        break;
+                    }
+                }
+                out.rows.truncate(scanned);
+            } else if filter.as_ref().is_some_and(Expr::has_sequence) {
+                project_rows(0, &mut out.rows)?;
+            } else {
+                self.threads.for_rows(&mut out.rows, project_rows)?;
+            }
             if filter.is_some() {
                 out.rows.retain(|row| !row.is_empty());
             }

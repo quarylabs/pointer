@@ -104,8 +104,10 @@ impl StoredTable {
                 if assignments.iter().any(|(i, _)| *i == slot) {
                     return Err(format!("duplicate assignment to {col}"));
                 }
-                let mut expr = expr.unwrap_or_else(|| Expr::Literal(self.defaults[slot].clone()));
-                bind(&mut expr)?;
+                let mut expr = expr;
+                if let Some(x) = &mut expr {
+                    bind(x)?;
+                }
                 assignments.push((slot, expr));
             }
             filter = update.filter;
@@ -153,7 +155,11 @@ impl StoredTable {
                 }
                 let mut updated = stored[i].clone();
                 for (slot, expr) in &assignments {
-                    updated[*slot] = expr.eval(&input)?.cast(self.table.types[*slot])?;
+                    updated[*slot] = expr
+                        .as_ref()
+                        .unwrap_or(&self.defaults[*slot])
+                        .eval(&input)?
+                        .cast(self.table.types[*slot])?;
                 }
                 updates.insert(i, updated);
             }

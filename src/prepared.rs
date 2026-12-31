@@ -149,6 +149,9 @@ impl Parser {
             }
             self.expect(Token::RParen)?;
         }
+        if !self.sequence_calls.is_empty() {
+            return Err("sequence calls in EXECUTE arguments are not supported".into());
+        }
         Ok(Some(Action::Execute(
             name,
             args,

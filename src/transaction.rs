@@ -15,6 +15,7 @@ pub(super) enum Command {
         Option<super::Settings>,
         Option<Arc<std::sync::OnceLock<super::query::NullOrder>>>,
         Lookups,
+        Vec<Arc<super::sequence::Call>>,
     ),
 }
 
@@ -56,6 +57,7 @@ impl Parser {
             self.settings.take(),
             self.current_null_order.take(),
             std::mem::take(&mut self.lookups),
+            std::mem::take(&mut self.sequence_calls),
         ))
     }
 }
@@ -71,6 +73,11 @@ impl Transaction {
     fn publish(self, committed: &mut Catalog) -> Result<()> {
         // Stage all changes before publishing any, including both sides of a rename.
         let mut next = committed.clone();
+        super::sequence::publish(
+            &self.base.sequences,
+            self.working.sequences,
+            &mut next.sequences,
+        )?;
         for (name, base) in &self.base.tables {
             let local = self.working.tables.get(name);
             if local.is_some_and(|t| t.unchanged_from(base)) {
@@ -97,6 +104,7 @@ impl Transaction {
                 return Err("transaction conflict: table created".into());
             }
         }
+        next.validate_sequence_dependencies()?;
         *committed = next;
         Ok(())
     }
@@ -153,7 +161,7 @@ impl Session {
                     ..Default::default()
                 };
                 let command = parser.sql_command().inspect_err(|_| self.abort())?;
-                if let Command::Sql(_, _, _, lookups) = &command {
+                if let Command::Sql(_, _, _, lookups, _) = &command {
                     // A concurrent SET GLOBAL cannot split / and current_setting.
                     lookups.bind_division(|| mode);
                 }
@@ -198,7 +206,7 @@ impl Session {
                     tx.publish(&mut self.committed.lock().unwrap())?;
                 }
             }
-            Command::Sql(action, settings, current_null_order, lookups) => {
+            Command::Sql(action, settings, current_null_order, lookups, calls) => {
                 if self.transaction.as_ref().is_some_and(|tx| tx.aborted) {
                     return Err("transaction is aborted".into());
                 }
@@ -210,7 +218,7 @@ impl Session {
                     self.init_settings(&value);
                 }
                 return self
-                    .execute_action(*action, lookups)
+                    .execute_action(*action, lookups, calls)
                     .inspect_err(|_| self.abort());
             }
         }

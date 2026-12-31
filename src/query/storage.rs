@@ -229,6 +229,9 @@ impl Catalog {
     }
 
     fn write_snapshot(&self, file: &mut File) -> Result<(), String> {
+        if !self.sequences.is_empty() {
+            return Err("checkpointing sequences is not supported".into());
+        }
         let mut writer = BufWriter::new(file);
         rmp_serde::encode::write(&mut writer, &self.tables.len()).map_err(storage_error)?;
         for (name, stored) in &self.tables {
@@ -246,9 +249,9 @@ impl Catalog {
                 defaults: stored
                     .defaults
                     .iter()
-                    .cloned()
-                    .zip(stored.default_sql.iter().cloned())
-                    .collect(),
+                    .zip(&stored.default_sql)
+                    .map(|(expr, sql)| Ok((expr.eval(&[])?, sql.clone())))
+                    .collect::<crate::Result<_>>()?,
                 count: rows.len(),
             };
             rmp_serde::encode::write(&mut writer, &schema).map_err(storage_error)?;
@@ -365,7 +368,14 @@ impl Snapshot {
                 types,
                 data: Output { names, rows },
             };
-            let mut stored = StoredTable::new(display_name, table, defaults);
+            let mut stored = StoredTable::new(
+                display_name,
+                table,
+                defaults
+                    .into_iter()
+                    .map(|(v, sql)| (Arc::new(Expr::Literal(v)), sql))
+                    .collect(),
+            );
             let batch: Option<super::compact::Batch> =
                 rmp_serde::from_read(&mut reader).map_err(storage_error)?;
             if let Some(batch) = batch {

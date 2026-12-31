@@ -13,7 +13,7 @@ pub(crate) struct StoredTable {
     versions: OnceLock<Vec<(u64, u64)>>,
     next_id: u64,
     pub(super) table: Table,
-    pub(super) defaults: Vec<Value>,
+    pub(crate) defaults: Vec<Arc<Expr>>,
     pub(super) constraints: Vec<Constraint>,
     pub(super) display_name: String,
     pub(super) column_names: Vec<String>,
@@ -205,18 +205,21 @@ impl Parser {
     }
 }
 
-pub(super) fn default_value(expr: Option<Expr>, ty: Type) -> Result<(Value, Option<String>)> {
+pub(super) fn default_value(expr: Option<Expr>, ty: Type) -> Result<(Arc<Expr>, Option<String>)> {
     match expr {
         Some(mut x) => {
             // Binding can fold away casts needed to replay the default.
             let sql = x.default_sql()?;
             x.bind(&[], &[])?;
+            if x.has_sequence() {
+                return Ok((Arc::new(x), Some(sql)));
+            }
             let value = x.eval(&[])?;
             // Validate now, but preserve the constant if the column later changes type.
             value.clone().cast(ty)?;
-            Ok((value, Some(sql)))
+            Ok((Arc::new(Expr::Literal(value)), Some(sql)))
         }
-        None => Ok((Value::Null, None)),
+        None => Ok((Arc::new(Expr::Literal(Value::Null)), None)),
     }
 }
 
@@ -224,7 +227,7 @@ impl StoredTable {
     pub(super) fn new(
         display_name: String,
         mut table: Table,
-        defaults: Vec<(Value, Option<String>)>,
+        defaults: Vec<(Arc<Expr>, Option<String>)>,
     ) -> Self {
         let (defaults, default_sql) = defaults.into_iter().unzip();
         // Bindings use folded names; inspection preserves the spelling in the DDL.
@@ -406,34 +409,47 @@ impl StoredTable {
         !self.table.data.rows.is_empty() && self.constraints.is_empty()
     }
 
+    pub(super) fn insert_slots(&self, columns: Option<Vec<String>>) -> Result<Vec<usize>> {
+        let Some(columns) = columns else {
+            return Ok((0..self.defaults.len()).collect());
+        };
+        let mut slots = vec![];
+        for column in columns {
+            let slot = self.slot(&column)?;
+            if slots.contains(&slot) {
+                return Err(format!("duplicate column {column}"));
+            }
+            slots.push(slot);
+        }
+        Ok(slots)
+    }
     pub(super) fn prepare_insert(
         &self,
         name: &str,
-        columns: Option<Vec<String>>,
+        slots: Vec<usize>,
         mut data: Output,
         conflict: Option<Box<ConflictClause>>,
         returning: Vec<Returning>,
     ) -> Result<PreparedInsert> {
-        if let Some(columns) = columns {
-            if columns.len() != data.names.len() {
-                return Err("wrong insert width".into());
-            }
-            let mut slots = vec![];
-            for column in columns {
-                let slot = self.slot(&column)?;
-                if slots.contains(&slot) {
-                    return Err(format!("duplicate column {column}"));
-                }
-                slots.push(slot);
-            }
+        if slots.len() != data.names.len() {
+            return Err("wrong insert width".into());
+        }
+        if !slots.iter().copied().eq(0..self.defaults.len()) {
+            let omitted = self
+                .defaults
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| !slots.contains(i))
+                .collect::<Vec<_>>();
             for row in &mut data.rows {
-                let values = std::mem::replace(row, self.defaults.clone());
+                let values = std::mem::replace(row, vec![Value::Null; self.defaults.len()]);
+                for &(i, default) in &omitted {
+                    row[i] = default.eval(&[])?;
+                }
                 for (&slot, value) in slots.iter().zip(values) {
                     row[slot] = value;
                 }
             }
-        } else if self.table.types.len() != data.names.len() {
-            return Err("wrong insert width".into());
         }
         Table::cast_rows(&self.table.types, &mut data.rows)?;
         if let Some(clause) = conflict {
@@ -923,9 +939,20 @@ impl Catalog {
                     return Err(format!("duplicate column {column}"));
                 }
                 let (default, sql) = default_value(default, ty)?;
-                let value = default.clone().cast(ty)?;
-                for row in &mut stored.table.data.rows {
-                    row.push(value.clone());
+                let rows = &mut stored.table.data.rows;
+                if let Expr::Literal(value) = default.as_ref() {
+                    let value = value.clone().cast(ty)?;
+                    for row in rows {
+                        row.push(value.clone());
+                    }
+                } else {
+                    // A counter can exhaust midway; stage the column before changing any row.
+                    let values = (0..rows.len())
+                        .map(|_| default.eval(&[])?.cast(ty))
+                        .collect::<Result<Vec<_>>>()?;
+                    for (row, value) in rows.iter_mut().zip(values) {
+                        row.push(value);
+                    }
                 }
                 stored.table.data.names.push(column);
                 stored.table.types.push(ty);
@@ -961,7 +988,9 @@ impl Catalog {
                 if stored.constraints.iter().any(|key| key.indexes(i)) {
                     return Err("cannot change type of a key column".into());
                 }
-                stored.defaults[i].clone().cast(ty)?;
+                if !stored.defaults[i].has_sequence() {
+                    stored.defaults[i].eval(&[])?.cast(ty)?;
+                }
                 let mut expr = using.unwrap_or(Expr::Slot(i));
                 expr.bind(&stored.bindings(&name), &stored.table.types)?;
                 let rows = &mut stored.table.data.rows;

@@ -98,6 +98,13 @@ fn independent_output(expr: &Expr) -> bool {
 }
 
 impl Qualify {
+    pub(super) fn from_filter(expr: Expr) -> Box<Self> {
+        Box::new(Self {
+            predicate: Predicate::new(expr),
+            windows: vec![],
+        })
+    }
+
     // The first unpartitioned row number is always 1 on nonempty input.
     // Its order keys must bind but need not be evaluated when no row data escapes.
     pub(super) fn only_first_rank(&self, items: &[super::Item], source: &super::Source) -> bool {
@@ -178,17 +185,24 @@ impl Qualify {
     }
 
     pub(super) fn filter(
-        self,
-        input: &[&Row],
+        &self,
+        input: &mut Vec<&Row>,
         output: &mut Vec<Row>,
         exprs: &[Expr],
         ranks: &[usize],
-        project: impl Fn(&[Value]) -> Result<Row>,
+        project: Option<impl Fn(&[Value]) -> Result<Row>>,
+        vector_ends: &mut [usize],
     ) -> Result<()> {
         // Predicate slots: unprojected ranks, source columns, then SELECT aliases.
         let mut scope = Vec::new();
         let mut kept = 0;
-        for (i, row) in input.iter().enumerate() {
+        // QUALIFY compacts each vector without combining it with the following one.
+        let mut ends = vector_ends.iter_mut().peekable();
+        for i in 0..input.len() {
+            while let Some(end) = ends.next_if(|end| **end == i) {
+                *end = kept;
+            }
+            let row = input[i];
             scope.clear();
             scope.extend(output[i].drain(exprs.len()..));
             scope.extend_from_slice(row);
@@ -204,13 +218,22 @@ impl Qualify {
             })? {
                 continue;
             }
-            let mut values = project(row)?;
-            for &slot in ranks {
-                values[slot] = output[i][slot].clone();
+            if let Some(project) = &project {
+                let mut values = project(row)?;
+                for &slot in ranks {
+                    values[slot] = output[i][slot].clone();
+                }
+                output[kept] = values;
+            } else {
+                input[kept] = row;
+                output.swap(kept, i);
             }
-            output[kept] = values;
             kept += 1;
         }
+        for end in ends {
+            *end = kept;
+        }
+        input.truncate(kept);
         output.truncate(kept);
         Ok(())
     }
@@ -296,6 +319,10 @@ impl WindowKey {
 }
 
 impl Window {
+    pub(super) fn globally_ordered(&self) -> bool {
+        self.partition_len == 0 && !self.keys.is_empty()
+    }
+
     pub(super) fn ty(&self) -> Type {
         match self.function {
             Function::PercentRank => Type::Double,
@@ -304,15 +331,28 @@ impl Window {
     }
 
     pub(super) fn apply(
-        self,
-        rows: &[&Row],
+        &self,
+        rows: &mut [&Row],
         output: &mut [Row],
         slot: usize,
         columns: &[super::Type],
+        ranked: usize,
+        emit_order: bool,
     ) -> Result<()> {
+        if self.keys.is_empty() && !matches!(self.function, Function::PercentRank) {
+            for (i, row) in output.iter_mut().enumerate() {
+                let rank = if matches!(self.function, Function::RowNumber) {
+                    ranked + i + 1
+                } else {
+                    1
+                };
+                row[slot] = Value::Int(rank.try_into().map_err(|_| "window rank overflow")?);
+            }
+            return Ok(());
+        }
         // Evaluate keys once, after WHERE. Validate before infallible sorting.
         let mut keys = Vec::new();
-        for key in self.keys {
+        for key in &self.keys {
             let ty = key.column.ty(columns);
             let values = if let Expr::Slot(i) = &key.column {
                 // The scan already owns these values for the lifetime of the window.
@@ -322,7 +362,7 @@ impl Window {
                 values
                     .try_reserve_exact(rows.len())
                     .map_err(|_| "not enough memory for window keys")?;
-                for row in rows {
+                for row in rows.iter() {
                     values.push(key.column.eval(row)?);
                 }
                 WindowKey::Computed(values)
@@ -376,6 +416,20 @@ impl Window {
                 };
                 output[index][slot] =
                     Value::Int(number.try_into().map_err(|_| "window rank overflow")?);
+            }
+        }
+        if emit_order {
+            // Follow each permutation cycle once without copying the ranked batch.
+            for start in 0..indices.len() {
+                let mut i = start;
+                while indices[i] != start {
+                    let next = indices[i];
+                    rows.swap(i, next);
+                    output.swap(i, next);
+                    indices[i] = i;
+                    i = next;
+                }
+                indices[i] = i;
             }
         }
         Ok(())
