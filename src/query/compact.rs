@@ -70,10 +70,12 @@ impl Catalog {
         let [from] = sources.as_slice() else {
             return Ok(None);
         };
-        let Relation::Table(name) = &from.first.relation else {
+        let Relation::Table(name, qualified) = &from.first.relation else {
             return Ok(None);
         };
-        let (Some(source), Some(dest)) = (self.tables.get(name), self.tables.get(target)) else {
+        let (Some(source), Some(dest)) =
+            (self.source_table(name, *qualified), self.tables.get(target))
+        else {
             return Ok(None);
         };
         let rows = &source.table.data.rows;

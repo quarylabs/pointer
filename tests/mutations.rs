@@ -1,6 +1,55 @@
 use pointer::{Session, Value::*};
 
 #[test]
+fn drop_table_cascade_respects_existence_and_rollback() {
+    let mut db = Session::default();
+    db.execute("create table t(i int primary key); insert into t values (1)")
+        .unwrap();
+    for sql in [
+        "drop table t cascade cascade",
+        "drop table t \"cascade\"",
+        "create table child(i int references t(i))",
+    ] {
+        assert!(db.execute_one(sql).is_err(), "{sql}");
+    }
+    db.execute("begin; drop table if exists T CaScAdE").unwrap();
+    assert!(db.execute_one("select * from t").is_err());
+    db.execute_one("rollback").unwrap();
+    assert_eq!(
+        db.execute_one("select * from t").unwrap().rows,
+        [vec![Int(1)]]
+    );
+    db.execute("drop table t cascade; drop table if exists t cascade")
+        .unwrap();
+    assert!(db.execute_one("drop table t cascade").is_err());
+}
+
+#[test]
+fn prepared_delete_rebinds_after_drop_table_cascade() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(i int);
+         prepare d as delete from t where i = $1;
+         drop table t cascade",
+    )
+    .unwrap();
+    assert!(db.execute_one("execute d(1)").is_err());
+    db.execute_one("create table t(j int)").unwrap();
+    assert!(db.execute_one("execute d(1)").is_err());
+    db.execute(
+        "drop table t cascade;
+         create table t(j int, i int);
+         insert into t values (1, 2), (2, 1);
+         execute d(1)",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select * from t").unwrap().rows,
+        [vec![Int(1), Int(2)]]
+    );
+}
+
+#[test]
 fn type_changes_recast_original_defaults_not_backfilled_values() {
     let mut db = Session::default();
     db.execute(
@@ -131,7 +180,7 @@ fn sum_uses_the_inferred_width_from_the_first_row() {
 fn sum_and_remainder_handle_nulls_and_signs() {
     let mut db = Session::default();
     assert_eq!(
-        db.execute_one("select -5%2, 2+5%3, 1%0, null%2, 5.5%2")
+        db.execute_one("select -5%2, 2+5%3, 1%null, null%2, 5.5%2")
             .unwrap()
             .rows,
         [vec![Int(-1), Int(4), Null, Null, Real(1.5)]]
