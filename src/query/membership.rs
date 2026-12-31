@@ -1,38 +1,14 @@
 use super::{
     Catalog, Destination, Expr, GroupKey, HashSet, Parser, Query, Result, Token, Type, Value,
 };
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex};
 
-// A schema-only QUALIFY check shares the parsed input with execution.
-#[derive(Default)]
-struct Materialized {
-    schema: OnceLock<Type>,
-    rows: OnceLock<(Type, Vec<Value>)>,
-}
-type Column = Arc<Materialized>;
+// Recursive members reuse the parsed expressions but refresh their inputs each iteration.
+type Column = Arc<Mutex<Option<(Type, Vec<Value>)>>>;
 
-#[derive(Default)]
-pub(crate) struct ScalarResult {
-    schema: OnceLock<(Type, Value)>,
-    result: OnceLock<(Type, Value)>,
-}
-impl ScalarResult {
-    pub(crate) fn get(&self) -> Option<&(Type, Value)> {
-        self.result.get().or_else(|| self.schema.get())
-    }
-    fn store(&self, schema_only: bool, ty: Type, value: Value) -> Result<()> {
-        if schema_only {
-            self.schema.get_or_init(|| (ty, Value::Null));
-            return Ok(());
-        }
-        self.result
-            .set((ty, value))
-            .map_err(|_| "repeated scalar input".into())
-    }
-}
-pub(crate) type Scalar = Arc<ScalarResult>;
+pub(crate) type Scalar = Arc<Mutex<Option<(Type, Value)>>>;
+
 #[derive(Clone)]
-
 enum Target {
     Membership(Column),
     Scalar(Scalar),
@@ -42,7 +18,7 @@ enum Target {
 // Each enclosing query runs its uncorrelated inputs once, against its own snapshot.
 #[derive(Clone)]
 pub(crate) struct Input {
-    query: Query,
+    pub(super) query: Query,
     target: Target,
     pub(super) projected: Option<usize>,
     pub(crate) unused: bool,
@@ -327,19 +303,17 @@ impl Input {
         Ok(())
     }
 
-    pub(crate) fn materialize(self, catalog: &Catalog) -> Result<()> {
+    pub(crate) fn materialize(self, scope: &Catalog, catalog: &Catalog) -> Result<()> {
         let table = if self.unused || matches!(self.target, Target::Exists(_)) {
-            catalog.query_for_destination(self.query, Destination::exists(), None)?
+            scope.scoped_query(self.query, catalog, Destination::exists(), None)?
         } else {
-            catalog.query(self.query)?
+            scope.scoped_query(self.query, catalog, Destination::Read, None)?
         };
         let column = match self.target {
             Target::Exists(cell) => {
-                return cell.store(
-                    catalog.schema_only,
-                    Type::Bool,
-                    Value::Bool(!table.data.rows.is_empty()),
-                );
+                *cell.lock().unwrap() =
+                    Some((Type::Bool, Value::Bool(!table.data.rows.is_empty())));
+                return Ok(());
             }
             Target::Scalar(cell) => {
                 let [ty] = table.types.as_slice() else {
@@ -361,22 +335,17 @@ impl Input {
                     .next()
                     .unwrap_or(Value::Null);
                 let ty = *ty;
-                return cell.store(catalog.schema_only, ty, coerce(value, ty)?);
+                *cell.lock().unwrap() = Some((ty, coerce(value, ty)?));
+                return Ok(());
             }
             Target::Membership(column) => column,
         };
         let [ty] = table.types.as_slice() else {
             return Err("IN query must return one column".into());
         };
-        if catalog.schema_only {
-            column.schema.get_or_init(|| *ty);
-            return Ok(());
-        }
         let data: Vec<_> = table.data.rows.into_iter().flatten().collect();
-        column
-            .rows
-            .set((*ty, data))
-            .map_err(|_| "repeated IN input".into())
+        *column.lock().unwrap() = Some((*ty, data));
+        Ok(())
     }
 }
 
@@ -403,7 +372,7 @@ impl Parser {
         while tokens.get(first) == Some(&Token::LParen) {
             first += 1;
         }
-        if !["select", "from", "values"]
+        if !["select", "from", "values", "with"]
             .iter()
             .any(|k| self.at_keyword(first, k))
         {
@@ -629,23 +598,18 @@ impl Predicate {
         let mut ty = self.probe.ty(columns);
         match &mut self.candidates {
             Candidates::Query(column) => {
-                let (other, values) = column
-                    .rows
-                    .get()
-                    .map(|(ty, rows)| (ty, rows.as_slice()))
-                    .or_else(|| column.schema.get().map(|ty| (ty, &[][..])))
-                    .ok_or("unresolved IN query")?;
+                let (other, values) = column.lock().unwrap().take().ok_or("unresolved IN query")?;
                 if ty != Type::Null
-                    && *other != Type::Null
-                    && (ty == Type::Text) != (*other == Type::Text)
+                    && other != Type::Null
+                    && (ty == Type::Text) != (other == Type::Text)
                     && !matches!(self.probe, Expr::Literal(Value::Text(_)))
                 {
                     return Err("IN subquery requires an explicit cast".into());
                 }
-                ty = comparison_type(ty, *other)?;
+                ty = comparison_type(ty, other)?;
                 let mut keys = HashSet::new();
                 for value in values {
-                    keys.insert(GroupKey::new(&coerce(value.clone(), ty)?));
+                    keys.insert(GroupKey::new(&coerce(value, ty)?));
                 }
                 self.candidates = Candidates::Bound(keys);
             }

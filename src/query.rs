@@ -1,6 +1,7 @@
 mod autocomplete;
 mod compact;
 mod constraint;
+mod cte;
 mod inspect;
 pub(super) mod membership;
 mod mutation;
@@ -192,6 +193,7 @@ pub(super) enum Statement {
     Mutate(String, Mutation, Vec<membership::Input>),
     Read(Query),
 }
+#[derive(Clone)]
 enum Destination<'a> {
     Read,
     Insert(&'a [&'a Expr]),
@@ -211,6 +213,7 @@ impl Destination<'_> {
 }
 
 struct SelectProjection<'a, 'b> {
+    catalog: &'a Catalog,
     sequence_page: Option<(usize, usize)>,
     runtime_end: Option<&'b mut dyn FnMut() -> Result<usize>>,
     sort_exprs: &'a mut [Expr],
@@ -231,7 +234,9 @@ enum Projection<'a> {
 
 #[derive(Clone, Default)]
 pub(super) struct Query {
-    inputs: Vec<membership::Input>,
+    ctes: Box<[cte::Cte]>,
+    inputs: Box<[membership::Input]>,
+    anchor_inputs: usize,
     membership: bool,
     terms: Vec<Term>,
     order: Vec<SortKey>,
@@ -254,23 +259,22 @@ impl RowCount {
     fn fold(
         slot: &mut Option<Self>,
         null_value: usize,
+        scope: &Catalog,
         catalog: &Catalog,
     ) -> Result<Option<usize>> {
-        if !catalog.schema_only && slot.as_ref().is_some_and(Self::is_dynamic) {
+        if !scope.schema_only && slot.as_ref().is_some_and(Self::is_dynamic) {
             return Ok(None);
         }
         if let Some(count) = slot {
-            count.materialize_inputs(catalog)?;
+            count.materialize_inputs(scope, catalog)?;
         }
-        slot.take()
-            .map(|n| n.count(null_value, catalog))
-            .transpose()
+        slot.take().map(|n| n.count(null_value, scope)).transpose()
     }
 
-    fn materialize_inputs(&mut self, catalog: &Catalog) -> Result<()> {
+    fn materialize_inputs(&mut self, scope: &Catalog, catalog: &Catalog) -> Result<()> {
         if let Self::Expression(count) = self {
             for input in count.1.drain(..) {
-                input.materialize(catalog)?;
+                input.materialize(scope, catalog)?;
             }
         }
         Ok(())
@@ -1332,8 +1336,10 @@ impl Parser {
                 ..Query::default()
             });
         }
+        let ctes = self.with_clause(depth)?;
         let previous_depth = std::mem::replace(&mut self.query_depth, depth);
         let start = self.inputs.len();
+        let mut anchor_inputs = 0;
         let mut terms = vec![];
         loop {
             if self.outer_depth > 0 && self.eat(Token::LParen) {
@@ -1461,6 +1467,9 @@ impl Parser {
                     qualify,
                 });
             }
+            if terms.len() == 1 {
+                anchor_inputs = self.inputs.len() - start;
+            }
             if !self.keyword("union") {
                 break;
             }
@@ -1534,7 +1543,9 @@ impl Parser {
         }
         self.query_depth = previous_depth;
         Ok(Query {
-            inputs: self.inputs.split_off(start),
+            ctes: ctes.into(),
+            inputs: self.inputs.split_off(start).into(),
+            anchor_inputs,
             membership: self.outer_depth > 0,
             terms,
             order,
@@ -1704,8 +1715,20 @@ impl Parser {
             Relation::Table(self.ident()?)
         };
         let alias = self.table_alias()?;
+        let columns = if alias.is_some() {
+            self.column_aliases()?
+        } else {
+            vec![]
+        };
+        Ok(Source {
+            relation,
+            alias,
+            columns,
+        })
+    }
+    fn column_aliases(&mut self) -> Result<Vec<String>> {
         let mut columns = vec![];
-        if alias.is_some() && self.eat(Token::LParen) {
+        if self.eat(Token::LParen) {
             loop {
                 columns.push(self.ident()?);
                 if !self.eat(Token::Comma) {
@@ -1714,11 +1737,7 @@ impl Parser {
             }
             self.expect(Token::RParen)?;
         }
-        Ok(Source {
-            relation,
-            alias,
-            columns,
-        })
+        Ok(columns)
     }
 }
 
@@ -2074,12 +2093,13 @@ impl Catalog {
             }
             Statement::Mutate(name, change, inputs) => {
                 for input in inputs {
-                    input.materialize(self)?;
+                    input.materialize(self, self)?;
                 }
                 return self.mutate(name, change);
             }
             Statement::Insert(name, columns, q, alias, conflict, returning) => {
-                if columns.is_none()
+                if q.ctes.is_empty()
+                    && columns.is_none()
                     && conflict.is_none()
                     && returning.is_empty()
                     && let Some(output) = self.compact_insert(&name, &q)?
@@ -2096,7 +2116,7 @@ impl Catalog {
                     .map(|&i| target.defaults[i].as_ref())
                     .collect::<Vec<_>>();
                 let data = self
-                    .query_for_destination(q, Destination::Insert(&defaults), None)?
+                    .scoped_query(q, self, Destination::Insert(&defaults), None)?
                     .data;
                 let table = self
                     .tables
@@ -2140,21 +2160,23 @@ impl Catalog {
         Ok(Output::default())
     }
     pub(super) fn query(&self, q: Query) -> Result<Table> {
-        self.query_for_destination(q, Destination::Read, None)
+        self.scoped_query(q, self, Destination::Read, None)
     }
 
-    fn query_for_destination(
+    fn scoped_query(
         &self,
         q: Query,
+        catalog: &Catalog,
         destination: Destination<'_>,
         outer_aliases: Option<&mut Vec<Vec<String>>>,
     ) -> Result<Table> {
-        self.query_with_branches(q, destination, outer_aliases, &mut Vec::new())
+        self.query_with_branches(q, catalog, destination, outer_aliases, &mut Vec::new())
     }
 
     fn query_with_branches(
         &self,
         mut q: Query,
+        catalog: &Catalog,
         destination: Destination<'_>,
         outer_aliases: Option<&mut Vec<Vec<String>>>,
         branch_ends: &mut Vec<usize>,
@@ -2162,7 +2184,31 @@ impl Catalog {
         if !self.schema_only && q.guaranteed_empty() {
             let mut scope = self.clone();
             scope.schema_only = true;
-            return scope.query_for_destination(q, destination, outer_aliases);
+            return scope.scoped_query(q, catalog, destination, outer_aliases);
+        }
+        if !q.ctes.is_empty() {
+            if !self.schema_only && q.ctes.iter().any(|cte| cte.has_sequence) {
+                // Bind the consumer before a materialized CTE advances a sequence.
+                let mut scope = self.clone();
+                scope.schema_only = true;
+                if let Some(count) = &q.limit
+                    && !count.is_dynamic()
+                {
+                    let limit = count.clone().count(usize::MAX, self)?;
+                    if limit == 0 {
+                        return scope.scoped_query(q, catalog, destination, outer_aliases);
+                    }
+                    q.limit = Some(RowCount::Literal(limit));
+                }
+                scope.scoped_query(q.clone(), catalog, destination.clone(), None)?;
+            }
+            return self.with_scope(&mut q, catalog)?.query_with_branches(
+                q,
+                catalog,
+                destination,
+                outer_aliases,
+                branch_ends,
+            );
         }
         let defaults = match &destination {
             Destination::Insert(values) => Some(*values),
@@ -2182,23 +2228,24 @@ impl Catalog {
         {
             let mut scope = self.clone();
             scope.schema_only = true;
-            scope.query_for_destination(
+            scope.scoped_query(
                 q.clone(),
+                catalog,
                 defaults.map_or(Destination::Read, Destination::Insert),
                 None,
             )?;
         }
         // Only a foldable zero can discard the input plan. Runtime counts
         // apply to the rows produced by it, even when they turn out to be zero.
-        let mut limit = RowCount::fold(&mut q.limit, usize::MAX, self)?;
-        let mut offset = RowCount::fold(&mut q.offset, 0, self)?.unwrap_or(0);
+        let mut limit = RowCount::fold(&mut q.limit, usize::MAX, self, catalog)?;
+        let mut offset = RowCount::fold(&mut q.offset, 0, self, catalog)?.unwrap_or(0);
         if limit == Some(0) && !self.schema_only {
             let mut scope = self.clone();
             scope.schema_only = true;
-            return scope.query_for_destination(q, destination, outer_aliases);
+            return scope.scoped_query(q, catalog, destination, outer_aliases);
         }
         for count in q.limit.iter_mut().chain(&mut q.offset) {
-            count.materialize_inputs(self)?;
+            count.materialize_inputs(self, catalog)?;
         }
         let (required, needs_order) = match destination {
             Destination::Exists {
@@ -2250,7 +2297,7 @@ impl Catalog {
             if let Some(term) = input.fallback_scope() {
                 deferred.entry(term).or_default().push(input);
             } else {
-                input.materialize(self)?;
+                input.materialize(self, catalog)?;
             }
         }
         if !q.sort_exprs.is_empty() && !matches!(q.terms.as_slice(), [Term::Select { .. }]) {
@@ -2288,6 +2335,8 @@ impl Catalog {
             && !q.order.is_empty()
             && let Some(Relation::Table(name)) = Query::direct_scan(&mut q.terms)
             && let Some(stored) = self.tables.get(name)
+            // Unlike physical tables, CTEs can retain incompatible VALUES.
+            && !stored.table.types.contains(&Type::Mixed)
         {
             let table = stored.scan_table(false)?;
             let rows = &table.data.rows;
@@ -2349,10 +2398,10 @@ impl Catalog {
                         },
                         None => Destination::Read,
                     };
-                    self.query_for_destination(*query, inner, Some(&mut grouped_aliases))?
+                    self.scoped_query(*query, catalog, inner, Some(&mut grouped_aliases))?
                 }
-                Term::ShowTables => self.show_tables(),
-                Term::Describe(name) => self.describe(&name)?,
+                Term::ShowTables => catalog.show_tables(),
+                Term::Describe(name) => catalog.describe(&name)?,
                 Term::Values(rows) => {
                     let width = rows[0].len();
                     // VALUES starts from SQLNULL, so even the first literal resolves to a type.
@@ -2425,6 +2474,7 @@ impl Catalog {
                         group,
                         qualify,
                         SelectProjection {
+                            catalog,
                             mode: projection,
                             sequence_page: sequence_page.filter(|_| !distinct),
                             runtime_end: if streaming && !distinct {
@@ -2539,6 +2589,7 @@ impl Catalog {
     }
     fn bind_filter(
         &self,
+        catalog: &Catalog,
         filter: &mut Option<Expr>,
         deferred: Vec<membership::Input>,
         names: &[super::Binding],
@@ -2546,7 +2597,7 @@ impl Catalog {
     ) -> Result<()> {
         for mut input in deferred {
             input.resolve_fallback(names, types)?;
-            input.materialize(self)?;
+            input.materialize(self, catalog)?;
         }
         if let Some(predicate) = filter {
             predicate.bind(names, types)?;
@@ -2556,6 +2607,7 @@ impl Catalog {
 
     fn scan(
         &self,
+        catalog: &Catalog,
         source: Source,
         filter: &mut Option<Expr>,
         destination: Destination<'_>,
@@ -2570,12 +2622,13 @@ impl Catalog {
                 .ok_or_else(|| format!("unknown table {n}"))?
                 .scan_table(self.schema_only)?,
             Relation::Derived(q) => {
-                let mut table = self.query_with_branches(q, destination, None, &mut branch_ends)?;
+                let mut table =
+                    self.query_with_branches(q, catalog, destination, None, &mut branch_ends)?;
                 table.promote_wide_doubles()?;
                 Cow::Owned(table)
             }
-            Relation::Autocomplete(arg) => Cow::Owned(self.autocomplete(*arg)?),
-            Relation::DatabaseSize => Cow::Owned(self.database_size()?),
+            Relation::Autocomplete(arg) => Cow::Owned(catalog.autocomplete(*arg)?),
+            Relation::DatabaseSize => Cow::Owned(catalog.database_size()?),
             Relation::Csv(scan) => Cow::Owned(scan.read(self)?),
             Relation::Range(kind, args, _) if self.schema_only => {
                 for mut arg in args {
@@ -2610,7 +2663,7 @@ impl Catalog {
                 )
             })
             .collect();
-        self.bind_filter(filter, deferred, &names, &table.types)?;
+        self.bind_filter(catalog, filter, deferred, &names, &table.types)?;
         if self.schema_only {
             return Ok(Input {
                 branch_ends,
@@ -2655,14 +2708,15 @@ impl Catalog {
             rows,
         })
     }
-    fn scan_sources(&self, sources: Vec<FromItem>) -> Result<Input<'_>> {
+    fn scan_sources(&self, sources: Vec<FromItem>, catalog: &Catalog) -> Result<Input<'_>> {
         let mut input: Option<Input<'_>> = None;
         for source in sources {
-            let mut chain = self.scan(source.first, &mut None, Destination::Read, vec![])?;
+            let mut chain =
+                self.scan(catalog, source.first, &mut None, Destination::Read, vec![])?;
             for (kind, right, condition) in source.joins {
                 chain.join(
                     kind,
-                    self.scan(right, &mut None, Destination::Read, vec![])?,
+                    self.scan(catalog, right, &mut None, Destination::Read, vec![])?,
                     condition,
                 )?;
             }
@@ -2687,6 +2741,7 @@ impl Catalog {
         group: Option<Expr>,
         mut qualify: Option<Box<Qualify>>,
         SelectProjection {
+            catalog,
             mode: projection,
             sequence_page,
             mut runtime_end,
@@ -2757,17 +2812,23 @@ impl Catalog {
                 let mut scope = self.clone();
                 scope.schema_only = true;
                 let input = scope
-                    .scan(source.clone(), &mut None, Destination::Read, vec![])?
+                    .scan(
+                        catalog,
+                        source.clone(),
+                        &mut None,
+                        Destination::Read,
+                        vec![],
+                    )?
                     .into_owned();
-                self.bind_filter(&mut filter, deferred, &input.names, &input.columns)?;
+                self.bind_filter(catalog, &mut filter, deferred, &input.names, &input.columns)?;
                 deferred_source = Some(source);
                 input
             } else {
-                self.scan(source, &mut filter, destination, deferred)?
+                self.scan(catalog, source, &mut filter, destination, deferred)?
             }
         } else {
-            let input = self.scan_sources(sources)?;
-            self.bind_filter(&mut filter, deferred, &input.names, &input.columns)?;
+            let input = self.scan_sources(sources, catalog)?;
+            self.bind_filter(catalog, &mut filter, deferred, &input.names, &input.columns)?;
             input
         };
         let group = if let Some(mut key) = group {
@@ -3035,7 +3096,7 @@ impl Catalog {
                     }
                 }
             }
-            let input = self.scan(source, &mut None, Destination::Read, vec![])?;
+            let input = self.scan(catalog, source, &mut None, Destination::Read, vec![])?;
             rows = input.rows;
             branch_ends = input.branch_ends;
         }

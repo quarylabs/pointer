@@ -927,3 +927,63 @@ fn sequence_columns_follow_qualify_and_preserve_ranks() {
     );
     scalar(&mut s, "select currval('s')", 4);
 }
+
+#[test]
+fn scoped_sequence_binds_before_execution_and_respects_folded_limits() {
+    let mut s = Session::default();
+    s.execute("create sequence s").unwrap();
+    let cte = "with x as (select nextval('s') a)";
+    assert!(
+        s.execute_one(&format!("{cte} select missing from x"))
+            .is_err()
+    );
+    assert!(
+        s.execute_one(&format!("{cte} select a from x limit (1-1)"))
+            .unwrap()
+            .rows
+            .is_empty()
+    );
+    scalar(
+        &mut s,
+        &format!("{cte} select nextval('s') limit (select a from x)"),
+        2,
+    );
+    scalar(&mut s, "select currval('s')", 2);
+}
+
+#[test]
+fn recursive_scalar_sequence_refreshes_each_iteration() {
+    let mut s = Session::default();
+    s.execute("create sequence s").unwrap();
+    let result = s
+        .execute_one(
+            "with recursive x(i) as
+        (select 1::bigint union all select i+(select nextval('s')) from x where i < 4)
+        select i from x",
+        )
+        .unwrap();
+    assert_eq!(
+        result.rows,
+        [vec![BigInt(1)], vec![BigInt(2)], vec![BigInt(4)]]
+    );
+}
+
+#[test]
+fn quoted_csv_cte_preserves_hidden_sequence_order() {
+    let mut s = Session::with_csv_reader(|_| Ok("id,name\n2,\"Bob,B\"\n1,Ada\n".into()));
+    s.execute("create sequence s").unwrap();
+    let result = s
+        .execute_one(
+            "with x as (select * from read_csv('people.csv'))
+        select name from x order by nextval('s') desc",
+        )
+        .unwrap();
+    assert_eq!(
+        result.rows,
+        [
+            vec![pointer::Value::Text("Ada".into())],
+            vec![pointer::Value::Text("Bob,B".into())]
+        ]
+    );
+    scalar(&mut s, "select currval('s')", 2);
+}
