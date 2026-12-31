@@ -1,6 +1,7 @@
 mod autocomplete;
 mod compact;
 mod constraint;
+mod cte;
 mod inspect;
 pub(super) mod membership;
 mod mutation;
@@ -24,7 +25,7 @@ pub(super) struct SelectAlias {
     pub(super) volatile: bool,
 }
 
-#[derive(Hash, PartialEq, Eq)]
+#[derive(Clone, Hash, PartialEq, Eq)]
 enum GroupKey {
     Null,
     Bool(bool),
@@ -210,6 +211,7 @@ impl Destination<'_> {
 }
 
 struct SelectProjection<'a> {
+    catalog: &'a Catalog,
     order: &'a [SortKey],
     hidden_group: &'a mut Option<String>,
     sort_exprs: &'a mut Vec<Expr>,
@@ -227,9 +229,11 @@ enum Projection<'a> {
     },
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Query {
-    inputs: Vec<membership::Input>,
+    ctes: Box<[cte::Cte]>,
+    inputs: Box<[membership::Input]>,
+    anchor_inputs: usize,
     membership: bool,
     terms: Vec<Term>,
     order: Vec<SortKey>,
@@ -238,6 +242,7 @@ pub(super) struct Query {
     offset: Option<RowCount>,
 }
 
+#[derive(Clone)]
 enum RowCount {
     Literal(usize),
     Expression(Box<Expr>),
@@ -268,12 +273,14 @@ impl RowCount {
     }
 }
 
+#[derive(Clone)]
 struct SortKey<C = SortColumn> {
     column: C,
     descending: bool,
     null_order: NullPlacement,
 }
 
+#[derive(Clone)]
 enum NullPlacement {
     Explicit(bool),
     Session(Arc<std::sync::OnceLock<NullOrder>>),
@@ -311,6 +318,7 @@ impl NullOrder {
     }
 }
 
+#[derive(Clone)]
 enum SortColumn {
     All,
     Expression(usize),
@@ -377,6 +385,7 @@ impl<C> SortKey<C> {
         }
     }
 }
+#[derive(Clone)]
 pub(super) enum Term {
     Grouped(Box<Query>),
     ShowTables,
@@ -391,6 +400,7 @@ pub(super) enum Term {
         qualify: Option<Box<Qualify>>,
     },
 }
+#[derive(Clone)]
 pub(super) enum Item {
     Window(Window, Option<String>),
     Star,
@@ -409,6 +419,7 @@ impl Item {
     }
 }
 
+#[derive(Clone)]
 enum AggregateKind {
     Reduce(Reduction),
     Count,
@@ -418,6 +429,7 @@ enum AggregateKind {
     Product,
 }
 
+#[derive(Clone)]
 pub(super) struct Aggregate {
     kind: AggregateKind,
     arg: Expr,
@@ -622,11 +634,13 @@ impl Aggregate {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct FromItem {
     first: Source,
     joins: Vec<(Join, Source, Condition)>,
 }
 
+#[derive(Clone)]
 enum Condition {
     Cross,
     On(Expr),
@@ -768,6 +782,9 @@ impl Input<'_> {
     }
 }
 
+mod csv;
+
+#[derive(Clone)]
 struct Source {
     relation: Relation,
     alias: Option<String>,
@@ -864,16 +881,18 @@ impl Source {
             Relation::Range(kind, ..) => Some(kind.name()),
             Relation::Autocomplete(_) => Some("sql_auto_complete"),
             Relation::DatabaseSize => Some("pragma_database_size"),
-            Relation::Derived(_) => None,
+            Relation::Derived(_) | Relation::Csv(_) => None,
         })
     }
 }
+#[derive(Clone)]
 enum Relation {
     Table(String),
     Derived(Query),
     DatabaseSize,
     Autocomplete(Box<autocomplete::Arguments>),
     Range(RangeKind, Vec<Expr>, Option<usize>),
+    Csv(Box<csv::Scan>),
 }
 
 #[derive(Clone, Copy)]
@@ -1244,8 +1263,10 @@ impl Parser {
                 ..Query::default()
             });
         }
+        let ctes = self.with_clause(depth)?;
         let previous_depth = std::mem::replace(&mut self.query_depth, depth);
         let start = self.inputs.len();
+        let mut anchor_inputs = 0;
         let mut terms = vec![];
         loop {
             if self.outer_depth > 0 && self.eat(Token::LParen) {
@@ -1373,6 +1394,9 @@ impl Parser {
                     qualify,
                 });
             }
+            if terms.len() == 1 {
+                anchor_inputs = self.inputs.len() - start;
+            }
             if !self.keyword("union") {
                 break;
             }
@@ -1432,7 +1456,9 @@ impl Parser {
         }
         self.query_depth = previous_depth;
         Ok(Query {
-            inputs: self.inputs.split_off(start),
+            ctes: ctes.into(),
+            inputs: self.inputs.split_off(start).into(),
+            anchor_inputs,
             membership: self.outer_depth > 0,
             terms,
             order,
@@ -1581,6 +1607,8 @@ impl Parser {
             }
             self.expect(Token::RParen)?;
             Relation::Range(kind, args, None)
+        } else if self.function("read_csv") || self.function("read_csv_auto") {
+            Relation::Csv(Box::new(self.csv_scan()?))
         } else if self.keyword("values") {
             Relation::Derived(Query {
                 terms: vec![self.values()?],
@@ -1591,8 +1619,20 @@ impl Parser {
             Relation::Table(self.ident()?)
         };
         let alias = self.table_alias()?;
+        let columns = if alias.is_some() {
+            self.column_aliases()?
+        } else {
+            vec![]
+        };
+        Ok(Source {
+            relation,
+            alias,
+            columns,
+        })
+    }
+    fn column_aliases(&mut self) -> Result<Vec<String>> {
         let mut columns = vec![];
-        if alias.is_some() && self.eat(Token::LParen) {
+        if self.eat(Token::LParen) {
             loop {
                 columns.push(self.ident()?);
                 if !self.eat(Token::Comma) {
@@ -1601,11 +1641,7 @@ impl Parser {
             }
             self.expect(Token::RParen)?;
         }
-        Ok(Source {
-            relation,
-            alias,
-            columns,
-        })
+        Ok(columns)
     }
 }
 
@@ -1948,21 +1984,20 @@ impl Catalog {
             }
             Statement::Mutate(name, change, inputs) => {
                 for input in inputs {
-                    input.materialize(self)?;
+                    input.materialize(self, self)?;
                 }
                 return self.mutate(name, change);
             }
             Statement::Insert(name, columns, q, alias, conflict, returning) => {
-                if columns.is_none()
+                if q.ctes.is_empty()
+                    && columns.is_none()
                     && conflict.is_none()
                     && returning.is_empty()
                     && let Some(output) = self.compact_insert(&name, &q)?
                 {
                     return Ok(output);
                 }
-                let data = self
-                    .query_for_destination(q, Destination::Insert, None)?
-                    .data;
+                let data = self.scoped_query(q, self, Destination::Insert, None)?.data;
                 let table = self
                     .tables
                     .get_mut(&name)
@@ -2005,19 +2040,28 @@ impl Catalog {
         Ok(Output::default())
     }
     pub(super) fn query(&self, q: Query) -> Result<Table> {
-        self.query_for_destination(q, Destination::Read, None)
+        self.scoped_query(q, self, Destination::Read, None)
     }
 
-    fn query_for_destination(
+    fn scoped_query(
         &self,
         mut q: Query,
+        catalog: &Catalog,
         destination: Destination<'_>,
         outer_aliases: Option<&mut Vec<Vec<String>>>,
     ) -> Result<Table> {
         if !self.schema_only && q.membership && q.guaranteed_empty() {
             let mut scope = self.clone();
             scope.schema_only = true;
-            return scope.query_for_destination(q, destination, outer_aliases);
+            return scope.scoped_query(q, catalog, destination, outer_aliases);
+        }
+        if !q.ctes.is_empty() {
+            return self.with_scope(&mut q, catalog)?.scoped_query(
+                q,
+                catalog,
+                destination,
+                outer_aliases,
+            );
         }
         let inserting = matches!(destination, Destination::Insert);
         let (required, needs_order) = match destination {
@@ -2070,7 +2114,7 @@ impl Catalog {
             if let Some(term) = input.fallback_scope() {
                 deferred.entry(term).or_default().push(input);
             } else {
-                input.materialize(self)?;
+                input.materialize(self, catalog)?;
             }
         }
         let limit = q
@@ -2112,6 +2156,8 @@ impl Catalog {
             && !q.order.is_empty()
             && let Some(Relation::Table(name)) = Query::direct_scan(&mut q.terms)
             && let Some(stored) = self.tables.get(name)
+            // Unlike physical tables, CTEs can retain incompatible VALUES.
+            && !stored.table.types.contains(&Type::Mixed)
         {
             let table = stored.scan_table(false)?;
             let rows = &table.data.rows;
@@ -2158,10 +2204,10 @@ impl Catalog {
                         },
                         None => Destination::Read,
                     };
-                    self.query_for_destination(*query, inner, Some(&mut grouped_aliases))?
+                    self.scoped_query(*query, catalog, inner, Some(&mut grouped_aliases))?
                 }
-                Term::ShowTables => self.show_tables(),
-                Term::Describe(name) => self.describe(&name)?,
+                Term::ShowTables => catalog.show_tables(),
+                Term::Describe(name) => catalog.describe(&name)?,
                 Term::Values(rows) => {
                     let width = rows[0].len();
                     // VALUES starts from SQLNULL, so even the first literal resolves to a type.
@@ -2225,6 +2271,7 @@ impl Catalog {
                         group,
                         qualify,
                         SelectProjection {
+                            catalog,
                             order: if union { &[] } else { &q.order },
                             hidden_group: &mut hidden_group,
                             mode: projection,
@@ -2328,6 +2375,7 @@ impl Catalog {
     }
     fn bind_filter(
         &self,
+        catalog: &Catalog,
         filter: &mut Option<Expr>,
         deferred: Vec<membership::Input>,
         names: &[super::Binding],
@@ -2335,7 +2383,7 @@ impl Catalog {
     ) -> Result<()> {
         for mut input in deferred {
             input.resolve_fallback(names, types)?;
-            input.materialize(self)?;
+            input.materialize(self, catalog)?;
         }
         if let Some(predicate) = filter {
             predicate.bind(names, types)?;
@@ -2345,6 +2393,7 @@ impl Catalog {
 
     fn scan(
         &self,
+        catalog: &Catalog,
         source: Source,
         filter: &mut Option<Expr>,
         destination: Destination<'_>,
@@ -2358,12 +2407,13 @@ impl Catalog {
                 .ok_or_else(|| format!("unknown table {n}"))?
                 .scan_table(self.schema_only)?,
             Relation::Derived(q) => {
-                let mut table = self.query_for_destination(q, destination, None)?;
+                let mut table = self.scoped_query(q, catalog, destination, None)?;
                 table.promote_wide_doubles()?;
                 Cow::Owned(table)
             }
-            Relation::Autocomplete(arg) => Cow::Owned(self.autocomplete(*arg)?),
-            Relation::DatabaseSize => Cow::Owned(self.database_size()?),
+            Relation::Autocomplete(arg) => Cow::Owned(catalog.autocomplete(*arg)?),
+            Relation::DatabaseSize => Cow::Owned(catalog.database_size()?),
+            Relation::Csv(scan) => Cow::Owned(scan.read(self)?),
             Relation::Range(kind, args, _) if self.schema_only => {
                 for mut arg in args {
                     arg.bind(&[], &[])?;
@@ -2397,7 +2447,7 @@ impl Catalog {
                 )
             })
             .collect();
-        self.bind_filter(filter, deferred, &names, &table.types)?;
+        self.bind_filter(catalog, filter, deferred, &names, &table.types)?;
         if self.schema_only {
             return Ok(Input {
                 names,
@@ -2440,14 +2490,15 @@ impl Catalog {
             rows,
         })
     }
-    fn scan_sources(&self, sources: Vec<FromItem>) -> Result<Input<'_>> {
+    fn scan_sources(&self, sources: Vec<FromItem>, catalog: &Catalog) -> Result<Input<'_>> {
         let mut input: Option<Input<'_>> = None;
         for source in sources {
-            let mut chain = self.scan(source.first, &mut None, Destination::Read, vec![])?;
+            let mut chain =
+                self.scan(catalog, source.first, &mut None, Destination::Read, vec![])?;
             for (kind, right, condition) in source.joins {
                 chain.join(
                     kind,
-                    self.scan(right, &mut None, Destination::Read, vec![])?,
+                    self.scan(catalog, right, &mut None, Destination::Read, vec![])?,
                     condition,
                 )?;
             }
@@ -2471,6 +2522,7 @@ impl Catalog {
         group: Option<Expr>,
         mut qualify: Option<Box<Qualify>>,
         SelectProjection {
+            catalog,
             mode: projection,
             sort_exprs,
             deferred,
@@ -2528,10 +2580,10 @@ impl Catalog {
             } else {
                 Destination::Read
             };
-            self.scan(source, &mut filter, destination, deferred)?
+            self.scan(catalog, source, &mut filter, destination, deferred)?
         } else {
-            let input = self.scan_sources(sources)?;
-            self.bind_filter(&mut filter, deferred, &input.names, &input.columns)?;
+            let input = self.scan_sources(sources, catalog)?;
+            self.bind_filter(catalog, &mut filter, deferred, &input.names, &input.columns)?;
             input
         };
         let group = if let Some(mut key) = group {
