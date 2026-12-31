@@ -1529,7 +1529,6 @@ impl Parser {
             let query = self.query(0)?;
             if let Some(params) = &mut self.parameters {
                 params.source_membership = self.has_query_input;
-                params.source_reads_threads = self.current_threads.is_some();
                 params.source_division_lookup = self.lookups.division.is_some();
             }
             let conflict = self.conflict_clause()?;

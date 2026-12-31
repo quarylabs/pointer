@@ -277,6 +277,8 @@ fn invalid_insert_targets_preserve_the_original_returning_binding() {
         "t(i,j) select nullif(2,?)",
         "t(i,j) select ? in (select 1)",
         "t(i) values (random() + missing)",
+        "t(i) values (current_setting('threads') + missing)",
+        "t(i) values (case when current_setting('integer_division') then missing else 1 end)",
         "t(i,j) select (select 1) where ?::boolean",
         "t(i,j) select (select ?::int)",
         "t(i,j) select ?=1",

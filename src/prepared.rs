@@ -10,7 +10,6 @@ pub(super) type Slot = Arc<OnceLock<(Type, Value)>>;
 
 #[derive(Default)]
 pub(super) struct Parameters {
-    pub(super) source_reads_threads: bool,
     pub(super) returning_lookup_start: usize,
     pub(super) source_division_lookup: bool,
     pub(super) returning_parameter: bool,
@@ -26,7 +25,7 @@ pub(super) struct InsertBinding {
     items: Vec<Returning>,
     has_parameter: bool,
     columns: Option<Vec<String>>,
-    constants: Option<Vec<Vec<Expr>>>,
+    plain_values: Option<Vec<Vec<Expr>>>,
     conflict: Option<Box<ConflictClause>>,
     source: InsertSource,
     threads: Option<Arc<OnceLock<i32>>>,
@@ -214,17 +213,15 @@ impl Template {
                 } else {
                     lookups.variables.split_off(params.returning_lookup_start)
                 };
-                let constants = if params.slots.is_empty()
+                let plain_values = if params.slots.is_empty()
                     && lookups.variables.is_empty()
                     && conflict.is_none()
-                    && !params.source_reads_threads
-                    && !params.source_division_lookup
                 {
                     source.take_plain_values()
                 } else {
                     None
                 };
-                let source = if params.source_membership && constants.is_none() {
+                let source = if params.source_membership && plain_values.is_none() {
                     // These slots belong only to the PREPARE binder, never EXECUTE.
                     for slot in params
                         .slots
@@ -246,7 +243,7 @@ impl Template {
                 };
                 Some(Box::new(InsertBinding {
                     columns,
-                    constants,
+                    plain_values,
                     conflict,
                     source,
                     threads,
@@ -432,11 +429,16 @@ impl Session {
             if let Some(clause) = insert.conflict {
                 table.conflict_target(&clause)?;
             }
-            if let Some(rows) = insert.constants {
-                let volatile = rows.iter().flatten().any(Expr::is_volatile);
+            if let Some(rows) = insert.plain_values {
+                let bind_only = rows.iter().flatten().any(|expr| {
+                    expr.is_volatile()
+                        || !expr.all_nodes(&|node| {
+                            !matches!(node, Expr::Threads(_) | Expr::Variable(_))
+                        })
+                });
                 for row in rows {
                     for (index, mut expr) in row.into_iter().enumerate() {
-                        if volatile {
+                        if bind_only {
                             expr.bind(&[], &[])?;
                             continue;
                         }
