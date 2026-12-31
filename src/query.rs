@@ -344,7 +344,9 @@ impl SortKey {
                 let mut slot = None;
                 for names in branches {
                     for (i, n) in names.iter().enumerate() {
-                        if n == name && slot.replace(i).is_some_and(|old| old != i) {
+                        if n.eq_ignore_ascii_case(name)
+                            && slot.replace(i).is_some_and(|old| old != i)
+                        {
                             return Err(format!("ambiguous ORDER BY column {name}"));
                         }
                     }
@@ -645,6 +647,7 @@ pub(super) struct FromItem {
 #[derive(Clone)]
 enum Condition {
     Cross,
+    Natural,
     On(Expr),
     Using(Vec<String>),
 }
@@ -683,32 +686,53 @@ impl Input<'_> {
         let mut predicates = vec![];
         let mut coalesce = vec![];
         self.columns.extend_from_slice(&right.columns);
-        match condition {
-            Condition::Cross => (),
-            Condition::On(expr) => predicates.push(expr),
-            Condition::Using(keys) => {
-                for key in keys {
-                    let (li, l) = super::Binding::using_key(&self.names, &key)?;
-                    let (ri, r) = super::Binding::using_key(&right.names, &key)?;
-                    let r = left_width + r;
-                    predicates.push(Expr::Binary(
-                        Box::new(Expr::Slot(l)),
-                        Token::Eq,
-                        Box::new(Expr::Slot(r)),
-                    ));
-                    right.names[ri].visible = None;
-                    if kind == Join::Right {
-                        self.names[li].visible = Some(r);
-                    } else if kind == Join::Full {
-                        let ty = self.columns[l].common(self.columns[r]);
-                        if ty == Type::Mixed {
-                            return Err(format!("incompatible USING types for {key}"));
-                        }
-                        self.names[li].visible = Some(self.columns.len());
-                        coalesce.push((l, r));
-                        self.columns.push(ty);
-                    }
+        let keys = match condition {
+            Condition::Cross => vec![],
+            Condition::On(expr) => {
+                predicates.push(expr);
+                vec![]
+            }
+            Condition::Using(keys) => keys,
+            Condition::Natural => {
+                let candidates: HashSet<_> = right
+                    .names
+                    .iter()
+                    .filter(|b| b.visible.is_some())
+                    .map(|b| b.name.to_ascii_lowercase())
+                    .collect();
+                let keys: Vec<_> = self
+                    .names
+                    .iter()
+                    .filter(|b| b.visible.is_some())
+                    .map(|b| b.name.to_ascii_lowercase())
+                    .filter(|name| candidates.contains(name))
+                    .collect();
+                if keys.is_empty() {
+                    return Err("No columns found to join on in NATURAL JOIN".into());
                 }
+                keys
+            }
+        };
+        for key in keys {
+            let (li, l) = super::Binding::using_key(&self.names, &key)?;
+            let (ri, r) = super::Binding::using_key(&right.names, &key)?;
+            let r = left_width + r;
+            predicates.push(Expr::Binary(
+                Box::new(Expr::Slot(l)),
+                Token::Eq,
+                Box::new(Expr::Slot(r)),
+            ));
+            right.names[ri].visible = None;
+            if kind == Join::Right {
+                self.names[li].visible = Some(r);
+            } else if kind == Join::Full {
+                let ty = self.columns[l].common(self.columns[r]);
+                if ty == Type::Mixed {
+                    return Err(format!("incompatible USING types for {key}"));
+                }
+                self.names[li].visible = Some(self.columns.len());
+                coalesce.push((l, r));
+                self.columns.push(ty);
             }
         }
         self.names
@@ -1648,9 +1672,23 @@ impl Parser {
             loop {
                 let first = self.source(depth)?;
                 let mut joins = vec![];
-                while let Some(kind) = self.join_kind()? {
+                loop {
+                    let natural = self.keyword("natural");
+                    let Some(kind) = self.join_kind()? else {
+                        if natural {
+                            return Err("expected JOIN after NATURAL".into());
+                        }
+                        break;
+                    };
                     let right = self.source(depth)?;
-                    let condition = self.join_condition(kind)?;
+                    let condition = if natural {
+                        if kind == Join::Cross {
+                            return Err("NATURAL CROSS JOIN is not supported".into());
+                        }
+                        Condition::Natural
+                    } else {
+                        self.join_condition(kind)?
+                    };
                     joins.push((kind, right, condition));
                 }
                 sources.push(FromItem { first, joins });
