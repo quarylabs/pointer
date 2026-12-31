@@ -22,6 +22,7 @@ struct Chain {
 pub(super) struct Select {
     sources: Vec<Chain>,
     filter: Option<Expr>,
+    pending: Option<Box<super::Pending>>,
     items: Arc<Vec<Item>>,
     projection: Vec<Expr>,
     schema: Input<'static>,
@@ -103,9 +104,14 @@ impl Select {
             let inner = scope.with_scope(&mut q, catalog)?;
             return Self::prepare(&inner, catalog, q, unused);
         }
+        let mut deferred = vec![];
         for mut input in q.inputs.into_vec() {
             input.unused |= unused && input.projected.is_some();
-            input.materialize(scope, catalog)?;
+            if input.fallback_scope().is_some() {
+                deferred.push(input);
+            } else {
+                input.materialize(scope, catalog)?;
+            }
         }
         let Some(Term::Select {
             items,
@@ -136,6 +142,14 @@ impl Select {
         Ok(Self {
             sources: chains,
             filter,
+            pending: (!deferred.is_empty()).then(|| {
+                Box::new(super::Pending {
+                    source: scope.clone(),
+                    catalog: catalog.clone(),
+                    inputs: deferred,
+                    error: None,
+                })
+            }),
             items: Arc::new(items),
             projection: vec![],
             schema: Input::default(),
@@ -209,6 +223,9 @@ impl Select {
         }
         extend_scope(&mut scope, names, self.width);
         columns.extend_from_slice(types);
+        if let Some(mut pending) = self.pending.take() {
+            pending.resolve(&scope, &columns)?;
+        }
         if let Some(filter) = &mut self.filter {
             filter.bind(&scope, &columns)?;
         }

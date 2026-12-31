@@ -599,3 +599,14 @@ fn empty_membership_binds_but_does_not_evaluate_qualify_aliases() {
         "correlated columns in window functions not supported"
     );
 }
+
+#[test]
+fn membership_resolves_coalesce_fallbacks_after_binding_columns() {
+    let mut db = Session::default();
+    for sql in [
+        "select 1 in (select coalesce(1,(select 2147483647+1),i) from (values(1)) v(i))",
+        "select 1 in (select coalesce(1,(select 2147483647+1),v.i)) from (values(1)) v(i)",
+    ] {
+        assert_eq!(db.execute_one(sql).unwrap().rows, [[Bool(true)]]);
+    }
+}

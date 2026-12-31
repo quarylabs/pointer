@@ -751,11 +751,31 @@ pub(crate) type Exists = Arc<Mutex<Option<Prepared>>>;
 
 // A COALESCE fallback can depend on a column in an enclosing probe.
 // Keep its inputs intact until all their widths can be resolved together.
+#[derive(Clone)]
 pub(crate) struct Pending {
     source: Catalog,
     catalog: Catalog,
     inputs: Vec<Input>,
     error: Option<String>,
+}
+
+impl Pending {
+    fn resolve(&mut self, names: &[crate::Binding], types: &[Type]) -> Result<()> {
+        let Pending {
+            source,
+            catalog,
+            inputs,
+            error,
+        } = self;
+        check_fallbacks(inputs, names)?;
+        if !inputs.is_empty() {
+            *error = resolve_inputs(inputs, source, catalog, names, types).err();
+        }
+        if let Some(err) = error {
+            return Err(err.clone());
+        }
+        Ok(())
+    }
 }
 
 fn check_fallbacks(inputs: &[Input], names: &[crate::Binding]) -> Result<()> {
@@ -967,19 +987,7 @@ impl Prepared {
         let mut columns = columns.clone();
         columns.extend_from_slice(types);
         if let Some(pending) = pending {
-            let Pending {
-                source,
-                catalog,
-                inputs,
-                error,
-            } = pending.as_mut();
-            check_fallbacks(inputs, &scope)?;
-            if !inputs.is_empty() {
-                *error = resolve_inputs(inputs, source, catalog, &scope, &columns).err();
-            }
-            if let Some(err) = error {
-                return Err(err.clone());
-            }
+            pending.resolve(&scope, &columns)?;
         }
         Ok(Expr::Probe(Box::new(probe.bound(&scope, &columns)?)))
     }
