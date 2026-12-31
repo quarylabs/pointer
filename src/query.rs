@@ -221,6 +221,8 @@ impl Destination<'_> {
 }
 
 struct SelectProjection<'a> {
+    positional_prefix: Option<usize>,
+    projection_demand: Option<usize>,
     catalog: &'a Catalog,
     sort_exprs: &'a mut [Expr],
     mode: Projection<'a>,
@@ -661,6 +663,7 @@ enum Condition {
 #[derive(Clone, Copy, PartialEq)]
 enum Join {
     Cross,
+    Positional,
     Inner,
     Left,
     Right,
@@ -668,6 +671,8 @@ enum Join {
     Semi,
     Anti,
 }
+
+const POSITIONAL_VECTOR_SIZE: usize = 2048;
 
 fn copy_scan(rows: &[super::Row]) -> std::result::Result<Vec<super::Row>, TryReserveError> {
     fn copy_text(text: &str) -> std::result::Result<String, TryReserveError> {
@@ -781,6 +786,22 @@ impl Input<'_> {
         if existence {
             self.names.truncate(left_names);
             self.columns.truncate(left_width);
+        }
+        if kind == Join::Positional {
+            let len = self.rows.len().max(right.rows.len());
+            if len > MAX_PRODUCT_ROWS {
+                return Err("join result limit".into());
+            }
+            let rows = self.rows.to_mut();
+            rows.resize_with(len, || vec![Value::Null; left_width]);
+            for (i, row) in rows.iter_mut().enumerate() {
+                if let Some(values) = right.rows.get(i) {
+                    row.extend_from_slice(values);
+                } else {
+                    row.resize(left_width + right_width, Value::Null);
+                }
+            }
+            return Ok(());
         }
         if self.rows.len().saturating_mul(right.rows.len()) > MAX_PRODUCT_ROWS {
             return Err("cross product limit".into());
@@ -1678,7 +1699,7 @@ impl Parser {
         Ok(Term::Values(rows))
     }
     fn join_condition(&mut self, kind: Join) -> Result<Condition> {
-        Ok(if kind == Join::Cross {
+        Ok(if matches!(kind, Join::Cross | Join::Positional) {
             Condition::Cross
         } else if self.keyword("using") {
             self.expect(Token::LParen)?;
@@ -1706,6 +1727,7 @@ impl Parser {
         }
         for (keyword, kind) in [
             ("cross", Join::Cross),
+            ("positional", Join::Positional),
             ("inner", Join::Inner),
             ("left", Join::Left),
             ("right", Join::Right),
@@ -2221,10 +2243,21 @@ impl Catalog {
 
     fn scoped_query(
         &self,
+        q: Query,
+        catalog: &Catalog,
+        destination: Destination<'_>,
+        outer_aliases: Option<&mut Vec<Vec<String>>>,
+    ) -> Result<Table> {
+        self.query_with_demand(q, catalog, destination, outer_aliases, None)
+    }
+
+    fn query_with_demand(
+        &self,
         mut q: Query,
         catalog: &Catalog,
         destination: Destination<'_>,
         outer_aliases: Option<&mut Vec<Vec<String>>>,
+        positional_demand: Option<usize>,
     ) -> Result<Table> {
         if !self.schema_only && q.membership && q.guaranteed_empty() {
             let mut scope = self.clone();
@@ -2232,11 +2265,12 @@ impl Catalog {
             return scope.scoped_query(q, catalog, destination, outer_aliases);
         }
         if !q.ctes.is_empty() {
-            return self.with_scope(&mut q, catalog)?.scoped_query(
+            return self.with_scope(&mut q, catalog)?.query_with_demand(
                 q,
                 catalog,
                 destination,
                 outer_aliases,
+                positional_demand,
             );
         }
         let inserting = matches!(destination, Destination::Insert);
@@ -2441,6 +2475,27 @@ impl Catalog {
                     group,
                     qualify,
                 } => {
+                    // Only a streaming SELECT can transfer demand to its inputs.
+                    let streaming = !union
+                        && !distinct
+                        && q.order.is_empty()
+                        && group.is_none()
+                        && qualify.is_none()
+                        && !items
+                            .iter()
+                            .any(|item| matches!(item, Item::Aggregate(..) | Item::Window(..)));
+                    let demand = positional_demand.map(|n| {
+                        let n = n.min(limit.unwrap_or(usize::MAX));
+                        if n == 0 { 0 } else { offset.saturating_add(n) }
+                    });
+                    let positional = streaming
+                        && filter.is_none()
+                        && sources.len() == 1
+                        && !sources[0].joins.is_empty()
+                        && sources[0]
+                            .joins
+                            .iter()
+                            .all(|(kind, _, _)| *kind == Join::Positional);
                     let projection = if let Some(keys) = &required
                         && (!distinct || !q.sort_exprs.is_empty())
                     {
@@ -2463,6 +2518,8 @@ impl Catalog {
                         SelectProjection {
                             catalog,
                             mode: projection,
+                            positional_prefix: if positional { demand.or(prefix) } else { None },
+                            projection_demand: if streaming { demand } else { None },
                             sort_exprs: &mut q.sort_exprs,
                             deferred: deferred.remove(&index).unwrap_or_default(),
                         },
@@ -2581,6 +2638,7 @@ impl Catalog {
         filter: &mut Option<Expr>,
         destination: Destination<'_>,
         deferred: Vec<membership::Input>,
+        demand: Option<usize>,
     ) -> Result<Input<'_>> {
         let qualifier = source.qualifier().map(str::to_owned);
         let table = match source.relation {
@@ -2590,7 +2648,9 @@ impl Catalog {
                 .ok_or_else(|| format!("unknown table {n}"))?
                 .scan_table(self.schema_only)?,
             Relation::Derived(q) => {
-                let mut table = self.scoped_query(q, catalog, destination, None)?;
+                let child_demand = demand.filter(|_| filter.is_none());
+                let mut table =
+                    self.query_with_demand(q, catalog, destination, None, child_demand)?;
                 table.promote_wide_doubles()?;
                 Cow::Owned(table)
             }
@@ -2648,6 +2708,7 @@ impl Catalog {
                 let mut rows = Cow::Borrowed(data);
                 if let Some((slot, key)) = filter.as_ref().and_then(Expr::integer_equality)
                     && table.types[slot].integer()
+                    && demand.is_none()
                 {
                     // A fully matching column can still use borrowed reductions.
                     if data
@@ -2674,15 +2735,69 @@ impl Catalog {
             rows,
         })
     }
+    fn scan_positional_prefix(
+        &self,
+        catalog: &Catalog,
+        source: FromItem,
+        prefix: usize,
+        projecting: bool,
+    ) -> Result<Input<'_>> {
+        // The widest available input vector determines the output chunk.
+        // Inspect direct scans first: a filtered projection may need to refill
+        // to match them even when LIMIT falls inside that chunk.
+        let mut sources: Vec<_> = std::iter::once(source.first)
+            .chain(source.joins.into_iter().map(|(_, right, _)| right))
+            .enumerate()
+            .collect();
+        sources.sort_by_key(|(_, s)| matches!(s.relation, Relation::Derived(_)));
+        let vector_end = prefix.saturating_add(POSITIONAL_VECTOR_SIZE - 1) / POSITIONAL_VECTOR_SIZE
+            * POSITIONAL_VECTOR_SIZE;
+        // A nested projection must evaluate the complete final vector before clipping.
+        let keep = if projecting { vector_end } else { prefix };
+        let mut demand = prefix;
+        let mut inputs = Vec::with_capacity(sources.len());
+        for (index, source) in sources {
+            let derived = matches!(source.relation, Relation::Derived(_));
+            let mut input = self.scan(
+                catalog,
+                source,
+                &mut None,
+                Destination::Read,
+                vec![],
+                Some(demand),
+            )?;
+            if !derived {
+                demand = demand.max(input.rows.len().min(vector_end));
+            }
+            match &mut input.rows {
+                Cow::Borrowed(rows) => *rows = &rows[..keep.min(rows.len())],
+                Cow::Owned(rows) => rows.truncate(keep),
+            }
+            inputs.push((index, input));
+        }
+        inputs.sort_unstable_by_key(|(index, _)| *index);
+        let mut inputs = inputs.into_iter().map(|(_, input)| input);
+        let mut chain = inputs.next().unwrap();
+        for right in inputs {
+            chain.join(Join::Positional, right, Condition::Cross)?;
+        }
+        Ok(chain)
+    }
     fn scan_sources(&self, sources: Vec<FromItem>, catalog: &Catalog) -> Result<Input<'_>> {
         let mut input: Option<Input<'_>> = None;
         for source in sources {
-            let mut chain =
-                self.scan(catalog, source.first, &mut None, Destination::Read, vec![])?;
+            let mut chain = self.scan(
+                catalog,
+                source.first,
+                &mut None,
+                Destination::Read,
+                vec![],
+                None,
+            )?;
             for (kind, right, condition) in source.joins {
                 chain.join(
                     kind,
-                    self.scan(catalog, right, &mut None, Destination::Read, vec![])?,
+                    self.scan(catalog, right, &mut None, Destination::Read, vec![], None)?,
                     condition,
                 )?;
             }
@@ -2708,6 +2823,8 @@ impl Catalog {
         SelectProjection {
             catalog,
             mode: projection,
+            positional_prefix,
+            projection_demand,
             sort_exprs,
             deferred,
         }: SelectProjection,
@@ -2762,9 +2879,25 @@ impl Catalog {
             } else {
                 Destination::Read
             };
-            self.scan(catalog, source, &mut filter, destination, deferred)?
+            self.scan(
+                catalog,
+                source,
+                &mut filter,
+                destination,
+                deferred,
+                projection_demand,
+            )?
         } else {
-            let input = self.scan_sources(sources, catalog)?;
+            let input = if let Some(prefix) = positional_prefix {
+                self.scan_positional_prefix(
+                    catalog,
+                    sources.pop().unwrap(),
+                    prefix,
+                    projection_demand.is_some(),
+                )?
+            } else {
+                self.scan_sources(sources, catalog)?
+            };
             self.bind_filter(catalog, &mut filter, deferred, &input.names, &input.columns)?;
             input
         };
@@ -3087,6 +3220,24 @@ impl Catalog {
             if let Some(q) = qualify {
                 q.filter(&selected, &mut out.rows, &exprs, &ranks, project)?;
                 check_union_size(prior_rows, out.rows.len())?;
+            }
+            return Ok(Table { types, data: out });
+        }
+        if let Some(n) = projection_demand {
+            // DuckDB projects whole input vectors. A filter can leave fewer
+            // than a vector of output, so count survivors, not source rows.
+            for chunk in rows.chunks(POSITIONAL_VECTOR_SIZE) {
+                if out.rows.len() >= n {
+                    break;
+                }
+                for row in chunk {
+                    if let Some(x) = &filter
+                        && !x.matches_filter(row, true)?
+                    {
+                        continue;
+                    }
+                    out.rows.push(project(row)?);
+                }
             }
             return Ok(Table { types, data: out });
         }
