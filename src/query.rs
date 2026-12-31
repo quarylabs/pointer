@@ -3142,6 +3142,12 @@ impl Catalog {
             Cow::Owned(rows) => rows.into_iter().try_for_each(|row| visit(&row))?,
         }
         for (i, agg, _) in aggregates {
+            if let AggregateKind::Reduce(Reduction::StddevSamp(samples)) = &agg.kind {
+                for (row, sample) in out.rows.iter_mut().zip(samples) {
+                    row[i] = sample.stddev();
+                }
+                continue;
+            }
             if let AggregateKind::Reduce(Reduction::WeightedAvg { totals, .. }) = &agg.kind {
                 // Built-in macros always use floating division, even under integer_division.
                 for (row, total) in out.rows.iter_mut().zip(totals) {
