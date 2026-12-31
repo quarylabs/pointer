@@ -2020,7 +2020,11 @@ impl Catalog {
                         SortColumn::All => true,
                         SortColumn::Position(n) => *n == index + 1 || (shifted && *n > index),
                         SortColumn::Name(name) => alias.map_or_else(
-                            || shifted || *name == format!("expr{index}"),
+                            || {
+                                name.strip_prefix("expr")
+                                    .and_then(|suffix| suffix.parse::<usize>().ok())
+                                    .is_some_and(|slot| slot == index || (shifted && slot > index))
+                            },
                             |a| a.eq_ignore_ascii_case(name),
                         ),
                     });

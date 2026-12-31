@@ -252,3 +252,23 @@ fn typeof_does_not_reserve_a_random_stream_or_make_an_alias_volatile() {
     assert_eq!(results[3].rows, [vec![Text("DOUBLE".into())]]);
     assert_eq!(results[1].rows, results[4].rows);
 }
+
+#[test]
+fn hidden_order_after_star_does_not_materialize_unrelated_subqueries() {
+    let mut db = Session::default();
+    let out = db
+        .execute_one(
+            "select exists(select a.*, (select 1 union all select 2)
+         from range(1) a(i), range(1) b(j) order by j)",
+        )
+        .unwrap();
+    assert_eq!(out.rows, [vec![Bool(true)]]);
+    assert!(
+        db.execute_one(
+            "select exists(select a.*, (select 1 union all select 2)
+         from (values (1,2)) a(i,j) order by expr2)"
+        )
+        .unwrap_err()
+        .contains("More than one row")
+    );
+}
