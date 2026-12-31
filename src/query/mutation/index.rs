@@ -1,5 +1,6 @@
+mod art;
 use super::{Catalog, Expr, Parser, Result, StoredTable, Value};
-use crate::query::{GroupKey, Statement};
+use crate::query::{GroupKey, IndexMethod, Statement};
 use crate::{Token, Type};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -7,9 +8,102 @@ use std::sync::Arc;
 #[derive(Clone)]
 pub(super) struct Index {
     pub(super) slot: usize,
-    names: HashSet<String>,
+    names: HashMap<String, IndexMethod>,
     // Stable IDs in scan order, not offsets into the compacted row buffer.
-    postings: Arc<HashMap<GroupKey, Vec<u64>>>,
+    postings: Arc<Postings>,
+}
+
+#[derive(Clone)]
+enum Postings {
+    Hash(HashMap<GroupKey, Vec<u64>>),
+    Art(art::Art),
+}
+
+// Reuse grouping's numeric normalization, including casts, NaNs and signed zero.
+// Tag keys because mixed columns may contain both text and numbers.
+fn bytes(key: &GroupKey) -> Vec<u8> {
+    let mut out = Vec::new();
+    match key {
+        GroupKey::Null => (),
+        GroupKey::Bool(b) => out.extend([0, u8::from(*b)]),
+        GroupKey::Number(n) => {
+            out.push(1);
+            out.extend(n.to_be_bytes());
+        }
+        GroupKey::Integer(n) => {
+            out.push(3);
+            out.extend(n);
+        }
+        GroupKey::TextList(items) => {
+            out.push(4);
+            for item in items {
+                if let Some(s) = item {
+                    out.extend(s.len().to_be_bytes());
+                    out.extend(s.as_bytes());
+                } else {
+                    out.extend(usize::MAX.to_be_bytes());
+                }
+            }
+        }
+        GroupKey::Text(s) => {
+            out.push(2);
+            out.extend(s.as_bytes());
+        }
+    }
+    out
+}
+
+impl Postings {
+    fn try_insert(
+        &mut self,
+        key: GroupKey,
+        id: u64,
+    ) -> std::result::Result<(), std::collections::TryReserveError> {
+        match self {
+            Self::Hash(map) => {
+                if map.len() == map.capacity() && !map.contains_key(&key) {
+                    map.try_reserve(1)?;
+                }
+                let list = map.entry(key).or_default();
+                list.try_reserve(1)?;
+                list.push(id);
+                Ok(())
+            }
+            Self::Art(tree) => tree.insert(&bytes(&key), id),
+        }
+    }
+
+    fn get(&self, key: &GroupKey) -> Option<&[u64]> {
+        match self {
+            Self::Hash(map) => map.get(key).map(Vec::as_slice),
+            Self::Art(tree) => tree.get(&bytes(key)),
+        }
+    }
+}
+
+#[cfg(test)]
+impl std::ops::Index<&GroupKey> for Postings {
+    type Output = [u64];
+
+    fn index(&self, key: &GroupKey) -> &Self::Output {
+        self.get(key).expect("missing index key")
+    }
+}
+
+impl Postings {
+    fn empty(method: &IndexMethod) -> Self {
+        match method {
+            IndexMethod::Default => Self::Hash(HashMap::new()),
+            IndexMethod::Art(_) => Self::Art(art::Art::default()),
+        }
+    }
+
+    fn supports(&self, method: &IndexMethod) -> bool {
+        matches!(
+            (self, method),
+            (Self::Hash(_), IndexMethod::Default) | (Self::Art(_), IndexMethod::Art(_))
+        )
+    }
 }
 
 impl Index {
@@ -30,7 +124,9 @@ impl Index {
         }
         let postings = Arc::make_mut(&mut self.postings);
         for (key, id) in Self::entries(self.slot, rows, ids) {
-            postings.entry(key).or_default().push(id);
+            postings
+                .try_insert(key, id)
+                .expect("not enough memory for index");
         }
     }
 }
@@ -49,10 +145,21 @@ impl Parser {
         let name = self.ident()?;
         self.require("on")?;
         let table = self.ident()?;
+        let method = if self.keyword("using") {
+            let method = self.declared_name()?;
+            if !method.eq_ignore_ascii_case("art") {
+                return Err(format!("unsupported index method {method}"));
+            }
+            IndexMethod::Art(method)
+        } else {
+            IndexMethod::Default
+        };
         self.expect(Token::LParen)?;
         let column = self.ident()?;
         self.expect(Token::RParen)?;
-        Ok(Statement::CreateIndex(name, table, column, optional))
+        Ok(Statement::CreateIndex(
+            name, table, column, optional, method,
+        ))
     }
 }
 
@@ -63,6 +170,7 @@ impl Catalog {
         table: String,
         column: String,
         optional: bool,
+        method: IndexMethod,
     ) -> Result<()> {
         let stored = self
             .tables
@@ -73,7 +181,7 @@ impl Catalog {
         if self
             .tables
             .values()
-            .any(|t| t.indexes.iter().any(|i| i.names.contains(&name)))
+            .any(|t| t.indexes.iter().any(|i| i.names.contains_key(&name)))
         {
             return if optional {
                 Ok(())
@@ -88,25 +196,23 @@ impl Catalog {
         }
         let stored = Arc::make_mut(self.tables.get_mut(&table).unwrap());
         stored.expand(0)?;
-        if let Some(index) = stored.indexes.iter_mut().find(|i| i.slot == slot) {
-            index.names.insert(name);
+        if let Some(index) = stored
+            .indexes
+            .iter_mut()
+            .find(|i| i.slot == slot && i.postings.supports(&method))
+        {
+            index.names.insert(name, method);
         } else {
-            let mut postings = HashMap::<GroupKey, Vec<u64>>::new();
+            let mut postings = Postings::empty(&method);
             let ids = stored.versions().iter().map(|v| v.0);
             for (key, id) in Index::entries(slot, &stored.table.data.rows, ids) {
-                if postings.len() == postings.capacity() && !postings.contains_key(&key) {
-                    postings
-                        .try_reserve(1)
-                        .map_err(|_| "not enough memory for index")?;
-                }
-                let list = postings.entry(key).or_default();
-                list.try_reserve(1)
+                postings
+                    .try_insert(key, id)
                     .map_err(|_| "not enough memory for index")?;
-                list.push(id);
             }
             stored.indexes.push(Index {
                 slot,
-                names: HashSet::from([name]),
+                names: HashMap::from([(name, method)]),
                 postings: Arc::new(postings),
             });
         }
@@ -118,7 +224,7 @@ impl Catalog {
         if let Some(table) = self
             .tables
             .values_mut()
-            .find(|t| t.indexes.iter().any(|i| i.names.contains(&name)))
+            .find(|t| t.indexes.iter().any(|i| i.names.contains_key(&name)))
         {
             let stored = Arc::make_mut(table);
             stored.indexes.retain_mut(|i| {
@@ -139,7 +245,7 @@ impl Catalog {
             .tables
             .values()
             .flat_map(|t| &t.indexes)
-            .flat_map(|i| &i.names)
+            .flat_map(|i| i.names.keys())
         {
             if !seen.insert(name) {
                 return Err("transaction conflict: duplicate index name".into());
@@ -159,7 +265,7 @@ fn constant(expr: &Expr) -> bool {
 }
 
 impl StoredTable {
-    pub(in crate::query) fn index_definitions(&self) -> Vec<(String, String)> {
+    pub(in crate::query) fn index_definitions(&self) -> Vec<(String, String, IndexMethod)> {
         self.indexes
             .iter()
             .flat_map(|index| {
@@ -167,14 +273,16 @@ impl StoredTable {
                 index
                     .names
                     .iter()
-                    .map(move |name| (name.clone(), column.clone()))
+                    .map(move |(name, method)| (name.clone(), column.clone(), method.clone()))
             })
             .collect()
     }
 
     pub(super) fn rebuild_indexes(&mut self) {
         for index in &mut self.indexes {
-            index.postings = Default::default();
+            index.postings = Arc::new(Postings::empty(
+                index.names.values().next().expect("named index"),
+            ));
             index.extend(
                 &self.table.data.rows,
                 self.versions.get().unwrap().iter().map(|v| v.0),
@@ -283,18 +391,20 @@ mod tests {
 
     #[test]
     fn index_covers_compact_rows_and_later_computed_inserts() {
-        let mut db = Session::default();
-        db.execute(
-            "create table s as select i from range(3) r(i);
+        for method in ["", "using art"] {
+            let mut db = Session::default();
+            db.execute(&format!(
+                "create table s as select i from range(3) r(i);
              create table t(k bigint, v varchar);
              insert into t select i, concat('n', i) from s;
-             create index idx on t(k)",
-        )
-        .unwrap();
-        compare(&mut db, 2, 1);
-        db.execute("insert into t select i, concat('n', i) from s")
+             create index idx on t {method}(k)",
+            ))
             .unwrap();
-        compare(&mut db, 2, 2);
+            compare(&mut db, 2, 1);
+            db.execute("insert into t select i, concat('n', i) from s")
+                .unwrap();
+            compare(&mut db, 2, 2);
+        }
     }
 
     #[test]
@@ -718,5 +828,160 @@ mod tests {
         assert!(a.execute("alter table t drop k").is_err());
         a.execute("drop table t; create index idx on u(k); drop index idx")
             .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod art_tests {
+    use super::*;
+    use crate::Session;
+
+    fn probe(db: &mut Session, predicate: &str, count: usize) {
+        LAST_PROBE.set(None);
+        let rows = db
+            .execute_one(&format!("select * from t where {predicate}"))
+            .unwrap()
+            .rows;
+        assert_eq!(LAST_PROBE.take(), Some(count));
+        assert_eq!(rows.len(), count);
+    }
+
+    #[test]
+    fn sparse_ids_and_transactional_writes() {
+        let mut a = Session::default();
+        a.execute(
+            "create table t(k int, v int);
+            insert into t values (1,0),(1,1),(null,2),(2,3);
+            delete from t where v=0;
+            create index idx on t using Art(k);
+            insert into t values (1,4)",
+        )
+        .unwrap();
+        {
+            let catalog = a.committed.lock().unwrap();
+            let index = &catalog.tables["t"].indexes[0];
+            assert!(matches!(*index.postings, Postings::Art(_)));
+            assert_eq!(index.postings[&key(&Value::Int(1))], [1, 4]);
+        }
+        let mut b = a.connect();
+        a.execute("begin; delete from t where k=1; update t set k=1 where k=2; insert into t values (3,5)").unwrap();
+        probe(&mut a, "k=1", 1);
+        probe(&mut b, "k=1", 2);
+        probe(&mut b, "k=3", 0);
+        a.execute("rollback").unwrap();
+        probe(&mut a, "k=1", 2);
+        probe(&mut a, "k=2", 1);
+        a.execute("begin; update t set k=3 where k=1; insert into t values (3,6)")
+            .unwrap();
+        b.execute("delete from t where k=2; insert into t values (3,7)")
+            .unwrap();
+        a.execute("commit").unwrap();
+        probe(&mut b, "k=1", 0);
+        probe(&mut b, "k=2", 0);
+        probe(&mut b, "k=3", 4);
+        assert!(b.execute("insert into t values (3,8), ('bad',9)").is_err());
+        probe(&mut b, "k=3", 4);
+        assert!(matches!(
+            *b.committed.lock().unwrap().tables["t"].indexes[0].postings,
+            Postings::Art(_)
+        ));
+    }
+
+    #[test]
+    fn explicit_method_and_prefix_keys() {
+        let mut db = Session::default();
+        db.execute(
+            "create table t(s varchar, n double);
+            insert into t values ('',0.0),('abc',-0.0),('ab',null),('abc',1.0),(null,null)",
+        )
+        .unwrap();
+        for ddl in [
+            "create index idx on t using hash(s)",
+            "create index idx on t using btree(s)",
+            "create index idx on t using art(s,n)",
+            "create index idx on t using art(n+1)",
+        ] {
+            assert!(db.execute(ddl).is_err(), "{ddl}");
+        }
+        db.execute(
+            "create index if not exists idx on t using ART(s);
+            create index nums on t using art(n); begin; drop index idx; rollback",
+        )
+        .unwrap();
+        probe(&mut db, "s=''", 1);
+        probe(&mut db, "s='a'", 0);
+        probe(&mut db, "s='ab'", 1);
+        probe(&mut db, "s='abc'", 2);
+        probe(&mut db, "n=cast(0 as double)", 2);
+    }
+
+    #[test]
+    fn shared_art_names_keep_their_own_spelling_across_restart() {
+        let mut db = Session::default().load_temporary().unwrap();
+        db.execute(
+            "create table t(k int); create index x on t using ART(k);
+            create index y on t using art(k); create index z on t using ArT(k);
+            create index h on t(k); insert into t values (1); update t set k=2",
+        )
+        .unwrap();
+        let check = |db: &Session| {
+            let catalog = db.committed.lock().unwrap();
+            let table = &catalog.tables["t"];
+            assert_eq!(table.indexes.len(), 2);
+            let mut definitions = table.index_definitions();
+            definitions.sort_by(|a, b| a.0.cmp(&b.0));
+            assert_eq!(
+                definitions
+                    .into_iter()
+                    .map(|(name, _, method)| (name, method))
+                    .collect::<Vec<_>>(),
+                [
+                    ("h".into(), IndexMethod::Default),
+                    ("x".into(), IndexMethod::Art("ART".into())),
+                    ("y".into(), IndexMethod::Art("art".into())),
+                    ("z".into(), IndexMethod::Art("ArT".into())),
+                ]
+            );
+        };
+        check(&db);
+        check(&db.restart().unwrap());
+    }
+
+    #[test]
+    fn restart_preserves_art_and_exact_wide_keys() {
+        let mut db = Session::default().load_temporary().unwrap();
+        db.execute(
+            "create table t(k bigint); insert into t values (9007199254740992),(9007199254740993);
+             create index a on t using art(k); create index h on t(k)",
+        )
+        .unwrap();
+        let mut db = db.restart().unwrap();
+        db.execute("drop index h").unwrap();
+        assert!(matches!(
+            *db.committed.lock().unwrap().tables["t"].indexes[0].postings,
+            Postings::Art(_)
+        ));
+        probe(&mut db, "k=9007199254740993", 1);
+    }
+
+    #[test]
+    fn share_only_same_method_postings() {
+        let mut db = Session::default();
+        db.execute(
+            "create table t(k int); create index h on t(k);
+             create index a on t using art(k); create index b on t using art(k);
+             insert into t values (1),(2); update t set k=1 where k=2",
+        )
+        .unwrap();
+        {
+            let catalog = db.committed.lock().unwrap();
+            let indexes = &catalog.tables["t"].indexes;
+            assert_eq!(indexes.len(), 2);
+            assert!(matches!(*indexes[0].postings, Postings::Hash(_)));
+            assert!(matches!(*indexes[1].postings, Postings::Art(_)));
+            assert_eq!(indexes[1].names.len(), 2);
+        }
+        db.execute("drop index h; drop index a").unwrap();
+        probe(&mut db, "k=1", 2);
     }
 }

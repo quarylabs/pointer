@@ -81,7 +81,9 @@ result is evaluated. Numeric results widen to a common type. WHERE and WHEN
 accept numeric predicates (zero is false); JOIN ON requires booleans.
 
 `CREATE INDEX [IF NOT EXISTS] name ON table_name(column_name)` builds a
-nonunique in-memory hash index. Names on the same column share postings.
+nonunique in-memory hash index. Use `ON table_name USING ART(column_name)`
+for a path-compressed adaptive radix tree instead. Other explicit methods
+are rejected. Names on the same column and method share postings.
 Single-table equality filters against constant expressions can use it in
 SELECT, UPDATE and DELETE. SELECT can also probe the leftmost equality in
 an AND filter, then recheck the whole predicate. Other predicates scan. Duplicate keys retain row order, NULLs are omitted
