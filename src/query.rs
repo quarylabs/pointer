@@ -2058,7 +2058,7 @@ impl Catalog {
             && let Some(n @ 0..=MAX_PRODUCT_ROWS) = limit
             && let Some(Relation::Table(name)) = Query::direct_scan(&mut q.terms)
             && let Some(stored) = self.tables.get(name)
-            && stored.batch.is_some()
+            && (stored.batch.is_some() || stored.len() > MAX_PRODUCT_ROWS)
         {
             return stored.page(offset, n);
         }
