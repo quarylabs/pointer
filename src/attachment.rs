@@ -77,6 +77,7 @@ impl Session {
                 }
                 let catalog = Catalog {
                     attached_name: Some(name),
+                    csv: root.csv.clone(),
                     threads: root.threads.clone(),
                     ..Default::default()
                 };
