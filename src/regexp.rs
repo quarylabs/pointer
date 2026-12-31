@@ -91,6 +91,8 @@ impl Parser {
             if needs_division_mode(&args[2])? {
                 group = None;
             } else {
+                // Apply integer literal narrowing before TRY evaluates a constant index.
+                args[2].bind(&[], &[])?;
                 group = capture_index(&args[2])?;
             }
         }
