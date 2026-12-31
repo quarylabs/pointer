@@ -9,6 +9,7 @@ fn single_quoted_relation_and_column_aliases() {
         "select t.k from integers as 't'('k')",
         "select t.k from integers t('k')",
         "select t.i from integers as 'T'",
+        "with t('k') as (select 1) select t.k from t",
         r#"select "a'b".k from (values (0, 1)) as 'A''B'(j, 'K')"#,
     ] {
         assert_eq!(db.execute_one(sql).unwrap().rows, [vec![Int(1)]], "{sql}");
