@@ -6,7 +6,7 @@ use std::{collections::HashSet, sync::Arc};
 
 #[derive(Clone)]
 pub(super) struct Cte {
-    name: String,
+    pub(super) name: String,
     columns: Vec<String>,
     query: Query,
     recursive: bool,

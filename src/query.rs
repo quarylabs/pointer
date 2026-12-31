@@ -1982,11 +1982,7 @@ impl Catalog {
                 return self.mutate(name, change);
             }
             Statement::Insert(name, columns, mut q, alias, conflict, returning) => {
-                if q.ctes.is_empty()
-                    && columns.is_none()
-                    && conflict.is_none()
-                    && returning.is_empty()
-                {
+                if columns.is_none() && conflict.is_none() && returning.is_empty() {
                     if !self.schema_only
                         && q.inputs.is_empty()
                         && q.order.is_empty()
@@ -1994,6 +1990,7 @@ impl Catalog {
                         && q.offset.is_none()
                         && let Some(Relation::Table(source)) = Query::direct_scan(&mut q.terms)
                         && *source == name
+                        && !q.ctes.iter().any(|cte| cte.name == name)
                         && let Some(table) = self.tables.get_mut(&name)
                         && table.can_copy_rows()?
                     {
@@ -2004,7 +2001,9 @@ impl Catalog {
                             rows: vec![vec![Value::BigInt(count as i64)]],
                         });
                     }
-                    if let Some(output) = self.compact_insert(&name, &q)? {
+                    if q.ctes.is_empty()
+                        && let Some(output) = self.compact_insert(&name, &q)?
+                    {
                         return Ok(output);
                     }
                 }

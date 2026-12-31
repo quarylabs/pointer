@@ -1,6 +1,24 @@
 use pointer::{Session, Value::*};
 
 #[test]
+fn only_a_shadowing_cte_prevents_self_copy() {
+    let mut db = Session::default();
+    db.execute("create table t as select 1 i; insert into t with t as (select 42) select * from t")
+        .unwrap();
+    for _ in 0..19 {
+        db.execute_one("insert into t select * from t").unwrap();
+    }
+    db.execute_one("insert into t with unused as (select 9) select * from t")
+        .unwrap();
+    assert_eq!(
+        db.execute_one("select count(*), max(i) from t")
+            .unwrap()
+            .rows,
+        [vec![BigInt(2_097_152), Int(42)]]
+    );
+}
+
+#[test]
 fn self_copy_uses_statement_snapshot_and_real_rows() {
     let mut a = Session::default();
     a.execute("create table t(i int, s varchar default 'd'); insert into t values (1,'λ'),(2,null); begin").unwrap();
