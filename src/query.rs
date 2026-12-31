@@ -666,7 +666,39 @@ impl Input<'_> {
         }
     }
 
-    fn join(&mut self, kind: Join, mut right: Input<'_>, condition: Condition) -> Result<()> {
+    // JOIN expressions see the local chain first. Keep the original bindings
+    // intact for SELECT, where comma sources and chain columns are peers.
+    fn join_names(&self, outer: usize) -> Cow<'_, [super::Binding]> {
+        if outer == 0 {
+            return Cow::Borrowed(&self.names);
+        }
+        let mut names = self.names.clone();
+        let (prefix, local) = names.split_at_mut(outer);
+        for b in prefix {
+            if local
+                .iter()
+                .any(|l| l.name == b.name && l.visible.is_some())
+            {
+                b.visible = None;
+            }
+            if local.iter().any(|l| l.name == b.name && l.table == b.table) {
+                b.table = None;
+            }
+        }
+        Cow::Owned(names)
+    }
+
+    fn join(
+        &mut self,
+        outer: usize,
+        kind: Join,
+        mut right: Input<'_>,
+        condition: Condition,
+        lateral: Option<(RangeKind, Vec<Expr>)>,
+    ) -> Result<()> {
+        if outer > 0 && matches!(kind, Join::Right | Join::Full) {
+            return Err("unsupported outer join after correlated source".into());
+        }
         let left_width = self.columns.len();
         let right_width = right.columns.len();
         let left_names = self.names.len();
@@ -679,7 +711,8 @@ impl Input<'_> {
             Condition::On(expr) => predicates.push(expr),
             Condition::Using(keys) => {
                 for key in keys {
-                    let (li, l) = super::Binding::using_key(&self.names, &key)?;
+                    let (li, l) = super::Binding::using_key(&self.names[outer..], &key)?;
+                    let li = li + outer;
                     let (ri, r) = super::Binding::using_key(&right.names, &key)?;
                     let r = left_width + r;
                     predicates.push(Expr::Binary(
@@ -705,7 +738,7 @@ impl Input<'_> {
         self.names
             .extend(right.names.into_iter().map(|b| b.offset(left_width)));
         for expr in &mut predicates {
-            expr.bind(&self.names, &self.columns)?;
+            expr.bind(&self.join_names(outer), &self.columns)?;
         }
         if existence {
             self.names.truncate(left_names);
@@ -715,11 +748,22 @@ impl Input<'_> {
             return Err("cross product limit".into());
         }
         let mut rows = vec![];
+        let mut remaining = MAX_PRODUCT_ROWS;
         let mut matched_right = vec![false; right.rows.len()];
         for mut left in std::mem::take(&mut self.rows).into_owned() {
             let mut matched = false;
-            for (i, r) in right.rows.iter().enumerate() {
-                left.extend_from_slice(r);
+            let series = lateral
+                .as_ref()
+                .map(|(kind, args)| range_bounds(*kind, args.iter().map(|arg| arg.eval(&left))))
+                .transpose()?;
+            let count = series.as_ref().map_or(right.rows.len(), |s| s.len);
+            remaining = remaining.checked_sub(count).ok_or("cross product limit")?;
+            for i in 0..count {
+                if let Some(series) = &series {
+                    left.push(series.value(i));
+                } else {
+                    left.extend_from_slice(&right.rows[i]);
+                }
                 let mut hit = true;
                 for expr in &predicates {
                     if !expr.matches_filter(&left, false)? {
@@ -736,7 +780,9 @@ impl Input<'_> {
                     if existence {
                         break;
                     }
-                    matched_right[i] = true;
+                    if matches!(kind, Join::Right | Join::Full) {
+                        matched_right[i] = true;
+                    }
                 }
             }
             if existence && matched == (kind == Join::Semi) {
@@ -783,7 +829,53 @@ struct Source {
     alias: Option<String>,
     columns: Vec<String>,
 }
+impl Expr {
+    fn uses_only_local_columns(&self, names: &[super::Binding]) -> bool {
+        self.all_nodes(&|node| match node {
+            Self::Column(table, name) => names
+                .iter()
+                .any(|b| b.name == *name && b.resolve(table).is_some()),
+            Self::Slot(_) => false,
+            _ => true,
+        })
+    }
+}
+
 impl Source {
+    fn lateral_range(&self) -> bool {
+        self.range_needs_outer(&[])
+    }
+
+    fn range_needs_outer(&self, local: &[super::Binding]) -> bool {
+        matches!(&self.relation, Relation::Range(_, args, _) if args.iter().any(|arg| !arg.uses_only_local_columns(local)))
+    }
+
+    fn range_binding(&self) -> super::Binding {
+        let Relation::Range(kind, ..) = &self.relation else {
+            unreachable!()
+        };
+        let name = self
+            .columns
+            .first()
+            .cloned()
+            .unwrap_or_else(|| kind.name().into());
+        super::Binding::new(self.qualifier().map(str::to_owned), name, 0)
+    }
+
+    fn needs_prefix(&self, local: &[super::Binding], condition: &Condition) -> bool {
+        if self.range_needs_outer(local) {
+            return true;
+        }
+        if let Condition::On(expr) = condition
+            && matches!(self.relation, Relation::Range(..))
+        {
+            let mut names = local.to_vec();
+            names.push(self.range_binding());
+            return !expr.uses_only_local_columns(&names);
+        }
+        false
+    }
+
     fn rejects_all(&self, filter: Option<&Expr>) -> bool {
         let Relation::Derived(query) = &self.relation else {
             return false;
@@ -909,11 +1001,62 @@ fn range(
     threads: &super::threads::Threads,
     append_spare: Option<usize>,
 ) -> Result<Table> {
+    // Evaluate each bound before binding the next: setseed can affect later streams.
+    let series = range_bounds(
+        kind,
+        args.into_iter().map(|mut arg| {
+            arg.bind(&[], &[])?;
+            arg.eval(&[])
+        }),
+    )?;
+    let len = series.len;
+    let mut rows = Vec::new();
+    rows.try_reserve_exact(len)
+        .map_err(|_| "not enough memory for range")?;
+    // Only a direct append must fit both the value allocations and the
+    // destination growth. Reads and empty tables reuse the range buffer.
+    if let Some(spare) = append_spare
+        && len * size_of::<crate::Row>() > crate::threads::PARALLEL_ROW_BYTES
+    {
+        let payload = len * (size_of::<Value>() + align_of::<Value>());
+        let growth = len.saturating_sub(spare) * size_of::<crate::Row>();
+        Vec::<u8>::new()
+            .try_reserve_exact(payload + growth)
+            .map_err(|_| "not enough memory for range")?;
+    }
+    rows.resize_with(len, Vec::new);
+    threads.for_rows(&mut rows, |offset, chunk| {
+        // Construct the diagnostic while memory is still available.
+        let error = "not enough memory for range".into();
+        for (i, row) in chunk.iter_mut().enumerate() {
+            if row.try_reserve_exact(1).is_err() {
+                return Err(error);
+            }
+            row.push(series.value(offset + i));
+        }
+        Ok(())
+    })?;
+    Ok(Table::range(kind, rows))
+}
+
+#[derive(Default)]
+struct Series {
+    start: i128,
+    step: i128,
+    len: usize,
+}
+
+impl Series {
+    fn value(&self, index: usize) -> Value {
+        Value::BigInt((self.start + index as i128 * self.step) as i64)
+    }
+}
+
+fn range_bounds(kind: RangeKind, args: impl Iterator<Item = Result<Value>>) -> Result<Series> {
     let mut bounds = vec![];
     let mut empty = false;
-    for mut arg in args {
-        arg.bind(&[], &[])?;
-        match arg.eval(&[])? {
+    for arg in args {
+        match arg? {
             Value::TinyInt(n) => bounds.push(i128::from(n)),
             Value::SmallInt(n) => bounds.push(i128::from(n)),
             Value::Int(n) => bounds.push(i128::from(n)),
@@ -923,7 +1066,7 @@ fn range(
         }
     }
     if empty {
-        return Ok(Table::range(kind, vec![]));
+        return Ok(Series::default());
     }
     let (start, end, step) = match *bounds.as_slice() {
         [end] => (0, end, 1),
@@ -944,33 +1087,11 @@ fn range(
     if len > MAX_PRODUCT_ROWS as i128 {
         return Err("range limit".into());
     }
-    let mut rows = Vec::new();
-    rows.try_reserve_exact(len as usize)
-        .map_err(|_| "not enough memory for range")?;
-    // Only a direct append must fit both the value allocations and the
-    // destination growth. Reads and empty tables reuse the range buffer.
-    if let Some(spare) = append_spare
-        && len as usize * size_of::<crate::Row>() > crate::threads::PARALLEL_ROW_BYTES
-    {
-        let payload = len as usize * (size_of::<Value>() + align_of::<Value>());
-        let growth = (len as usize).saturating_sub(spare) * size_of::<crate::Row>();
-        Vec::<u8>::new()
-            .try_reserve_exact(payload + growth)
-            .map_err(|_| "not enough memory for range")?;
-    }
-    rows.resize_with(len as usize, Vec::new);
-    threads.for_rows(&mut rows, |offset, chunk| {
-        // Construct the diagnostic while memory is still available.
-        let error = "not enough memory for range".into();
-        for (i, row) in chunk.iter_mut().enumerate() {
-            if row.try_reserve_exact(1).is_err() {
-                return Err(error);
-            }
-            row.push(Value::BigInt((start + (offset + i) as i128 * step) as i64));
-        }
-        Ok(())
-    })?;
-    Ok(Table::range(kind, rows))
+    Ok(Series {
+        start,
+        step,
+        len: len as usize,
+    })
 }
 
 impl Table {
@@ -1581,6 +1702,11 @@ impl Parser {
         Ok(sources)
     }
     fn source(&mut self, depth: u8) -> Result<Source> {
+        if (self.at_keyword(1, "range") || self.at_keyword(1, "generate_series"))
+            && matches!(self.tokens.as_slice().get(2), Some(Token::LParen))
+        {
+            self.keyword("lateral");
+        }
         let relation = if self.eat(Token::LParen) {
             let q = self.query(depth + 1)?;
             self.expect(Token::RParen)?;
@@ -1612,11 +1738,14 @@ impl Parser {
             Relation::Table(self.ident()?)
         };
         let alias = self.table_alias()?;
-        let columns = if alias.is_some() {
+        let mut columns = if alias.is_some() {
             self.column_aliases()?
         } else {
             vec![]
         };
+        if matches!(relation, Relation::Range(..)) {
+            columns.truncate(1);
+        }
         Ok(Source {
             relation,
             alias,
@@ -2472,20 +2601,82 @@ impl Catalog {
             rows,
         })
     }
+    fn join_source(
+        &self,
+        catalog: &Catalog,
+        left: &mut Input<'_>,
+        outer: usize,
+        join: Join,
+        source: Source,
+        condition: Condition,
+    ) -> Result<()> {
+        if !source.lateral_range() {
+            return left.join(
+                outer,
+                join,
+                self.scan(catalog, source, &mut None, Destination::Read, vec![])?,
+                condition,
+                None,
+            );
+        }
+        if !matches!(join, Join::Cross | Join::Inner | Join::Left) {
+            return Err("unsupported lateral join type".into());
+        }
+        let binding = source.range_binding();
+        let Relation::Range(kind, mut args, _) = source.relation else {
+            unreachable!()
+        };
+        let names = left.join_names(outer);
+        for arg in &mut args {
+            arg.bind(&names, &left.columns)?;
+            if !matches!(
+                arg.ty(&left.columns),
+                Type::TinyInt | Type::SmallInt | Type::Int | Type::BigInt | Type::Null
+            ) {
+                return Err("expected integer range bound".into());
+            }
+        }
+        let right = Input {
+            names: vec![binding],
+            columns: vec![Type::BigInt],
+            rows: Cow::Owned(vec![]),
+        };
+        left.join(outer, join, right, condition, Some((kind, args)))
+    }
+
     fn scan_sources(&self, sources: Vec<FromItem>, catalog: &Catalog) -> Result<Input<'_>> {
         let mut input: Option<Input<'_>> = None;
         for source in sources {
-            let mut chain =
-                self.scan(catalog, source.first, &mut None, Destination::Read, vec![])?;
-            for (kind, right, condition) in source.joins {
-                chain.join(
-                    kind,
-                    self.scan(catalog, right, &mut None, Destination::Read, vec![])?,
-                    condition,
+            let mut outer = 0;
+            let mut chain = if source.first.lateral_range()
+                && let Some(mut left) = input.take()
+            {
+                outer = left.names.len();
+                self.join_source(
+                    catalog,
+                    &mut left,
+                    0,
+                    Join::Cross,
+                    source.first,
+                    Condition::Cross,
                 )?;
+                left
+            } else {
+                self.scan(catalog, source.first, &mut None, Destination::Read, vec![])?
+            };
+            for (kind, right, condition) in source.joins {
+                // Defer the comma product until the series actually needs it.
+                if let Some(mut left) =
+                    input.take_if(|_| right.needs_prefix(&chain.names, &condition))
+                {
+                    outer = left.names.len();
+                    left.join(0, Join::Cross, chain, Condition::Cross, None)?;
+                    chain = left;
+                }
+                self.join_source(catalog, &mut chain, outer, kind, right, condition)?;
             }
             if let Some(left) = &mut input {
-                left.join(Join::Cross, chain, Condition::Cross)?;
+                left.join(0, Join::Cross, chain, Condition::Cross, None)?;
             } else {
                 input = Some(chain);
             }
