@@ -293,6 +293,10 @@ impl WindowKey {
 }
 
 impl Window {
+    pub(super) fn globally_ordered(&self) -> bool {
+        self.partition_len == 0 && !self.keys.is_empty()
+    }
+
     pub(super) fn apply(
         self,
         rows: &[&Row],

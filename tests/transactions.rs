@@ -353,6 +353,27 @@ fn stale_insert_conflicts_depend_on_whether_the_target_is_opened() {
         (2, "select 1 from range(0) limit 0", true),
         (2, "select 1 from range(1) limit (1-1)", true),
         (2, "select 1 from range(0) limit (1+1)", false),
+        (
+            2,
+            "select row_number() over(order by range) from range(0)",
+            true,
+        ),
+        (2, "select row_number() over() from range(0)", false),
+        (
+            2,
+            "select row_number() over(partition by range order by range) from range(0)",
+            false,
+        ),
+        (
+            2,
+            "select 1 from range(0) qualify row_number() over(order by range)>0",
+            true,
+        ),
+        (
+            2,
+            "select 1 from range(0) qualify row_number() over()>0",
+            false,
+        ),
         (2, "select 1 from range(1) where false", true),
         (2, "select 1 from range(1) where range > 4", false),
         (2, "select 1 where false returning *", false),

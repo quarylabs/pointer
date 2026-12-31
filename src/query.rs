@@ -1831,12 +1831,25 @@ impl Query {
     // or followed by a sort that supplies them.
     fn supports_batch_insert(&self) -> bool {
         if self.order.is_empty()
-            && let [Term::Select { sources, .. }] = self.terms.as_slice()
+            && let [
+                Term::Select {
+                    sources,
+                    items,
+                    qualify,
+                    ..
+                },
+            ] = self.terms.as_slice()
             && let [from] = sources.as_slice()
             && from.joins.is_empty()
             && matches!(from.first.relation, Relation::Range(..))
         {
-            return self.guaranteed_empty();
+            return self.guaranteed_empty()
+                || items
+                    .iter()
+                    .any(|item| matches!(item, Item::Window(w, _) if w.globally_ordered()))
+                || qualify
+                    .as_ref()
+                    .is_some_and(|q| q.windows.iter().any(Window::globally_ordered));
         }
         true
     }
