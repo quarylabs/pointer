@@ -151,11 +151,12 @@ impl Parser {
         if !self.keyword("default") {
             return Ok(None);
         }
+        let variables = self.lookups.variable_count();
         self.in_column_default = true;
         let expr = self.expr(0, 0)?;
         self.in_column_default = false;
         Ok(Some(DefaultExpr {
-            dynamic: !expr.all_nodes(&|e| !matches!(e, Expr::Variable(..) | Expr::Setting(..))),
+            uses_variables: self.lookups.variable_count() != variables,
             expr,
         }))
     }
@@ -216,7 +217,7 @@ impl Parser {
 
 pub(crate) struct DefaultExpr {
     expr: Expr,
-    dynamic: bool,
+    uses_variables: bool,
 }
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -256,13 +257,42 @@ impl ColumnDefault {
 }
 
 pub(super) fn default_value(default: Option<DefaultExpr>, ty: Type) -> Result<ColumnDefault> {
-    let Some(DefaultExpr { mut expr, dynamic }) = default else {
+    let Some(DefaultExpr {
+        mut expr,
+        uses_variables,
+    }) = default
+    else {
         return Ok(ColumnDefault::Absent);
     };
     // Binding can fold away casts needed to replay the default.
     let sql = expr.default_sql()?;
-    if dynamic {
+    if uses_variables {
         // The writer's variables determine conditional result types.
+        return Ok(ColumnDefault::Variable(sql));
+    }
+    if !expr.all_nodes(&|e| !matches!(e, Expr::Variable(..) | Expr::Setting(..))) {
+        // Settings have fixed types, but only the writer knows their values.
+        expr.bind(&[], &[])?;
+        let numeric = |arg: &Expr| {
+            !matches!(arg.ty(&[]), Type::Bool | Type::TextList | Type::Text)
+                || matches!(arg, Expr::Literal(Value::Text(_)))
+        };
+        if !expr.all_nodes(&|node| match node {
+            Expr::Neg(x) | Expr::Abs(x) | Expr::Floor(x) => numeric(x),
+            Expr::Binary(
+                l,
+                Token::Plus
+                | Token::Minus
+                | Token::Mul
+                | Token::Div
+                | Token::DuckIntDiv
+                | Token::Mod,
+                r,
+            ) => numeric(l) && numeric(r),
+            _ => true,
+        }) {
+            return Err("expected number".into());
+        }
         return Ok(ColumnDefault::Variable(sql));
     }
     let value = expr.eval_constant()?;

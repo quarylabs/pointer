@@ -26,6 +26,10 @@ pub(super) struct Lookups {
 }
 
 impl Lookups {
+    pub(super) fn variable_count(&self) -> usize {
+        self.variables.len()
+    }
+
     pub(super) fn bind_division(&self, mode: impl FnOnce() -> DivisionMode) {
         if let Some(slot) = &self.division {
             slot.get_or_init(|| {

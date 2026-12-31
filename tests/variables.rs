@@ -572,3 +572,30 @@ fn implicit_defaults_use_the_writing_connections_settings() {
         [[Int(2), Bool(false)]]
     );
 }
+
+#[test]
+fn setting_defaults_bind_at_ddl_but_cast_at_write() {
+    let mut db = Session::default();
+    db.execute("create table t(i int default 7)").unwrap();
+    for expr in [
+        "current_setting('threads') like '1'",
+        "coalesce(current_setting('threads'), cast(1 as varchar))",
+        "current_setting('preserve_insertion_order') + 1",
+        "abs(current_setting('integer_division'))",
+    ] {
+        for sql in [
+            format!("create table bad(i int default ({expr}))"),
+            format!("alter table t alter i set default ({expr})"),
+        ] {
+            assert!(db.execute_one(&sql).is_err(), "{sql}");
+        }
+    }
+    assert_eq!(
+        db.execute_one("insert into t values(default) returning i")
+            .unwrap()
+            .rows,
+        [[Int(7)]]
+    );
+    db.execute("set threads=2; create table u(i tinyint default (current_setting('threads') + 126)); set threads=1; insert into u values(default); set threads=2").unwrap();
+    assert!(db.execute_one("insert into u values(default)").is_err());
+}
