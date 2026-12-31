@@ -256,7 +256,7 @@ impl Reduction {
                 *state = if *state == Value::Null {
                     n
                 } else {
-                    state.clone().binary(&Token::Plus, n)?
+                    state.binary(&Token::Plus, &n)?
                 };
             }
             Self::BoolAnd | Self::BoolOr => {

@@ -53,6 +53,18 @@ fn empty_input_and_null_predicates_keep_initial_states() {
 }
 
 #[test]
+fn empty_input_still_reserves_the_filter_random_stream() {
+    let mut db = Session::default();
+    db.execute_one("SELECT setseed(0.42)").unwrap();
+    db.execute_one("SELECT count(*) FILTER (random() < 0.5) FROM range(0)")
+        .unwrap();
+    assert_eq!(
+        db.execute_one("SELECT random()").unwrap().rows,
+        [vec![Real(0.44176862017860546)]]
+    );
+}
+
+#[test]
 fn filters_bind_even_on_empty_input() {
     let mut db = Session::default();
     assert!(
