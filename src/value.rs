@@ -292,6 +292,35 @@ impl Value {
     pub(crate) fn binary(&self, op: &Token, r: &Self) -> Result<Self> {
         self.binary_with_policy(op, r, &None)
     }
+    pub(super) fn fmod(
+        self,
+        right: Self,
+        ty: Type,
+        policy: &Option<super::policy::Slot>,
+    ) -> Result<Self> {
+        let promote = |v: Self| {
+            if ty == Type::Float
+                && let Some(n) = v.integer()
+            {
+                return Ok(Self::Float(n as f32));
+            }
+            v.cast(ty)
+        };
+        let divisor = promote(right)?;
+        let remainder = promote(self)?.binary_with_policy(&Token::Mod, &divisor, policy)?;
+        if remainder == Self::Null {
+            return Ok(Self::Null);
+        }
+        // DuckDB returns positive zero and otherwise follows the divisor's sign.
+        let n = remainder.real()?;
+        if n == 0. {
+            Self::Real(0.).cast(ty)
+        } else if (n < 0.) != (divisor.real()? < 0.) {
+            remainder.binary(&Token::Plus, &divisor)
+        } else {
+            Ok(remainder)
+        }
+    }
     pub(super) fn binary_with_policy(
         &self,
         op: &Token,

@@ -443,6 +443,7 @@ enum Expr {
     Floor(Box<Expr>),
     Concat(Vec<Expr>),
     Cast(Box<Expr>, Type),
+    Fmod(Box<Expr>, Box<Expr>, Option<policy::Slot>, Type),
     Slash(Box<Expr>, prepared::Slot, Box<Expr>, policy::Slot),
     Binary(Box<Expr>, Token, Box<Expr>, Option<policy::Slot>),
     In(Box<membership::Predicate>),
@@ -551,7 +552,8 @@ impl Expr {
             | Self::Cast(x, _) => x.all_nodes(check),
             Self::In(p) => p.all_nodes(check),
             Self::Between(args) => args.iter().all(|x| x.all_nodes(check)),
-            Self::Slash(l, _, r, _)
+            Self::Fmod(l, r, ..)
+            | Self::Slash(l, _, r, _)
             | Self::Binary(l, _, r, _)
             | Self::Distinct(l, r, _)
             | Self::And(l, r)
@@ -708,11 +710,30 @@ impl Expr {
                     r.bind_integer_literal(l, columns);
                 }
             }
-            Self::Distinct(l, r, _) | Self::And(l, r) | Self::Or(l, r) | Self::NullIf(l, r) => {
+            Self::Fmod(l, r, ..)
+            | Self::Distinct(l, r, _)
+            | Self::And(l, r)
+            | Self::Or(l, r)
+            | Self::NullIf(l, r) => {
                 l.bind_scope(names, aliases, offset, input_width, columns)?;
                 r.bind_scope(names, aliases, offset, input_width, columns)?;
             }
             _ => {}
+        }
+        if let Self::Fmod(l, r, _, ty) = self {
+            let types = [l.ty(columns), r.ty(columns)];
+            for (arg, t) in [l, r].into_iter().zip(types) {
+                if matches!(t, Type::Bool | Type::TextList)
+                    || (t == Type::Text && !matches!(**arg, Self::Literal(_)))
+                {
+                    return Err("expected numeric FMOD arguments".into());
+                }
+            }
+            *ty = if types.contains(&Type::Float) && !types.contains(&Type::Double) {
+                Type::Float
+            } else {
+                Type::Double
+            };
         }
         // A DOUBLE derived column can still contain integer rows.
         if let Self::Binary(l, Token::Mod, r, _) = self {
@@ -737,7 +758,7 @@ impl Expr {
         match self {
             Self::Slash(..) | Self::Column(..) => unreachable!("unbound expression"),
             Self::Case(case) => case.ty,
-            Self::Coalesce(_, ty) => *ty,
+            Self::Fmod(_, _, _, ty) | Self::Coalesce(_, ty) => *ty,
             Self::NullIf(x, _) => x.ty(columns),
             Self::Slot(i) => columns[*i],
             Self::Variable(slot) | Self::Parameter(slot) => slot.get().expect("parameter bound").0,
@@ -968,6 +989,7 @@ impl Expr {
             Self::Random(stream) => Ok(stream.draw()),
             Self::SetSeed(connection, seed) => connection.set(seed.eval(row)?),
             Self::Cast(x, t) => x.eval(row)?.cast(*t),
+            Self::Fmod(l, r, slot, ty) => l.eval(row)?.fmod(r.eval(row)?, *ty, slot),
             Self::Slash(..) => Err("unbound division".into()),
             Self::Binary(l, op, r, policy) => {
                 let left = match l.as_ref() {

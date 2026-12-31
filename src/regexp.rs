@@ -110,10 +110,15 @@ fn needs_settings(expr: &Expr) -> Result<bool> {
     match expr {
         Expr::Literal(_) => Ok(false),
         Expr::Cast(x, ..) | Expr::Neg(x) | Expr::Abs(x) => needs_settings(x),
-        Expr::Slash(l, _, r, _) | Expr::Binary(l, _, r, _) => {
+        Expr::Fmod(l, r, ..) | Expr::Slash(l, _, r, _) | Expr::Binary(l, _, r, _) => {
             let left = needs_settings(l)?;
             let right = needs_settings(r)?;
-            Ok(left || right || matches!(expr, Expr::Slash(..) | Expr::Binary(_, _, _, Some(_))))
+            Ok(left
+                || right
+                || matches!(
+                    expr,
+                    Expr::Fmod(..) | Expr::Slash(..) | Expr::Binary(_, _, _, Some(_))
+                ))
         }
         _ => Err("Group index must be a constant integer".into()),
     }
