@@ -267,3 +267,19 @@ fn rejected_implicit_groups_do_not_reset_the_seed() {
         expected.rows
     );
 }
+
+#[test]
+fn skipped_table_does_not_reserve_implicit_having_streams() {
+    let mut db = Session::default();
+    db.execute_one("select setseed(0.1)").unwrap();
+    let expected = db.execute_one("select random()").unwrap();
+    db.execute(
+        "select setseed(0.1); create table t(i int);
+        create table if not exists t as select 1 as i group by all having random()>0",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select random()").unwrap().rows,
+        expected.rows
+    );
+}

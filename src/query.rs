@@ -2849,6 +2849,7 @@ impl Catalog {
                         Ok(types.len() + slot)
                     },
                     &scope,
+                    self.schema_only,
                 )?;
                 // A repeated computed group must match as a whole before
                 // adding its operands as hidden keys.
