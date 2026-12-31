@@ -2028,7 +2028,7 @@ impl Catalog {
         };
         let mut deferred = HashMap::<usize, Vec<_>>::new();
         for mut input in std::mem::take(&mut q.inputs) {
-            if let (Some(keys), Some(index), [Term::Select { items, .. }]) =
+            if let (Some(keys), Some(index), [Term::Select { items, group, .. }]) =
                 (&required, input.projected, q.terms.as_slice())
             {
                 if index == items.len() {
@@ -2041,19 +2041,25 @@ impl Catalog {
                     let shifted = items[..index]
                         .iter()
                         .any(|item| matches!(item, Item::Star | Item::QualifiedStar(_)));
+                    let references = |n: usize| n == index + 1 || (shifted && n > index);
+                    // EXISTS may discard outputs, but not inputs that determine group count.
+                    let grouped = matches!(group, Some(GroupBy::List(keys)) if keys.iter().any(|key| {
+                        matches!(key, Expr::Literal(value) if value.integer()
+                            .and_then(|n| usize::try_from(n).ok()).is_some_and(references))
+                    }));
                     let ordered = keys.iter().any(|key| match &key.column {
                         SortColumn::All => true,
                         // Only explicit aliases can be referenced inside a scalar key.
                         SortColumn::Expression(i) => {
                             alias.is_some_and(|a| q.sort_exprs[*i].references_alias(a))
                         }
-                        SortColumn::Position(n) => *n == index + 1 || (shifted && *n > index),
+                        SortColumn::Position(n) => references(*n),
                         SortColumn::Name(name) => alias.map_or_else(
                             || shifted || *name == format!("expr{index}"),
                             |a| a.eq_ignore_ascii_case(name),
                         ),
                     });
-                    input.unused |= !ordered;
+                    input.unused |= !ordered && !grouped;
                 }
             }
             // A later COALESCE column can widen an otherwise unused scalar.
@@ -2513,11 +2519,6 @@ impl Catalog {
             self.bind_filter(&mut filter, deferred, &input.names, &input.columns)?;
             input
         };
-        let group = group.map(|g| g.bind(&names, &columns)).transpose()?;
-        let single = match group.as_deref() {
-            Some([set]) if set.len() == 1 => Some(set[0]),
-            _ => None,
-        };
         let mut out = Output::default();
         let mut exprs = vec![];
         let mut aggregates = vec![];
@@ -2631,6 +2632,20 @@ impl Catalog {
                 }
             }
         }
+        let group = group
+            .map(|g| {
+                g.bind(&names, &columns, &mut exprs, |index| {
+                    if aggregates.binary_search_by_key(&index, |a| a.0).is_ok() {
+                        return Err("GROUP BY cannot contain aggregates".into());
+                    }
+                    Ok(types[index])
+                })
+            })
+            .transpose()?;
+        let single = match group.as_ref().map(|g| g.sets.as_slice()) {
+            Some([set]) if set.len() == 1 && set[0] < columns.len() => Some(set[0]),
+            _ => None,
+        };
         // Inside an expression, input names take precedence over SELECT aliases.
         // Bare ORDER BY names still resolve against the visible output.
         if !sort_exprs.is_empty() {
@@ -2728,7 +2743,12 @@ impl Catalog {
             return Err("ranking over grouped results requires a derived table".into());
         }
         if group.is_some() || !aggregates.is_empty() {
-            let mut slots: Vec<_> = group.iter().flatten().flatten().copied().collect();
+            let mut slots: Vec<_> = group
+                .iter()
+                .flat_map(|g| &g.sets)
+                .flatten()
+                .copied()
+                .collect();
             slots.sort_unstable();
             slots.dedup();
             if !exprs
@@ -2745,8 +2765,12 @@ impl Catalog {
         if let Some(keep) = &required {
             aggregates.retain(|(slot, _, _)| keep[*slot]);
         }
+        // Group keys reserve streams in GROUP BY order before aggregate inputs.
+        if let Some(grouping) = &group {
+            grouping.initialize_random();
+        }
         // Pruned aggregate inputs must not consume seeded streams.
-        let shared = group.as_ref().is_some_and(|sets| sets.len() > 1);
+        let shared = group.as_ref().is_some_and(|g| g.sets.len() > 1);
         let mut retained = if shared {
             vec![false; columns.len()]
         } else {
@@ -2938,14 +2962,14 @@ impl Catalog {
             }
             Ok(())
         };
-        if let Some(sets) = &group
+        if let Some(grouping) = &group
             && single.is_none()
         {
             let materialized;
             let input = if volatile_inputs.is_empty() {
                 rows.as_ref()
             } else {
-                for &slot in sets.iter().flatten() {
+                for &slot in grouping.sets.iter().flatten() {
                     retained[slot] = true;
                 }
                 materialized = grouping::materialize_inputs(
@@ -2957,7 +2981,7 @@ impl Catalog {
                 &materialized
             };
             out.rows = grouping::aggregate_sets(
-                sets,
+                grouping,
                 input,
                 &columns,
                 filter.as_ref(),

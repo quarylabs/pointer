@@ -113,7 +113,10 @@ The Rust regex crate implements a subset of DuckDB's RE2 behavior; syntax,
 limits and diagnostics can differ. No byte-mode \C, named struct extraction,
 or general list operations.
 
-After filtering, GROUP BY accepts a list of input columns, GROUPING SETS
+After filtering, GROUP BY accepts input columns and one-based SELECT positions
+in the same list. Positions refer to scalar outputs after star expansion,
+including computed expressions. Grouping a computed output does not group
+its input columns. Column-only alternatives are GROUPING SETS
 (e.g. `GROUPING SETS ((a,b), a, ())`) or CUBE (all subsets of a column list).
 Duplicate sets produce separate groups. Omitted keys project as NULL without
 changing aggregate inputs. Each empty set emits a grand total even on empty
