@@ -114,11 +114,12 @@ impl Session {
             variables: Default::default(),
             prepared: Default::default(),
             default_null_order: Default::default(),
+            random: Default::default(),
         }
     }
 
     pub(super) fn commands(&mut self, sql: &str) -> Result<Vec<Command>> {
-        Self::parse(sql).inspect_err(|_| self.abort())
+        self.parse(sql).inspect_err(|_| self.abort())
     }
 
     fn abort(&mut self) {
@@ -132,6 +133,7 @@ impl Session {
             Command::BindDivision(tokens) => {
                 let mode = self.division_mode();
                 let mut parser = Parser {
+                    random: self.random.clone(),
                     tokens: tokens.into_iter(),
                     prepared_division: Some(matches!(
                         mode,

@@ -216,3 +216,38 @@ fn global_changes_cannot_split_a_statement_division_snapshot() {
         }
     });
 }
+
+#[test]
+fn division_rebinding_shares_the_seeded_connection_and_skips_pruned_weights() {
+    let result = Session::default()
+        .execute(
+            "set threads=1; select setseed(0.42); set integer_division=true;
+         select random()/1, 3/2;
+         prepare p as select random()/1, 3/2; reset integer_division; execute p;
+         select setseed(0.42);
+         select exists(select weighted_avg(i, random()) from range(2) t(i));
+         select random()/1, count(*) from range(2)",
+        )
+        .unwrap();
+    assert_eq!(result[3].rows, [vec![Real(0.747204143391125), Int(1)]]);
+    assert_eq!(result[6].rows, [vec![Real(0.44176862017860546), Int(1)]]);
+    assert_eq!(result[8].rows, [vec![Bool(true)]]);
+    assert_eq!(result[9].rows, [vec![Real(0.747204143391125), BigInt(2)]]);
+}
+
+#[test]
+fn volatile_weighted_average_arguments_have_independent_macro_streams() {
+    let result = Session::default()
+        .execute(
+            "set threads=1; set integer_division=true; select setseed(0.42);
+         select weighted_avg(i,random()) from range(2) t(i);
+         select random(); select setseed(0.42);
+         select wavg(random(),random()) from range(2);
+         select random()",
+        )
+        .unwrap();
+    assert_eq!(result[3].rows, [vec![Real(0.873167716220523)]]);
+    assert_eq!(result[4].rows, [vec![Real(0.18256470778688086)]]);
+    assert_eq!(result[6].rows, [vec![Real(0.6920731721463186)]]);
+    assert_eq!(result[7].rows, [vec![Real(0.5688225259302077)]]);
+}

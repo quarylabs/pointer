@@ -198,6 +198,9 @@ impl Expr {
                 }
             }
             Self::Floor(x) => format!("floor({})", x.default_sql()?),
+            Self::Random(_) | Self::SetSeed(..) => {
+                return Err("volatile defaults unsupported".into());
+            }
             Self::Abs(x) => format!("abs({})", x.default_sql()?),
             Self::Cast(x, ty) => format!("CAST({} AS {})", x.default_sql()?, ty.sql_name()?),
             Self::Slash(l, _, r) => format!("({} / {})", l.default_sql()?, r.default_sql()?),

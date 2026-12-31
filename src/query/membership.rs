@@ -348,6 +348,7 @@ impl Input {
     }
 }
 
+#[derive(Clone)]
 enum Candidates {
     Expressions(Vec<Expr>),
     List(Vec<Expr>, Type),
@@ -355,6 +356,7 @@ enum Candidates {
     Bound(HashSet<GroupKey>),
 }
 
+#[derive(Clone)]
 pub(crate) struct Predicate {
     probe: Expr,
     candidates: Candidates,
@@ -572,12 +574,12 @@ impl Predicate {
         ))
     }
 
-    pub(crate) fn depends_only_on(&self, slot: crate::Dependency) -> bool {
-        self.probe.depends_only_on(slot)
+    pub(crate) fn all_nodes(&self, check: &impl Fn(&Expr) -> bool) -> bool {
+        self.probe.all_nodes(check)
             && match &self.candidates {
                 Candidates::Query(_) | Candidates::Bound(_) => true,
                 Candidates::Expressions(xs) | Candidates::List(xs, _) => {
-                    xs.iter().all(|x| x.depends_only_on(slot))
+                    xs.iter().all(|x| x.all_nodes(check))
                 }
             }
     }

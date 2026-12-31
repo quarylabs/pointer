@@ -21,6 +21,7 @@ pub(crate) enum Reduction {
     },
     WeightedAvg {
         weight: Box<Expr>,
+        denominator: Option<Box<(Expr, Expr)>>,
         totals: Vec<Value>,
     },
     Positional(Box<Position>),
@@ -151,6 +152,7 @@ impl Parser {
                 arg,
                 Reduction::WeightedAvg {
                     weight,
+                    denominator: None,
                     totals: vec![],
                 },
             )));
@@ -267,18 +269,36 @@ impl Reduction {
                     *state = value;
                 }
             }
-            _ if value == Value::Null => (),
-            Self::WeightedAvg { weight, totals } => {
+            Self::WeightedAvg {
+                weight,
+                denominator,
+                totals,
+            } => {
+                if denominator.is_none() && value == Value::Null {
+                    return Ok(());
+                }
+                if group >= totals.len() {
+                    totals.resize(group + 1, Value::Null);
+                }
                 let w = weight.eval(row)?;
-                if w != Value::Null {
-                    if group >= totals.len() {
-                        totals.resize(group + 1, Value::Null);
-                    }
+                if value != Value::Null && w != Value::Null {
                     let product = value.binary(&Token::Mul, &w)?;
                     accumulate(state, product.ty().integer(), product)?;
-                    accumulate(&mut totals[group], w.ty().integer(), w)?;
+                }
+                let total_weight = match denominator {
+                    Some(args) if args.0.eval(row)? != Value::Null => args.1.eval(row)?,
+                    Some(_) => Value::Int(0),
+                    None => w,
+                };
+                if total_weight != Value::Null {
+                    accumulate(
+                        &mut totals[group],
+                        total_weight.ty().integer(),
+                        total_weight,
+                    )?;
                 }
             }
+            _ if value == Value::Null => (),
             Self::Avg { counts, integer } => {
                 if group >= counts.len() {
                     counts.resize(group + 1, 0);
