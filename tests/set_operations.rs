@@ -1,6 +1,26 @@
 use pointer::{Session, Value::*};
 
 #[test]
+fn scoped_ctes_keep_set_operators_separate_from_recursive_steps() {
+    let mut db = Session::default();
+    for sql in [
+        "with t(i) as (select 1 union select 2) (select i from t) except select 1",
+        "with recursive t(i) as (select 1 union all select i+1 from t where i<3) select i from t intersect select 2",
+    ] {
+        assert_eq!(db.execute_one(sql).unwrap().rows, [[Int(2)]]);
+    }
+    for op in ["union", "except", "intersect"] {
+        let sql = format!(
+            "with recursive t(i) as (select 1 {op} select i+1 from t where i<3) select * from t"
+        );
+        assert_eq!(
+            db.execute_one(&sql).unwrap_err(),
+            "expected anchor UNION ALL recursive member"
+        );
+    }
+}
+
+#[test]
 fn whole_row_equality_and_multiplicity() {
     let mut db = Session::default();
     let left = "values (1,null),(1,null),(1,null),(2,null),(1,3),(1,3)";
