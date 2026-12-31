@@ -972,3 +972,27 @@ fn membership_binding_does_not_evaluate_select_or_returning() {
     }
     assert!(db.execute_one("select * from t").unwrap().rows.is_empty());
 }
+
+#[test]
+fn returning_matches_argument_types_by_placeholder_not_execution_order() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(a int,b smallint); set variable x=1;
+         prepare p as insert into t values($2,$1) returning a,b,getvariable('x');
+         prepare q as insert into t values($wide,$narrow) returning a,b,getvariable('x');
+         set variable x=7",
+    )
+    .unwrap();
+    for (call, expected) in [
+        ("p(3::smallint,4)", 1),
+        ("p(3,4::smallint)", 7),
+        ("q(narrow:=3::smallint,wide:=4)", 1),
+        ("q(narrow:=3,wide:=4::smallint)", 7),
+    ] {
+        assert_eq!(
+            db.execute_one(&format!("execute {call}")).unwrap().rows,
+            [[Int(4), SmallInt(3), Int(expected)]],
+            "{call}"
+        );
+    }
+}
