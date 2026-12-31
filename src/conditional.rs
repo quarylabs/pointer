@@ -250,15 +250,12 @@ impl Case {
         Ok(())
     }
 
-    pub(super) fn dependencies_match(&self, check: &impl Fn(&Expr) -> bool) -> bool {
-        self.operand
-            .as_ref()
-            .is_none_or(|x| x.dependencies_match(check))
-            && self.fallback.dependencies_match(check)
+    pub(super) fn all_nodes(&self, check: &impl Fn(&Expr) -> bool) -> bool {
+        self.operand.as_ref().is_none_or(|x| x.all_nodes(check))
             && self.arms.iter().all(|a| {
-                a.result.dependencies_match(check)
-                    && a.tests.iter().all(|(_, x)| x.dependencies_match(check))
+                a.tests.iter().all(|(_, x)| x.all_nodes(check)) && a.result.all_nodes(check)
             })
+            && self.fallback.all_nodes(check)
     }
 
     pub(super) fn eval(&self, row: &[Value]) -> Result<Value> {
