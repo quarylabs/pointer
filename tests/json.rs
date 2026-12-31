@@ -8,6 +8,21 @@ fn row(sql: &str) -> Vec<Value> {
 }
 
 #[test]
+fn json_boolean_settings() {
+    let mut db = Session::default();
+    for (json, expected) in [(r#""false""#, false), ("2", true)] {
+        db.execute_one(&format!("set preserve_insertion_order='{json}'::json"))
+            .unwrap();
+        assert_eq!(
+            db.execute_one("select current_setting('preserve_insertion_order')")
+                .unwrap()
+                .rows,
+            [[Bool(expected)]]
+        );
+    }
+}
+
+#[test]
 fn json_numeric_strings_reject_decimal_separators() {
     for ty in ["int", "float", "double"] {
         assert!(
