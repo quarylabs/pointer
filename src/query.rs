@@ -1799,7 +1799,6 @@ impl Catalog {
                 Term::Grouped(query) => {
                     self.query_for_destination(*query, false, Some(&mut grouped_aliases))?
                 }
-                Term::CheckPeg(arg) => self.check_peg_parser(*arg)?,
                 Term::ShowTables => self.show_tables(),
                 Term::Describe(name) => self.describe(&name)?,
                 Term::Values(rows) => {
@@ -1834,6 +1833,7 @@ impl Catalog {
                     }
                     Table { types, data }
                 }
+                Term::CheckPeg(arg) => Catalog::check_peg_parser(*arg)?,
                 Term::Select {
                     distinct,
                     items,
@@ -1928,6 +1928,7 @@ impl Catalog {
     fn scan(&self, source: Source, filter: &mut Option<Expr>) -> Result<Input<'_>> {
         let qualifier = source.qualifier().map(str::to_owned);
         let table = match source.relation {
+            Relation::CheckPeg(arg) => Cow::Owned(Catalog::check_peg_parser(*arg)?),
             Relation::Table(n) => Cow::Borrowed(
                 &self
                     .tables
@@ -1940,7 +1941,6 @@ impl Catalog {
                 table.promote_wide_doubles()?;
                 Cow::Owned(table)
             }
-            Relation::CheckPeg(arg) => Cow::Owned(self.check_peg_parser(*arg)?),
             Relation::Tokenize(arg) => Cow::Owned(self.sql_tokenize(*arg)?),
             Relation::Autocomplete(arg) => Cow::Owned(self.autocomplete(*arg)?),
             Relation::DatabaseSize => Cow::Owned(self.database_size()?),

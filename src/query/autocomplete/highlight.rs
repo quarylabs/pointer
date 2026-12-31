@@ -372,7 +372,7 @@ fn check_peg_input(sql: &str) -> Result<()> {
 }
 
 impl Catalog {
-    pub(in crate::query) fn check_peg_parser(&self, mut arg: Expr) -> Result<Table> {
+    pub(in crate::query) fn check_peg_parser(mut arg: Expr) -> Result<Table> {
         arg.bind(&[], &[])?;
         // DuckDB checks the input at bind time, even for skipped CTAS.
         check_peg_input(&Self::sql_text(arg, "check_peg_parser")?)?;
