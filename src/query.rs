@@ -2208,9 +2208,6 @@ impl Catalog {
             .take()
             .map(|n| n.count(usize::MAX, self.schema_only))
             .transpose()?;
-        if limit == Some(0) && q.terms.len() == 1 {
-            projected = Some(HashSet::new());
-        }
         let offset = q
             .offset
             .take()
@@ -2361,7 +2358,12 @@ impl Catalog {
                             prior_rows: if distinct { 0 } else { result.rows.len() },
                         }
                     };
-                    let mut table = self.select(
+                    // Bind derived inputs and sort keys without running them for LIMIT 0.
+                    let schema = (limit == Some(0) && !self.schema_only).then(|| Catalog {
+                        schema_only: true,
+                        ..self.clone()
+                    });
+                    let mut table = schema.as_ref().unwrap_or(self).select(
                         items,
                         sources,
                         filter,

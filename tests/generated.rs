@@ -288,12 +288,19 @@ fn unused_virtual_cast_does_not_fail_or_advance_the_stream() {
         "select g from t where i=7",
         "select g from t where i>2",
         "select g from t limit 0",
+        "select i from (select * from t) q order by g+1 limit 0",
+        "select g from (select * from t) q limit 0",
+        "select i from (select * from t) q where g>0 limit 0",
     ] {
         assert!(db.execute_one(sql).unwrap().rows.is_empty());
     }
     assert_eq!(
         db.execute_one("select random()").unwrap().rows,
         [vec![Real(0.747204143391125)]]
+    );
+    assert!(
+        db.execute_one("select i from (select * from t) q order by missing+1 limit 0")
+            .is_err()
     );
     for sql in [
         "select g from t",
