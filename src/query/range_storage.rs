@@ -169,9 +169,13 @@ impl Query {
     ) -> Option<(
         &mut Item,
         &mut super::Source,
-        &mut Vec<super::membership::Input>,
+        &mut Box<[super::membership::Input]>,
     )> {
-        if !self.order.is_empty() || self.limit.is_some() || self.offset.is_some() {
+        if !self.ctes.is_empty()
+            || !self.order.is_empty()
+            || self.limit.is_some()
+            || self.offset.is_some()
+        {
             return None;
         }
         let [
@@ -227,11 +231,13 @@ impl Catalog {
         let Relation::Range(kind, args, _) = &mut source.relation else {
             return Ok(None);
         };
-        if inputs.iter().any(|input| input.fallback_scope().is_some()) {
+        if inputs.iter().any(|input| input.fallback_scope().is_some())
+            || (table.range_batch().is_none() && args.iter().any(Expr::is_volatile))
+        {
             return Ok(None);
         }
         for input in std::mem::take(inputs) {
-            input.materialize(self)?;
+            input.materialize(self, self)?;
         }
         let (start, step, len) = range_bounds(*kind, args)?;
         if len != 0
@@ -263,13 +269,15 @@ impl Catalog {
         // Scalar fallback types depend on the source column. Bind those inputs
         // after scanning, just as the ordinary query path does.
         let mut materialize = || -> Result<()> {
+            let mut deferred = Vec::new();
             for input in std::mem::take(inputs) {
                 if input.fallback_scope().is_some() {
-                    inputs.push(input);
+                    deferred.push(input);
                 } else {
-                    input.materialize(self)?;
+                    input.materialize(self, self)?;
                 }
             }
+            *inputs = deferred.into_boxed_slice();
             Ok(())
         };
         let (column, batch) = match &mut source.relation {
@@ -304,8 +312,9 @@ impl Catalog {
             Item::Expression(expr, alias) => {
                 let bindings = [Binding::new(qualifier, column.to_ascii_lowercase(), 0)];
                 self.bind_filter(
+                    self,
                     &mut None,
-                    std::mem::take(inputs),
+                    std::mem::take(inputs).into_vec(),
                     &bindings,
                     &[Type::BigInt],
                 )?;
