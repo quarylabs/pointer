@@ -81,6 +81,7 @@ struct Parser {
     sequence_calls: Vec<Arc<sequence::Call>>,
     inputs: Vec<membership::Input>,
     query_depth: u8,
+    cte_sequence: bool,
     expanded_tokens: usize,
     outer_depth: u8,
     current_null_order: Option<Arc<OnceLock<query::NullOrder>>>,
@@ -170,6 +171,7 @@ impl Parser {
             .into_iter()
             .find(|f| self.function(f))
         {
+            self.cte_sequence = true;
             self.sequence_call(function, depth)?
         } else if self.function("concat") {
             let mut args = vec![self.expr(0, depth + 1)?];

@@ -35,7 +35,7 @@ impl Parser {
                 self.keyword("materialized");
             }
             self.expect(Token::LParen)?;
-            let calls = self.sequence_calls.len();
+            let outer_sequence = std::mem::take(&mut self.cte_sequence);
             let query = self.query(depth + 1)?;
             self.expect(Token::RParen)?;
             definitions.push(Cte {
@@ -43,8 +43,9 @@ impl Parser {
                 columns,
                 query,
                 recursive,
-                has_sequence: calls != self.sequence_calls.len(),
+                has_sequence: self.cte_sequence,
             });
+            self.cte_sequence |= outer_sequence;
             if !self.eat(Token::Comma) {
                 return Ok(definitions);
             }
