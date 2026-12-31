@@ -1,5 +1,6 @@
 mod autocomplete;
 pub(crate) use autocomplete::execution_tokens;
+pub(crate) use autocomplete::formatter::FormatConfig;
 mod compact;
 mod constraint;
 mod cte;
@@ -1583,11 +1584,71 @@ impl Parser {
         }
         Ok(sources)
     }
+    pub(super) fn has_query_source(tokens: &[Token]) -> bool {
+        tokens.windows(2).any(|pair| {
+            matches!(pair, [Token::Word(w), Token::LParen] if w.quote_style.is_none() && w.value.eq_ignore_ascii_case("query"))
+        })
+    }
+
+    // A nested query can generate different SQL (even different identifiers)
+    // under each division mode. Check syntax now and bind the actual mode later.
+    pub(super) fn validate_query_sources(tokens: &[Token], prepared: bool) -> Result<()> {
+        let validate = |mode| {
+            let mut parser = Parser {
+                tokens: Vec::from(tokens).into_iter(),
+                prepared_division: Some(mode),
+                parameters: prepared.then(Default::default),
+                ..Default::default()
+            };
+            parser.sql_command()?;
+            parser.check_inputs()?;
+            parser.expect(Token::EOF)
+        };
+        validate(false).or_else(|_| validate(true))
+    }
+
+    // Parse the constant argument separately so it cannot read an unbound
+    // outer parameter or window slot. Only a single read query can become a source.
+    fn query_source(&mut self, depth: u8) -> Result<Query> {
+        let mut argument = Parser {
+            prepared_division: self.prepared_division,
+            random: self.random.clone(),
+            tokens: std::mem::take(&mut self.tokens),
+            query_depth: depth,
+            ..Default::default()
+        };
+        let mut expr = argument.expr(0, 0)?;
+        argument.expect(Token::RParen)?;
+        if !argument.lookups.is_empty()
+            || argument.current_threads.is_some()
+            || !argument.inputs.is_empty()
+        {
+            return Err("query() requires constant SQL".into());
+        }
+        let Value::Text(sql) = expr.eval_constant()? else {
+            return Err("query() requires a SQL string".into());
+        };
+        self.tokens = execution_tokens(&sql)?.into_iter();
+        let nested = self
+            .parameters
+            .as_mut()
+            .is_some_and(|params| std::mem::replace(&mut params.inside_query, true));
+        let query = self.query(depth + 1)?;
+        self.eat(Token::SemiColon);
+        self.expect(Token::EOF)?;
+        if let Some(params) = &mut self.parameters {
+            params.inside_query = nested
+        }
+        self.tokens = argument.tokens;
+        Ok(query)
+    }
     fn source(&mut self, depth: u8) -> Result<Source> {
         let relation = if self.eat(Token::LParen) {
             let q = self.query(depth + 1)?;
             self.expect(Token::RParen)?;
             Relation::Derived(q)
+        } else if self.function("query") {
+            Relation::Derived(self.query_source(depth)?)
         } else if self.function("sql_tokenize") {
             let inputs = self.inputs.len();
             let sql = self.expr(0, 0)?;

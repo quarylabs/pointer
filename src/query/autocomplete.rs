@@ -1,5 +1,6 @@
 //! Native completion for partial SQL, adapted from DuckDB's autocomplete_core.cpp
 //! and sql_autocomplete.cpp (see LICENSE.duckdb and autocomplete/README.md).
+pub(crate) mod formatter;
 mod grammar;
 mod highlight;
 use super::{Catalog, Expr, Output, Parser, Result, Table, Token, Type, Value};

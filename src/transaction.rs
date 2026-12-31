@@ -40,6 +40,12 @@ impl Parser {
                 .iter()
                 .take_while(|t| **t != super::Token::SemiColon)
                 .count();
+            if Self::has_query_source(&tokens[..len]) {
+                Self::validate_query_sources(&tokens[..len], false)?;
+                return Ok(Command::BindDivision(
+                    self.tokens.by_ref().take(len).collect(),
+                ));
+            }
             let deferred = tokens[..len]
                 .contains(&super::Token::Div)
                 .then(|| tokens[..len].to_vec());
@@ -142,6 +148,10 @@ impl Session {
                     ..Default::default()
                 };
                 let command = parser.sql_command().inspect_err(|_| self.abort())?;
+                parser.check_inputs().inspect_err(|_| self.abort())?;
+                parser
+                    .expect(super::Token::EOF)
+                    .inspect_err(|_| self.abort())?;
                 if let Command::Sql(_, _, _, lookups) = &command {
                     // A concurrent SET GLOBAL cannot split / and current_setting.
                     lookups.bind_division(|| mode);

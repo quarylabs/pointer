@@ -85,6 +85,12 @@ struct Parser {
     tokens: std::vec::IntoIter<Token>,
 }
 impl Parser {
+    fn check_inputs(&self) -> Result<()> {
+        if !self.inputs.is_empty() {
+            return Err("subqueries require a query or mutation".into());
+        }
+        Ok(())
+    }
     fn peek(&self) -> &Token {
         self.tokens.as_slice().first().unwrap_or(&Token::EOF)
     }
@@ -159,6 +165,8 @@ impl Parser {
             )
         {
             self.conditional_call(depth + 1)?
+        } else if self.function("duckdb_format_sql") {
+            self.format_sql_expr(depth + 1)?
         } else if self.function("concat") {
             let mut args = vec![self.expr(0, depth + 1)?];
             while self.eat(Token::Comma) {
@@ -389,6 +397,7 @@ enum Expr {
     Abs(Box<Expr>),
     Floor(Box<Expr>),
     Concat(Vec<Expr>),
+    FormatSql(Box<Expr>, Box<query::FormatConfig>),
     Cast(Box<Expr>, Type),
     Slash(Box<Expr>, prepared::Slot, Box<Expr>),
     Binary(Box<Expr>, Token, Box<Expr>),
@@ -485,7 +494,8 @@ impl Expr {
             Self::Variable(_) | Self::Parameter(_) | Self::Literal(_) | Self::Threads(_) => true,
             Self::Column(..) | Self::Slot(_) | Self::Random(_) | Self::Scalar(_) => true,
             Self::SetSeed(_, seed) => seed.all_nodes(check),
-            Self::Floor(x)
+            Self::FormatSql(x, _)
+            | Self::Floor(x)
             | Self::Not(x)
             | Self::IsNull(x, _)
             | Self::Neg(x)
@@ -593,6 +603,12 @@ impl Expr {
                     arg.bind_scope(names, aliases, offset, input_width, columns)?;
                 }
             }
+            Self::FormatSql(x, _) => {
+                x.bind_scope(names, aliases, offset, input_width, columns)?;
+                if !matches!(x.ty(columns), Type::Null | Type::Text) {
+                    return Err("duckdb_format_sql expects VARCHAR".into());
+                }
+            }
             Self::Neg(x) => {
                 x.bind_scope(names, aliases, offset, input_width, columns)?;
                 // Only a constant minimum can change the result width at bind time.
@@ -672,7 +688,7 @@ impl Expr {
                     .0
             }
             Self::In(_) | Self::Like(..) => Type::Bool,
-            Self::Concat(_) => Type::Text,
+            Self::Concat(_) | Self::FormatSql(..) => Type::Text,
             Self::Between(_) | Self::Not(_) | Self::IsNull(..) | Self::And(..) | Self::Or(..) => {
                 Type::Bool
             }
@@ -793,6 +809,11 @@ impl Expr {
     }
     fn eval(&self, row: &[Value]) -> Result<Value> {
         match self {
+            Self::FormatSql(x, config) => match x.eval(row)? {
+                Value::Null => Ok(Value::Null),
+                Value::Text(sql) => config.format(&sql),
+                _ => Err("duckdb_format_sql expects VARCHAR".into()),
+            },
             Self::Concat(args) => {
                 use std::fmt::Write;
                 let mut text = String::with_capacity(24);
@@ -945,9 +966,7 @@ impl Session {
             }
             parser.expanded_tokens = 0;
             let stmt = parser.command()?;
-            if !parser.inputs.is_empty() {
-                return Err("subqueries require a query or mutation".into());
-            }
+            parser.check_inputs()?;
             if parser.peek() != &Token::EOF {
                 parser.expect(Token::SemiColon)?
             }

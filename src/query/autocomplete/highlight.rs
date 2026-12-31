@@ -83,7 +83,7 @@ fn number(b: &[u8]) -> usize {
     i
 }
 
-fn scan<'a>(
+pub(super) fn scan<'a>(
     sql: &'a str,
     mut emit: impl FnMut(usize, &'static str, &'a str, bool) -> Result<()>,
 ) -> Result<bool> {
@@ -193,12 +193,22 @@ pub(crate) fn execution_tokens(sql: &str) -> Result<Vec<Token>> {
     };
     let mut tokens = Vec::new();
     let mut start = 0;
-    if (sql.contains('\r') && sql.contains("--"))
+    if sql.contains('`')
+        || (sql.contains('\r') && sql.contains("--"))
         || (sql.contains('$') && !sql.is_ascii())
         || sql.contains("/*")
     {
         scan(sql, |pos, label, word, unfinished| {
-            if label == "STRING_LITERAL" && word.starts_with('$') {
+            if label == "IDENTIFIER" && word.starts_with('`') {
+                if unfinished {
+                    return Err("unterminated quoted identifier".into());
+                }
+                tokens.extend(ordinary(&sql[start..pos])?);
+                tokens.push(Token::make_word(
+                    &word[1..word.len() - 1].replace("``", "`"),
+                    Some('`'),
+                ));
+            } else if label == "STRING_LITERAL" && word.starts_with('$') {
                 let n = dollar_marker(word.as_bytes()).unwrap();
                 let tag = &word[1..n - 1];
                 if tag.chars().all(|c| c.is_alphanumeric() || c == '_') {

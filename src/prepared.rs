@@ -11,6 +11,7 @@ pub(super) type Slot = Arc<OnceLock<(Type, Value)>>;
 pub(super) struct Parameters {
     pub(super) highest_position: usize,
     positional: bool,
+    pub(super) inside_query: bool,
     slots: HashMap<String, Slot>,
 }
 
@@ -58,8 +59,15 @@ impl Template {
 
 impl Parser {
     pub(super) fn placeholder(&mut self, key: &str) -> Result<Expr> {
-        let suffix = &key[1..];
-        let named = suffix.starts_with(|c: char| c.is_alphabetic() || c == '_');
+        let quoted = key == "$" && matches!(self.peek(),Token::Word(w) if w.quote_style==Some('"'));
+        let name;
+        let suffix = if quoted {
+            name = self.ident()?;
+            &name
+        } else {
+            &key[1..]
+        };
+        let named = quoted || suffix.starts_with(|c: char| c.is_alphabetic() || c == '_');
         if named && self.parameters.is_none() {
             return Ok(self.lookup(Expr::Literal(Value::Text(suffix.to_owned())), true));
         }
@@ -67,6 +75,21 @@ impl Parser {
             .parameters
             .as_mut()
             .ok_or("parameter outside PREPARE")?;
+        if params.inside_query {
+            let name = if named {
+                suffix.to_ascii_lowercase()
+            } else {
+                suffix
+                    .parse::<std::num::NonZeroUsize>()
+                    .map_err(|_| "invalid parameter index")?
+                    .to_string()
+            };
+            let slot = params
+                .slots
+                .get(&name)
+                .ok_or("declare query() parameter in outer statement")?;
+            return Ok(Expr::Parameter(slot.clone()));
+        }
         if !params.slots.is_empty() && params.named() != named {
             return Err("cannot mix named and positional parameters".into());
         }
@@ -112,7 +135,11 @@ impl Parser {
                 tokens: self.tokens.by_ref().take(len).collect(),
                 integer_division: None,
             };
-            if let (Command::BindError(message), _) = template.instantiate(self.random.clone())? {
+            if Self::has_query_source(&template.tokens) {
+                Self::validate_query_sources(&template.tokens, true)?;
+            } else if let (Command::BindError(message), _) =
+                template.instantiate(self.random.clone())?
+            {
                 self.bind_error = Some(message);
             }
             return Ok(Some(Action::Prepare(name, template)));
@@ -160,8 +187,12 @@ impl Session {
                     self.division_mode(),
                     super::variables::DivisionMode::Integer
                 ));
-                if template.tokens.contains(&Token::Div) {
-                    template.instantiate(self.random.clone())?;
+                if (template.tokens.contains(&Token::Div)
+                    || Parser::has_query_source(&template.tokens))
+                    && let (Command::BindError(message), _) =
+                        template.instantiate(self.random.clone())?
+                {
+                    return Err(message.into());
                 }
                 self.prepared.insert(name, template);
             }
