@@ -2683,20 +2683,6 @@ impl Catalog {
                 projections.push((output, start, x));
             }
         }
-        let project = |row: &[Value]| -> Result<super::Row> {
-            let mut values = Vec::new();
-            values
-                .try_reserve_exact(exprs.len())
-                .map_err(|_| "not enough memory for projection")?;
-            for (i, expr) in exprs.iter().enumerate() {
-                values.push(if required.as_ref().is_some_and(|keep| !keep[i]) {
-                    Value::Null
-                } else {
-                    expr.eval(row)?
-                });
-            }
-            Ok(values)
-        };
         let hidden = qualify.as_ref().map_or(0, |q| q.windows.len());
         if let Some(q) = &mut qualify {
             if windows.is_empty() && q.windows.is_empty() {
@@ -2745,6 +2731,31 @@ impl Catalog {
                 _ => {}
             }
         }
+        // Global scalar expressions run after WHERE and aggregate updates, not
+        // when allocating the initial state row (SETSEED is observable).
+        if global {
+            for (i, expr) in exprs[..width].iter_mut().enumerate() {
+                if !matches!(expr, Expr::Literal(_)) {
+                    let scalar = std::mem::replace(expr, Expr::Literal(Value::Null));
+                    projections.push((i, 0, scalar));
+                }
+            }
+            projections.sort_unstable_by_key(|(i, _, _)| *i);
+        }
+        let project = |row: &[Value]| -> Result<super::Row> {
+            let mut values = Vec::new();
+            values
+                .try_reserve_exact(exprs.len())
+                .map_err(|_| "not enough memory for projection")?;
+            for (i, expr) in exprs.iter().enumerate() {
+                values.push(if required.as_ref().is_some_and(|keep| !keep[i]) {
+                    Value::Null
+                } else {
+                    expr.eval(row)?
+                });
+            }
+            Ok(values)
+        };
         // Reserve projection streams only after the SELECT and QUALIFY have bound.
         let mut computed = projections.iter().peekable();
         for (i, expr) in exprs[..width].iter().enumerate() {
@@ -2755,6 +2766,20 @@ impl Catalog {
                 visible.initialize_random();
             }
         }
+        let finish = |mut out: Output, mut types: Vec<Type>| -> Result<Table> {
+            if !projections.is_empty() {
+                for row in &mut out.rows {
+                    for (output, start, x) in &projections {
+                        if required.as_ref().is_none_or(|keep| keep[*output]) {
+                            row[*output] = x.eval(&row[*start..])?;
+                        }
+                    }
+                    row.truncate(width);
+                }
+                types.truncate(width);
+            }
+            Ok(Table { types, data: out })
+        };
         if global {
             out.rows.push(project(&[])?);
             // Preserve the global aggregate row even with no live arguments.
@@ -2764,9 +2789,7 @@ impl Catalog {
                         x.matches_filter(row, true)?;
                     }
                 }
-                types.truncate(width);
-                out.rows[0].truncate(width);
-                return Ok(Table { types, data: out });
+                return finish(out, types);
             }
         }
         // Reject a known oversized UNION before widening its next branch.
@@ -2839,20 +2862,6 @@ impl Catalog {
             }
             return Ok(Table { types, data: out });
         }
-        let finish = |mut out: Output, mut types: Vec<Type>| -> Result<Table> {
-            if !projections.is_empty() {
-                for row in &mut out.rows {
-                    for (output, start, x) in &projections {
-                        if required.as_ref().is_none_or(|keep| keep[*output]) {
-                            row[*output] = x.eval(&row[*start..])?;
-                        }
-                    }
-                    row.truncate(width);
-                }
-                types.truncate(width);
-            }
-            Ok(Table { types, data: out })
-        };
         if group.is_none()
             && filter.is_none()
             && let Some(values) = aggregates
