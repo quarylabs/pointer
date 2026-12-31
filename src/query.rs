@@ -210,6 +210,7 @@ impl Destination<'_> {
 }
 
 struct SelectProjection<'a> {
+    page: Option<(usize, usize)>,
     mode: Projection<'a>,
     order: &'a [SortKey],
     deferred: Vec<membership::Input>,
@@ -2112,7 +2113,7 @@ impl Catalog {
             .take()
             .map(|n| n.count(usize::MAX, self.schema_only))
             .transpose()?;
-        let offset = q
+        let mut offset = q
             .offset
             .take()
             .map_or(Ok(0), |n| n.count(0, self.schema_only))?;
@@ -2242,6 +2243,32 @@ impl Catalog {
                             prior_rows: if distinct { 0 } else { result.rows.len() },
                         }
                     };
+                    // Plain column projections preserve row order and cardinality.
+                    // Page compact storage before expanding its computed strings.
+                    let page = if !self.schema_only
+                        && !union
+                        && !distinct
+                        && q.order.is_empty()
+                        && filter.is_none()
+                        && group.is_none()
+                        && qualify.is_none()
+                        && let Some(n @ 0..=MAX_PRODUCT_ROWS) = limit
+                        && let [from] = sources.as_slice()
+                        && from.joins.is_empty()
+                        && let Relation::Table(name) = &from.first.relation
+                        && self.tables.get(name).is_some_and(|t| t.batch.is_some())
+                        && items.iter().all(|item| {
+                            matches!(
+                                item,
+                                Item::Star
+                                    | Item::QualifiedStar(_)
+                                    | Item::Expression(Expr::Column(..), _)
+                            )
+                        }) {
+                        Some((std::mem::take(&mut offset), n))
+                    } else {
+                        None
+                    };
                     let mut table = self.select(
                         items,
                         sources,
@@ -2249,6 +2276,7 @@ impl Catalog {
                         group,
                         qualify,
                         SelectProjection {
+                            page,
                             mode: projection,
                             order: &q.order,
                             deferred: deferred.remove(&index).unwrap_or_default(),
@@ -2366,6 +2394,7 @@ impl Catalog {
         filter: &mut Option<Expr>,
         destination: Destination<'_>,
         deferred: Vec<membership::Input>,
+        page: Option<(usize, usize)>,
     ) -> Result<Input<'_>> {
         let qualifier = source.qualifier().map(str::to_owned);
         let mut base = None;
@@ -2376,7 +2405,11 @@ impl Catalog {
                     .get(&n)
                     .ok_or_else(|| format!("unknown table {n}"))?;
                 base = Some(stored);
-                stored.scan_table(self.schema_only)?
+                if let Some((offset, count)) = page {
+                    Cow::Owned(stored.page(offset, count)?)
+                } else {
+                    stored.scan_table(self.schema_only)?
+                }
             }
             Relation::Derived(q) => {
                 let mut table = self.query_for_destination(q, destination, None)?;
@@ -2432,7 +2465,7 @@ impl Catalog {
             let data = table.to_mut();
             data.types.push(Type::BigInt);
             for (i, row) in data.data.rows.iter_mut().enumerate() {
-                row.push(stored.rowid(i)?);
+                row.push(stored.rowid(page.map_or(0, |(offset, _)| offset) + i)?);
             }
         }
         self.bind_filter(filter, deferred, &names, &table.types)?;
@@ -2490,12 +2523,18 @@ impl Catalog {
                 });
         let mut input: Option<Input<'_>> = None;
         for source in sources {
-            let mut chain =
-                self.scan(source.first, with_id, &mut None, Destination::Read, vec![])?;
+            let mut chain = self.scan(
+                source.first,
+                with_id,
+                &mut None,
+                Destination::Read,
+                vec![],
+                None,
+            )?;
             for (kind, right, condition) in source.joins {
                 chain.join(
                     kind,
-                    self.scan(right, with_id, &mut None, Destination::Read, vec![])?,
+                    self.scan(right, with_id, &mut None, Destination::Read, vec![], None)?,
                     condition,
                 )?;
             }
@@ -2519,6 +2558,7 @@ impl Catalog {
         group: Option<Expr>,
         mut qualify: Option<Box<Qualify>>,
         SelectProjection {
+            page,
             mode: projection,
             order,
             deferred,
@@ -2572,7 +2612,7 @@ impl Catalog {
             } else {
                 Destination::Read
             };
-            self.scan(source, with_id, &mut filter, destination, deferred)?
+            self.scan(source, with_id, &mut filter, destination, deferred, page)?
         } else {
             let input = self.scan_sources(sources, with_id)?;
             self.bind_filter(&mut filter, deferred, &input.names, &input.columns)?;
