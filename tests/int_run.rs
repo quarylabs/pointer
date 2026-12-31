@@ -161,3 +161,21 @@ fn deleted_ids_are_not_reused_by_runs() {
         [vec![Int(2)], vec![Int(8)]]
     );
 }
+
+#[test]
+fn buffered_delete_preserves_surviving_ids_on_rebase() {
+    let mut a = Session::default();
+    a.execute(
+        "create table t(i bigint); insert into t values (0),(1),(2);
+         begin; insert into t values (3),(4),(5); delete from t where i % 2 = 0",
+    )
+    .unwrap();
+    a.connect()
+        .execute_one("update t set i=7 where i=1")
+        .unwrap();
+    a.execute_one("commit").unwrap();
+    assert_eq!(
+        a.execute_one("select i from t order by i").unwrap().rows,
+        [vec![BigInt(3)], vec![BigInt(5)], vec![BigInt(7)]]
+    );
+}
