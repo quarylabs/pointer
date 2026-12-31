@@ -291,6 +291,10 @@ use f64, FLOAT casts round through f32, UNION ALL checks width but only
 partially applies type promotion, and identifier, cast and error behavior are incomplete.
 Prefer AS for aliases. No performance or general SQL compatibility claim.
 
+Numeric SQL literals allow single underscores between digits, including in
+fractions and exponents (`1_2.3_4e+0_2`). In a SELECT list, `1__2` instead
+means `1 AS __2`. This syntax does not change casts from strings.
+
 ## Reproduce the pilot
 
 On Linux with stable Rust (edition 2024, 1.88+), GNU timeout and util-linux prlimit:
