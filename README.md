@@ -40,6 +40,8 @@ input columns take precedence over SELECT aliases. Bare names still refer to
 output columns. Computed keys are not output columns or ordinal targets.
 After sorting the combined result, OFFSET skips rows and LIMIT caps the
 remaining rows. Both accept nonnegative integers, alone or in either order.
+Instead of LIMIT, use `FETCH FIRST [count] ROWS ONLY` (NEXT and ROW also
+work). The count defaults to one. OFFSET accepts an optional ROW or ROWS.
 
 WITH definitions are local to their query and can reference earlier definitions.
 They support column aliases, nested scopes, CREATE TABLE AS WITH and INSERT INTO
@@ -185,6 +187,10 @@ with the number of rows stored (zero for an empty result). With CREATE TABLE
 IF NOT EXISTS ... AS, an existing table skips execution after binding and
 returns the Count column with no rows. Plain column definitions emit no rows.
 
+CREATE OR REPLACE TABLE accepts either a typed definition or AS SELECT.
+The query can read the old table. Only a fully validated replacement
+overwrites its schema, defaults and rows, subject to transaction rollback.
+
 SHOW TABLES lists the current transaction's tables in name order. DESCRIBE
 table_name (also DESC or SHOW) returns column_name, column_type, null, key,
 default and extra in declaration order. Use a parenthesized inspection as a
@@ -288,6 +294,10 @@ Types are checked mostly at evaluation, not planned statically. Decimal literals
 use f64, FLOAT casts round through f32, UNION ALL checks width but only
 partially applies type promotion, and identifier, cast and error behavior are incomplete.
 Prefer AS for aliases. No performance or general SQL compatibility claim.
+
+Numeric SQL literals allow single underscores between digits, including in
+fractions and exponents (`1_2.3_4e+0_2`). In a SELECT list, `1__2` instead
+means `1 AS __2`. This syntax does not change casts from strings.
 
 ## Reproduce the pilot
 
