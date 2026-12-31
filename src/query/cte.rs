@@ -212,10 +212,13 @@ impl Catalog {
                         .tables
                         .get_mut(&target)
                         .ok_or_else(|| format!("unknown table {target}"))?;
+                    if stored.batch.is_some() {
+                        Arc::make_mut(stored).expand(0)?;
+                    }
                     let (indices, mut table) = stored.delete_returning(delete, &[])?;
                     rename_columns(&mut table, &cte.columns)?;
                     if !indices.is_empty() {
-                        Arc::make_mut(stored).delete(indices);
+                        Arc::make_mut(stored).delete(indices)?;
                         scope.tables.insert(target, stored.clone());
                     }
                     table
