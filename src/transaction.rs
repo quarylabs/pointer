@@ -109,6 +109,7 @@ impl Session {
             variables: Default::default(),
             prepared: Default::default(),
             default_null_order: Default::default(),
+            random: Default::default(),
         }
     }
 

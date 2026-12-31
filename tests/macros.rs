@@ -188,3 +188,21 @@ fn parentheses_cannot_turn_a_row_count_into_a_scalar() {
     // As without the macro, aggregates inside scalar expressions are unsupported.
     assert!(db.execute_one("select (count()) from range(3)").is_err());
 }
+
+#[test]
+fn prepared_macro_copies_get_independent_random_streams() {
+    let mut db = Session::default();
+    let out = db
+        .execute(
+            "
+        create macro twice(x) as x+x;
+        prepare p as select twice(random()) from range(3);
+        select setseed(0.25);
+        execute p;
+        select setseed(0.25);
+        select random()+random() from range(3);
+    ",
+        )
+        .unwrap();
+    assert_eq!(out[3].rows, out[5].rows);
+}

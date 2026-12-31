@@ -35,8 +35,13 @@ impl Parameters {
 impl Template {
     // Binding consumes the AST. Rebuild it from validated tokens, with fresh
     // parameter slots and statement-local settings, never from argument text.
-    fn instantiate(&self, macros: super::macros::Definitions) -> Result<(Command, Parameters)> {
+    fn instantiate(
+        &self,
+        random: super::random::Connection,
+        macros: super::macros::Definitions,
+    ) -> Result<(Command, Parameters)> {
         let mut parser = Parser {
+            random,
             macros,
             tokens: self.0.clone().into_iter(),
             parameters: Some(Parameters::default()),
@@ -103,7 +108,9 @@ impl Parser {
                 .take_while(|t| **t != Token::SemiColon)
                 .count();
             let template = Template(self.tokens.by_ref().take(len).collect());
-            if let (Command::BindError(message), _) = template.instantiate(self.macros.clone())? {
+            if let (Command::BindError(message), _) =
+                template.instantiate(self.random.clone(), self.macros.clone())?
+            {
                 self.bind_error = Some(message);
             }
             return Ok(Some(Action::Prepare(name, template)));
@@ -156,7 +163,8 @@ impl Session {
                     .prepared
                     .get(&name)
                     .ok_or("unknown prepared statement")?;
-                let (command, mut params) = template.instantiate(self.macro_snapshot())?;
+                let (command, mut params) =
+                    template.instantiate(self.random.clone(), self.macro_snapshot())?;
                 if !params.named() && args.len() != params.slots.len() {
                     return Err("parameter count mismatch".into());
                 }
