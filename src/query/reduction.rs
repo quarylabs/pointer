@@ -19,9 +19,12 @@ pub(crate) enum Reduction {
         counts: Vec<usize>,
         integer: bool,
     },
-    First(usize),
-    Last,
-    AnyValue,
+    WeightedAvg {
+        weight: Box<Expr>,
+        denominator: Option<Box<(Expr, Expr)>>,
+        totals: Vec<Value>,
+    },
+    Positional(Box<Position>),
     BoolAnd,
     BoolOr,
     StringAgg {
@@ -45,19 +48,183 @@ impl Aggregate {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Endpoint {
+    First,
+    Last,
+    AnyValue,
+}
+
+pub(crate) struct Position {
+    endpoint: Endpoint,
+    pub(super) keys: Vec<super::SortKey<(Expr, Type)>>,
+    pub(super) filter: Option<Expr>,
+    best: Vec<Option<Vec<Value>>>,
+}
+
+impl Position {
+    fn update(
+        &mut self,
+        state: &mut Value,
+        value: Value,
+        row: &[Value],
+        group: usize,
+    ) -> Result<()> {
+        let candidate = self
+            .keys
+            .iter()
+            .map(|key| key.column.0.eval(row)?.cast(key.column.1))
+            .collect::<Result<Vec<_>>>()?;
+        if let Some(filter) = &self.filter
+            && !filter.matches_filter(row, true)?
+        {
+            return Ok(());
+        }
+        if self.endpoint == Endpoint::AnyValue && value == Value::Null {
+            return Ok(());
+        }
+        if group >= self.best.len() {
+            self.best.resize_with(group + 1, || None);
+        }
+        let last = self.endpoint == Endpoint::Last;
+        if let Some(best) = &self.best[group] {
+            // Ordered endpoints keep the first tie, like arg_min_null/arg_max_null.
+            let order = self
+                .keys
+                .iter()
+                .enumerate()
+                .map(|(i, key)| key.compare_as(&candidate[i], &best[i], key.column.1))
+                .find(|order| !order.is_eq());
+            let better = match order {
+                Some(order) => order.is_gt() == last,
+                None => last && self.keys.is_empty(),
+            };
+            if !better {
+                return Ok(());
+            }
+        }
+        self.best[group] = Some(candidate);
+        *state = value;
+        Ok(())
+    }
+}
+
 impl Parser {
+    fn positional(&mut self, endpoint: Endpoint) -> Result<Option<Aggregate>> {
+        let arg = self.expr(0, 0)?;
+        let mut keys = vec![];
+        if self.keyword("order") {
+            self.require("by")?;
+            loop {
+                let expr = self.expr(0, 0)?;
+                keys.push(self.sort_key((expr, Type::Null))?);
+                if !self.eat(Token::Comma) {
+                    break;
+                }
+            }
+        }
+        self.expect(Token::RParen)?;
+        let filter = if self.function("filter") {
+            self.keyword("where");
+            let predicate = self.expr(0, 0)?;
+            self.expect(Token::RParen)?;
+            Some(predicate)
+        } else {
+            None
+        };
+        Ok(Some(Aggregate::reduction(
+            arg,
+            Reduction::Positional(Box::new(Position {
+                endpoint,
+                keys,
+                filter,
+                best: vec![],
+            })),
+        )))
+    }
+    fn weighted_args(&mut self) -> Result<(Expr, Expr)> {
+        let value = self.expr(0, 0)?;
+        self.expect(Token::Comma)?;
+        let weight = self.expr(0, 0)?;
+        self.expect(Token::RParen)?;
+        Ok((value, weight))
+    }
+
+    // The macro references each argument twice. Reparse volatile arguments so
+    // even nested scalar queries have independent result cells and streams.
+    fn weighted_average(&mut self) -> Result<Aggregate> {
+        let mut depth = 0;
+        let mut volatile = false;
+        let mut expansion = None;
+        for (i, token) in self.tokens.as_slice().iter().enumerate() {
+            match token {
+                Token::LParen => depth += 1,
+                Token::RParen if depth == 0 => {
+                    if volatile {
+                        // Bound the total expansion of nested macro calls.
+                        self.expanded_tokens += i + 1;
+                        if self.expanded_tokens > 65536 {
+                            return Err("macro expansion limit".into());
+                        }
+                        expansion = Some(self.tokens.as_slice()[..=i].to_vec());
+                    }
+                    break;
+                }
+                Token::RParen => depth -= 1,
+                Token::Word(_)
+                    if matches!(self.tokens.as_slice().get(i + 1), Some(Token::LParen))
+                        && (self.at_keyword(i, "random") || self.at_keyword(i, "setseed")) =>
+                {
+                    volatile = true;
+                }
+                _ => {}
+            }
+        }
+        let start = self.inputs.len();
+        let position = self.parameters.as_ref().map(|p| p.highest_position);
+        let (arg, weight) = self.weighted_args()?;
+        let denominator = if let Some(tokens) = expansion {
+            // Reuse positional parameter slots, including anonymous placeholders.
+            if let (Some(params), Some(position)) = (&mut self.parameters, position) {
+                params.highest_position = position;
+            }
+            let rest = std::mem::replace(&mut self.tokens, tokens.into_iter());
+            let args = self.weighted_args()?;
+            self.tokens = rest;
+            // DuckDB executes the outermost scalar input before the innermost.
+            let inputs = &mut self.inputs[start..];
+            if inputs.len() > 1 {
+                inputs.swap(0, inputs.len() - 1);
+            }
+            Some(Box::new(args))
+        } else {
+            None
+        };
+        Ok(Aggregate::reduction(
+            arg,
+            Reduction::WeightedAvg {
+                weight: Box::new(weight),
+                denominator,
+                totals: vec![],
+            },
+        ))
+    }
+
     pub(super) fn reduction(&mut self) -> Result<Option<Aggregate>> {
+        if self.function("weighted_avg") || self.function("wavg") {
+            return self.weighted_average().map(Some);
+        }
         let kind = if self.function("avg") || self.function("mean") {
             Reduction::Avg {
                 counts: vec![],
                 integer: false,
             }
         } else if self.function("first") || self.function("arbitrary") {
-            Reduction::First(0)
+            return self.positional(Endpoint::First);
         } else if self.function("last") {
-            Reduction::Last
+            return self.positional(Endpoint::Last);
         } else if self.function("any_value") {
-            Reduction::AnyValue
+            return self.positional(Endpoint::AnyValue);
         } else if self.function("bool_and") {
             Reduction::BoolAnd
         } else if self.function("bool_or") {
@@ -113,13 +280,14 @@ impl Parser {
 impl Reduction {
     pub(super) fn bind_type(&mut self, input: Type) -> Result<Type> {
         match self {
+            Self::WeightedAvg { .. } => {
+                check_numeric(input)?;
+                Ok(Type::Double)
+            }
             Self::Avg { integer, .. } => {
                 *integer = input.integer();
-                if *integer || matches!(input, Type::Float | Type::Double | Type::Null) {
-                    Ok(Type::Double)
-                } else {
-                    Err("expected numeric argument".into())
-                }
+                check_numeric(input)?;
+                Ok(Type::Double)
             }
             Self::BoolAnd | Self::BoolOr => match input {
                 Type::Bool | Type::Null => Ok(Type::Bool),
@@ -138,14 +306,7 @@ impl Reduction {
         group: usize,
     ) -> Result<()> {
         match self {
-            Self::First(seen) => {
-                // Group indexes are allocated in encounter order. A first NULL is final.
-                if group == *seen {
-                    *seen += 1;
-                    *state = value;
-                }
-            }
-            Self::Last => *state = value,
+            Self::Positional(position) => position.update(state, value, row, group)?,
             Self::ArgExtreme { key, max, best } => {
                 let candidate = key.eval(row)?;
                 if best.len() == group {
@@ -165,27 +326,42 @@ impl Reduction {
                     *state = value;
                 }
             }
-            _ if value == Value::Null => (),
-            Self::AnyValue => {
-                if *state == Value::Null {
-                    *state = value;
+            Self::WeightedAvg {
+                weight,
+                denominator,
+                totals,
+            } => {
+                if denominator.is_none() && value == Value::Null {
+                    return Ok(());
+                }
+                if group >= totals.len() {
+                    totals.resize(group + 1, Value::Null);
+                }
+                let w = weight.eval(row)?;
+                if value != Value::Null && w != Value::Null {
+                    let product = value.binary(&Token::Mul, &w)?;
+                    accumulate(state, product.ty().integer(), product)?;
+                }
+                let total_weight = match denominator {
+                    Some(args) if args.0.eval(row)? != Value::Null => args.1.eval(row)?,
+                    Some(_) => Value::Int(0),
+                    None => w,
+                };
+                if total_weight != Value::Null {
+                    accumulate(
+                        &mut totals[group],
+                        total_weight.ty().integer(),
+                        total_weight,
+                    )?;
                 }
             }
+            _ if value == Value::Null => (),
             Self::Avg { counts, integer } => {
                 if group >= counts.len() {
                     counts.resize(group + 1, 0);
                 }
                 counts[group] += 1;
-                let n = value.cast(if *integer {
-                    Type::HugeInt
-                } else {
-                    Type::Double
-                })?;
-                *state = if *state == Value::Null {
-                    n
-                } else {
-                    state.clone().binary(&Token::Plus, n)?
-                };
+                accumulate(state, *integer, value)?;
             }
             Self::BoolAnd | Self::BoolOr => {
                 let Value::Bool(b) = value else {
@@ -219,4 +395,22 @@ impl Reduction {
         }
         Ok(())
     }
+}
+
+pub(super) fn check_numeric(ty: Type) -> Result<()> {
+    if ty.integer() || matches!(ty, Type::Float | Type::Double | Type::Null) {
+        Ok(())
+    } else {
+        Err("expected numeric argument".into())
+    }
+}
+
+fn accumulate(sum: &mut Value, integer: bool, value: Value) -> Result<()> {
+    let n = value.cast(if integer { Type::HugeInt } else { Type::Double })?;
+    *sum = if *sum == Value::Null {
+        n
+    } else {
+        sum.binary(&Token::Plus, &n)?
+    };
+    Ok(())
 }
