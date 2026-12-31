@@ -29,6 +29,19 @@ fn seeded_rows_and_percentage_resampling() {
 }
 
 #[test]
+fn computed_insert_preserves_sampled_rows() {
+    assert_eq!(
+        rows(
+            "create table src as select i from range(10) t(i);
+              create table dst(i bigint, v varchar);
+              insert into dst select i, concat('x', i) from src using sample 5 (reservoir,42);
+              select * from dst order by i"
+        ),
+        [3, 4, 5, 7, 9].map(|i| vec![BigInt(i), Text(format!("x{i}"))])
+    );
+}
+
+#[test]
 fn connection_stream_and_explicit_seed_are_independent() {
     let mut db = Session::default();
     for _ in 0..2 {
