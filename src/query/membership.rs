@@ -1000,15 +1000,6 @@ impl Probe {
         for expr in probe.filter.iter_mut().chain(&mut probe.projection) {
             expr.bind_scope(names, &mut [], 0, columns.len(), columns)?;
         }
-        // Bind all references, but reserve streams only for live expressions.
-        if probe.limit != 0 {
-            if let Some(filter) = &probe.filter {
-                filter.initialize_random();
-            }
-            if !probe.skip_projection {
-                probe.projection[0].initialize_random();
-            }
-        }
         if probe.scalar_type.is_some() {
             let ty = probe.projection[0].ty(columns);
             if ty == Type::Mixed {
@@ -1017,6 +1008,26 @@ impl Probe {
             probe.scalar_type = Some(ty);
         }
         Ok(probe)
+    }
+
+    pub(crate) fn is_volatile(&self) -> bool {
+        self.filter
+            .iter()
+            .chain(&self.projection)
+            .any(Expr::is_volatile)
+    }
+
+    // Check volatility across the whole probe, but reserve streams only
+    // for expressions that survive binding and projection pruning.
+    pub(crate) fn initialize_random(&self) {
+        if self.limit != 0 {
+            if let Some(filter) = &self.filter {
+                filter.initialize_random();
+            }
+            if !self.skip_projection {
+                self.projection[0].initialize_random();
+            }
+        }
     }
 
     pub(crate) fn ty(&self) -> Type {
@@ -1050,6 +1061,7 @@ impl Probe {
     }
 
     fn materialize(&self, rows: &[crate::Row]) -> Result<Prepared> {
+        self.initialize_random();
         let mut count: usize = 0;
         let mut value = Value::Null;
         for row in rows {
