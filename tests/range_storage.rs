@@ -162,6 +162,92 @@ fn range_aggregates_bind_the_visible_column_name() {
 }
 
 #[test]
+fn checked_addition_preserves_mask_copies_and_rollback() {
+    let mut db = Session::default().load_temporary().unwrap();
+    db.execute_one("create table t as select * from generate_series(1000000,0,-1) r(i)")
+        .unwrap();
+    let shift = "update t set i=i+9223372036853775808";
+    assert_eq!(db.execute_one(shift).unwrap_err(), "integer overflow");
+    assert_eq!(
+        db.execute_one("select * from t limit 2").unwrap().rows,
+        [vec![BigInt(1_000_000)], vec![BigInt(999_999)]]
+    );
+    db.execute(
+        "update t set i=null where i=1000000;
+                create table saved as select * from t;
+                begin",
+    )
+    .unwrap();
+    let affected = [vec![BigInt(1_000_001)]];
+    assert_eq!(
+        db.execute_one("update t as a set i=-3+a.i").unwrap().rows,
+        affected
+    );
+    let totals = "select count(i),sum(i) from t";
+    assert_eq!(
+        db.execute_one(totals).unwrap().rows,
+        [vec![BigInt(1_000_000), HugeInt(499_996_500_000)]]
+    );
+    db.execute_one("rollback").unwrap();
+    assert_eq!(
+        db.execute_one(totals).unwrap().rows,
+        [vec![BigInt(1_000_000), HugeInt(499_999_500_000)]]
+    );
+    assert_eq!(db.execute_one(shift).unwrap().rows, affected);
+    let mut db = db.restart().unwrap();
+    assert_eq!(
+        db.execute_one("update t set i=i+1").unwrap_err(),
+        "integer overflow"
+    );
+    assert_eq!(
+        db.execute_one("select * from t limit 2").unwrap().rows,
+        [vec![Null], vec![BigInt(i64::MAX)]]
+    );
+    assert_eq!(
+        db.execute_one(totals).unwrap().rows,
+        [vec![
+            BigInt(1_000_000),
+            HugeInt(9_223_372_036_854_275_807_500_000)
+        ]]
+    );
+    assert_eq!(
+        db.execute_one("select * from saved limit 2").unwrap().rows,
+        [vec![Null], vec![BigInt(999_999)]]
+    );
+    db.execute_one("update t set i=null").unwrap();
+    assert_eq!(db.execute_one("update t set i=i+1").unwrap().rows, affected);
+    assert_eq!(
+        db.execute_one(totals).unwrap().rows,
+        [vec![BigInt(0), Null]]
+    );
+}
+
+#[test]
+fn addition_checks_the_last_value_and_rejects_nonuniform_edits() {
+    let mut db = Session::default();
+    db.execute_one("create table t as select * from range(1000001) r(i)")
+        .unwrap();
+    assert_eq!(
+        db.execute_one("update t set i=i+9223372036853775808")
+            .unwrap_err(),
+        "integer overflow"
+    );
+    for sql in [
+        "update t set i=i+1 where i>0",
+        "update t set i=i+1 returning i",
+        "update t set i=i+i",
+        "update t set i=missing+1",
+        "update t set i=i+1.5",
+    ] {
+        assert!(db.execute_one(sql).is_err(), "{sql}");
+    }
+    assert_eq!(
+        db.execute_one("select sum(i) from t").unwrap().rows,
+        [vec![HugeInt(500_000_500_000)]]
+    );
+}
+
+#[test]
 fn scalar_projection_pruning_and_range_counts_coexist() {
     let mut db = Session::default();
     db.execute("create table t as select * from range(1000001) r(i);

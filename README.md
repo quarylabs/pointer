@@ -166,7 +166,9 @@ For a single BIGINT range or generate_series above one million rows, direct
 CREATE TABLE AS can store up to 64 million rows as bounds and an optional
 NULL bitmap. Identity copies share the snapshot. A projection of the form
 `CASE WHEN predicate THEN NULL ELSE i END` or an `UPDATE ... SET i=NULL`
-creates a new bitmap. These tables support direct COUNT and SUM, and
+creates a new bitmap. Unfiltered addition of an INT or BIGINT literal
+(`UPDATE t SET i=i+1`) checks non-NULL bounds before shifting the range
+and shares the existing bitmap. These tables support direct COUNT and SUM, and
 `SELECT *` pages with a bounded LIMIT. Other scans and edits that require
 expansion still fail rather than bypassing the materialization limit.
 
