@@ -1831,6 +1831,29 @@ fn derived_union_cte_shadows_outer_source_without_hiding_outer_slots() {
 }
 
 #[test]
+fn independent_union_sums_preserve_seeded_stream_order() {
+    let mut db = Session::default();
+    for (query, expected) in [
+        (
+            "select sum(random()) from (with nums as (select 1 as i)
+          select i from nums union all select 2) t(x)",
+            1.4208285457150938,
+        ),
+        (
+            "select sum(x) from (with nums as (select 1 as i)
+          select random() from nums union all select 2*r from (select random() as r) u) t(x)",
+            1.6307413837483358,
+        ),
+    ] {
+        db.execute("set threads=1; select setseed(0.42)").unwrap();
+        assert_eq!(
+            db.execute_one(&format!("select ({query})")).unwrap().rows,
+            [vec![Real(expected)]]
+        );
+    }
+}
+
+#[test]
 fn derived_union_sum_binds_every_arm_per_row() {
     let mut db = Session::default();
     for arms in [

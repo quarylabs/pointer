@@ -114,7 +114,8 @@ qualified names fall back to the outer row if the inner alias lacks that column.
 These probes scan a statement snapshot
 until the first true predicate, without evaluating the projection.
 A scalar non-DISTINCT SUM over a single-column derived UNION ALL can reference
-outer columns in each simple SELECT arm's projection and WHERE. Each arm
+outer columns in each simple SELECT arm's projection and WHERE. This path
+excludes volatile projections, predicates and SUM arguments. Each arm
 binds its local columns first. LIMIT applies to the resulting aggregate row.
 No other correlation
 inside FROM, inner JOIN conditions, grouped, other aggregate, ordered, DISTINCT, QUALIFY, OFFSET or set queries.

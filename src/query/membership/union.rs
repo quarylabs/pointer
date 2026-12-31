@@ -54,20 +54,17 @@ pub(super) fn supported(query: &Query) -> bool {
     let Relation::Derived(input) = &source.first.relation else {
         return false;
     };
+    let [Item::Aggregate(agg, _)] = items.as_slice() else {
+        return false;
+    };
+    // The ordinary executor schedules volatile expressions alongside each
+    // source. Snapshotting all arms first would reorder seeded streams.
     query.inputs.is_empty()
         && query.order.is_empty()
         && query.offset.is_none()
-        && matches!(
-            items.as_slice(),
-            [Item::Aggregate(
-                Aggregate {
-                    kind: AggregateKind::Sum,
-                    distinct: false,
-                    ..
-                },
-                _
-            )]
-        )
+        && matches!(agg.kind, AggregateKind::Sum)
+        && !agg.distinct
+        && !agg.arg.is_volatile()
         && source.joins.is_empty()
         && source.first.columns.len() <= 1
         && input.inputs.is_empty()
@@ -77,8 +74,9 @@ pub(super) fn supported(query: &Query) -> bool {
         && input.terms.len() > 1
         && input.terms.iter().all(|term| {
             matches!(term,
-                Term::Select { items, group: None, qualify: None, distinct: false, .. }
-                if matches!(items.as_slice(), [Item::Expression(..)]))
+                Term::Select { items, filter, group: None, qualify: None, distinct: false, .. }
+                if matches!(items.as_slice(), [Item::Expression(expr, _)] if !expr.is_volatile())
+                    && !filter.as_ref().is_some_and(Expr::is_volatile))
         })
 }
 
@@ -186,13 +184,6 @@ impl Plan {
         }
         if ty == Type::Mixed {
             return Err("incompatible IN input types".into());
-        }
-        if self.limit != 0 {
-            for arm in &arms {
-                for expr in arm.filter.iter().chain([&arm.projection]) {
-                    expr.initialize_random();
-                }
-            }
         }
         let remaining = (!outer.is_empty()).then(|| self.remaining.clone());
         Probe {
