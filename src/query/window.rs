@@ -38,6 +38,7 @@ impl Predicate {
             }
             Self::Leaf(expr, slots) => {
                 expr.bind_scope(names, aliases, offset, input_width, columns)?;
+                expr.initialize_random();
                 for alias in aliases {
                     if std::mem::take(&mut alias.used) {
                         slots.push(alias.slot);
@@ -90,7 +91,7 @@ fn independent_output(expr: &Expr) -> bool {
         Expr::Scalar(_) => true,
         Expr::Cast(x, _) | Expr::Neg(x) | Expr::Abs(x) => independent_output(x),
         Expr::Binary(l, _, r) => independent_output(l) && independent_output(r),
-        _ => expr.depends_only_on(crate::DependencyScope::Constant),
+        _ => expr.depends_only_on(None),
     }
 }
 

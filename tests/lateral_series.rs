@@ -273,6 +273,16 @@ fn scalar_subqueries_do_not_make_series_joins_lateral() {
 }
 
 #[test]
+fn earlier_range_bounds_can_seed_later_bounds() {
+    let mut db = Session::default();
+    db.execute_one("select setseed(0)").unwrap();
+    let out = db.execute_one(
+        "from range(coalesce(setseed(0.42), 0), case when random()<0.5 then 1 else 2 end) order by all",
+    ).unwrap();
+    assert_eq!(out.rows, [vec![BigInt(0)], vec![BigInt(1)]]);
+}
+
+#[test]
 fn ordinality_restarts_per_input_before_sorting() {
     let out = Session::default()
         .execute_one(
