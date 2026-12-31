@@ -74,7 +74,11 @@ impl InputType {
 
     pub(super) fn of(expr: &Expr, runtime: Type) -> Self {
         match expr {
-            Expr::Scalar(cell) => cell.get().map_or(Self::Native(runtime), |v| v.0),
+            Expr::Scalar(cell) => cell
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map_or(Self::Native(runtime), |v| v.0),
             Expr::Decimal(_, width, scale) => Self::Decimal(*width, *scale),
             Expr::Literal(value) => Self::Native(value.ty()),
             Expr::SetSeed(..) => Self::Native(Type::Null),
@@ -191,7 +195,7 @@ impl Template {
     ) -> Result<Option<Box<InsertReturning>>> {
         Ok(match command {
             Command::BindError(message) => return Err(message.into()),
-            Command::Sql(
+            Command::Sql(action, threads, _, mut lookups, _) => match *action {
                 SqlAction::Statement(Statement::Insert(
                     table,
                     columns,
@@ -199,57 +203,54 @@ impl Template {
                     alias,
                     conflict,
                     items,
-                )),
-                threads,
-                _,
-                mut lookups,
-                _,
-            ) if !items.is_empty() || params.source_membership => {
-                let can_reuse = conflict.is_none()
-                    && params.returning_lookup_start == 0
-                    && !params.source_division_lookup;
-                let returning = if items.is_empty() {
-                    vec![]
-                } else {
-                    lookups.variables.split_off(params.returning_lookup_start)
-                };
-                if params.source_membership {
-                    // These slots belong only to the PREPARE binder, never EXECUTE.
-                    for slot in params
-                        .slots
-                        .values()
-                        .chain(lookups.variables.iter().map(|lookup| &lookup.value))
-                    {
-                        slot.get_or_init(|| (Type::Null, Value::Null));
+                )) if !items.is_empty() || params.source_membership => {
+                    let can_reuse = conflict.is_none()
+                        && params.returning_lookup_start == 0
+                        && !params.source_division_lookup;
+                    let returning = if items.is_empty() {
+                        vec![]
+                    } else {
+                        lookups.variables.split_off(params.returning_lookup_start)
+                    };
+                    if params.source_membership {
+                        // These slots belong only to the PREPARE binder, never EXECUTE.
+                        for slot in params
+                            .slots
+                            .values()
+                            .chain(lookups.variables.iter().map(|lookup| &lookup.value))
+                        {
+                            slot.get_or_init(|| (Type::Null, Value::Null));
+                        }
                     }
+                    Some(Box::new(InsertReturning {
+                        columns,
+                        source,
+                        slots: params.slots.clone(),
+                        membership: params.source_membership,
+                        can_reuse,
+                        threads,
+                        // Source and conflict lookups can still depend on EXECUTE arguments.
+                        lookups: Lookups {
+                            variables: returning,
+                            division: lookups.division,
+                        },
+                        table,
+                        alias,
+                        items,
+                        has_parameter: params.returning_parameter,
+                    }))
                 }
-                Some(Box::new(InsertReturning {
-                    columns,
-                    source,
-                    slots: params.slots.clone(),
-                    membership: params.source_membership,
-                    can_reuse,
-                    threads,
-                    // Source and conflict lookups can still depend on EXECUTE arguments.
-                    lookups: Lookups {
-                        variables: returning,
-                        division: lookups.division,
-                    },
-                    table,
-                    alias,
-                    items,
-                    has_parameter: params.returning_parameter,
-                }))
-            }
-            Command::Sql(SqlAction::Statement(stmt), threads, _, _, _) => {
-                *result_types = type_list(Entry::result_types(
-                    stmt,
-                    params,
-                    &self.tokens,
-                    threads.is_some(),
-                ));
-                None
-            }
+                SqlAction::Statement(stmt) => {
+                    *result_types = type_list(Entry::result_types(
+                        stmt,
+                        params,
+                        &self.tokens,
+                        threads.is_some(),
+                    ));
+                    None
+                }
+                _ => None,
+            },
             _ => None,
         })
     }
@@ -564,13 +565,8 @@ impl Session {
                 }
                 // A changed argument type or target schema forces a fresh bind.
                 if let Some(bound) = bound
-                    && let Command::Sql(
-                        SqlAction::Statement(Statement::Insert(name, ..)),
-                        _,
-                        _,
-                        lookups,
-                        _,
-                    ) = &mut command
+                    && let Command::Sql(action, _, _, lookups, _) = &mut command
+                    && let SqlAction::Statement(Statement::Insert(name, ..)) = action.as_ref()
                     && self.with_catalog(true, |catalog, _| {
                         Ok(catalog
                             .tables
