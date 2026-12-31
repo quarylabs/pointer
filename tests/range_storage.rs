@@ -223,3 +223,15 @@ fn range_ctas_uses_statement_ctes() {
         [[BigInt(1_000_000)]]
     );
 }
+
+#[test]
+fn range_counts_allow_labels_but_constant_only_queries_still_need_rows() {
+    let mut db = Session::default();
+    db.execute("create table t as select * from range(1000001)")
+        .unwrap();
+    assert_eq!(
+        db.execute_one("select 't', count(*) from t").unwrap().rows,
+        [[Text("t".into()), BigInt(1_000_001)]]
+    );
+    assert!(db.execute_one("select 't' from t").is_err());
+}

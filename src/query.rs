@@ -2580,7 +2580,13 @@ impl Catalog {
             && filter.is_none()
             && group.is_none()
             && qualify.is_none()
-            && items.iter().all(|item| matches!(item, Item::Aggregate(..)))
+            && items.iter().any(|item| matches!(item, Item::Aggregate(..)))
+            && items.iter().all(|item| {
+                matches!(
+                    item,
+                    Item::Aggregate(..) | Item::Expression(Expr::Literal(_), _)
+                )
+            })
             && single
             && let Relation::Table(name) = &sources[0].first.relation
             && let Some(table) = self.tables.get(name)
