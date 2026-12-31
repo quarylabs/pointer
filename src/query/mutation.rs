@@ -295,6 +295,8 @@ impl StoredTable {
     }
 
     pub(super) fn install_batch(&mut self, batch: Arc<super::compact::Batch>) {
+        // An older snapshot can still initialize its dense IDs at the old length.
+        self.versions = Default::default();
         self.next_id += batch.len as u64;
         self.batch = Some(batch);
     }

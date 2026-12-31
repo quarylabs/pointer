@@ -256,6 +256,32 @@ mod tests {
     }
 
     #[test]
+    fn old_snapshot_cannot_shorten_compact_insert_ids() {
+        let mut db = Session::default();
+        db.execute(
+            "create table s as select i from range(3) r(i);
+             create table t(k bigint, v varchar);
+             insert into t values (10,'ten')",
+        )
+        .unwrap();
+        let mut reader = db.connect();
+        reader.execute("begin; select * from t").unwrap();
+        db.execute(
+            "alter table t rename to u;
+             insert into u select i, concat('n', i) from s",
+        )
+        .unwrap();
+        reader
+            .execute("create index oldidx on t(k); rollback")
+            .unwrap();
+        db.execute("create index newidx on u(k)").unwrap();
+        assert_eq!(
+            check(&mut db, "select v from u where k=2", Some(1)),
+            [vec![Value::Text("n2".into())]]
+        );
+    }
+
+    #[test]
     fn index_covers_compact_rows_and_later_computed_inserts() {
         let mut db = Session::default();
         db.execute(
