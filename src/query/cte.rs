@@ -103,7 +103,9 @@ impl Query {
                             }
                             Relation::Derived(q) => names.extend(q.dependencies().0),
                             Relation::Range(..)
+                            | Relation::Tokenize(_)
                             | Relation::Autocomplete(_)
+                            | Relation::Csv(_)
                             | Relation::DatabaseSize => {}
                         }
                     }

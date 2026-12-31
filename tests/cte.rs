@@ -260,3 +260,58 @@ fn scalar_and_exists_refresh_on_each_recursive_iteration() {
         .unwrap();
     assert_eq!(out.rows, [vec![Int(1)], vec![Int(2)], vec![Int(3)]]);
 }
+
+#[test]
+fn computed_insert_reads_the_shadowing_cte() {
+    let mut db = Session::default();
+    db.execute(
+        "create table src as select i from range(2) r(i);
+                create table dst(i bigint, v varchar)",
+    )
+    .unwrap();
+    db.execute_one(
+        "insert into dst with src(i) as (select 42::bigint)
+                    select i, concat('v', i) from src",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select * from dst").unwrap().rows,
+        [vec![BigInt(42), Text("v42".into())]]
+    );
+}
+
+#[test]
+fn recursive_member_continues_the_seeded_random_stream() {
+    let mut db = Session::default();
+    db.execute_one("select setseed(0.5)").unwrap();
+    let out = db
+        .execute_one(
+            "with recursive r(i,x) as (select 1, 0::double union all
+         select i+1, random() from r where i<4) select i,x from r order by i",
+        )
+        .unwrap();
+    assert_eq!(
+        out.rows,
+        [
+            vec![Int(1), Real(0.0)],
+            vec![Int(2), Real(0.8511131886287325)],
+            vec![Int(3), Real(0.5648600187307824)],
+            vec![Int(4), Real(0.06413051319743243)],
+        ]
+    );
+}
+
+#[test]
+fn csv_cte_preserves_hidden_sort_keys() {
+    let mut db = Session::with_csv_reader(|_| Ok("id,name\n2,Bob\n1,Ada\n".into()));
+    let out = db
+        .execute_one(
+            "with people as (select * from read_csv('people.csv'))
+             select name from people order by id + 1",
+        )
+        .unwrap();
+    assert_eq!(
+        out.rows,
+        [vec![Text("Ada".into())], vec![Text("Bob".into())]]
+    );
+}

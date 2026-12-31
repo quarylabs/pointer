@@ -1,6 +1,28 @@
 use pointer::Session;
 
 #[test]
+fn input_order_breaks_ties_without_splitting_computed_peers() {
+    let out = Session::default()
+        .execute_one(
+            "select i,
+                row_number() over (partition by p order by i%6),
+                rank() over (partition by p order by i%6),
+                dense_rank() over (partition by p order by i%6)
+             from (select i, i%2 as p from range(120) t(i)) s order by i",
+        )
+        .unwrap();
+    assert_eq!(out.rows.len(), 120);
+    for (i, row) in out.rows.iter().enumerate() {
+        let group = (i % 6) / 2;
+        let rank = group * 20 + 1;
+        assert_eq!(
+            row.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            [i, rank + i / 6, rank, group + 1].map(|n| n.to_string())
+        );
+    }
+}
+
+#[test]
 fn qualify_ranks_after_where_before_outer_sort_and_limit() {
     check(
         "select i, row_number() over (partition by i%2 order by i desc) as rn
@@ -274,5 +296,38 @@ fn qualify_disjunction_skips_alias_behind_false_guard() {
         "select cast(s as int) as n from (values ('1'), ('bad'), ('3')) t(s)
          qualify (row_number() over () = 1 and n > 0) or s = '3'",
         &["1", "3"],
+    );
+}
+
+#[test]
+fn percent_rank_uses_first_peer_and_full_partition_size() {
+    check(
+        "select id, percent_rank() over (partition by p order by v desc nulls first)
+         from (values (1,null,3),(2,1,5),(3,null,null),(4,null,3),(5,1,4),
+                      (6,2,0),(7,null,null),(8,null,1)) t(id,p,v) order by id",
+        &[
+            "1,0.5", "2,0.0", "3,0.0", "4,0.5", "5,1.0", "6,0.0", "7,0.0", "8,1.0",
+        ],
+    );
+    check(
+        "select percent_rank() over () from range(2)",
+        &["0.0", "0.0"],
+    );
+    check("select percent_rank() over () from range(0)", &[]);
+}
+
+#[test]
+fn percent_rank_keeps_fractions_in_qualify_and_derived_tables() {
+    check(
+        "select i, r from (select i, percent_rank() over (order by i) as r
+         from range(6) t(i) where i < 5 qualify r > 0
+         and percent_rank() over (order by i desc) > 0.5) s order by i",
+        &["1,0.25"],
+    );
+    check(
+        "select percent_rank() over (order by i)
+         from (select * from range(0) t(i) union all select * from range(3) t(i))
+         order by 1 desc",
+        &["1.0", "0.5", "0.0"],
     );
 }
