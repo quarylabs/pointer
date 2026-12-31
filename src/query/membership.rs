@@ -1,12 +1,13 @@
 use super::{
-    Catalog, Destination, Expr, GroupKey, HashSet, Parser, Query, Result, Token, Type, Value,
+    Catalog, Destination, Expr, GroupKey, HashSet, InputType, Parser, Query, Result, Token, Type,
+    Value,
 };
 use std::sync::{Arc, Mutex};
 
 // Recursive members reuse the parsed expressions but refresh their inputs each iteration.
 type Column = Arc<Mutex<Option<(Type, Vec<Value>)>>>;
 
-pub(crate) type Scalar = Arc<Mutex<Option<(Type, Value)>>>;
+pub(crate) type Scalar = Arc<Mutex<Option<(InputType, Value)>>>;
 
 #[derive(Clone)]
 enum Target {
@@ -47,7 +48,7 @@ impl ProjectionScope<'_> {
     fn projection_type(&self, expr: &Expr) -> Option<Type> {
         use super::{Item, Term};
         match expr {
-            Expr::Literal(v) => Some(v.ty()),
+            Expr::Literal(v) | Expr::Decimal(v, ..) => Some(v.ty()),
             Expr::Cast(_, ty) => Some(*ty),
             Expr::Neg(x) if x.literal_expression() => {
                 let ty = self.projection_type(x)?;
@@ -133,6 +134,10 @@ impl Fallback {
 }
 
 impl Input {
+    pub(super) fn reads_table(&self) -> bool {
+        self.query.reads_table()
+    }
+
     pub(super) fn is_scalar(&self) -> bool {
         matches!(self.target, Target::Scalar(_))
     }
@@ -299,6 +304,13 @@ impl Input {
     }
 
     pub(crate) fn materialize(self, scope: &Catalog, catalog: &Catalog) -> Result<()> {
+        // A sibling UNION branch must not determine an unresolved input's
+        // comparison type. Still bind every branch and validate its width.
+        let unresolved = scope.schema_only && self.query.untyped_input();
+        let signature = match self.target {
+            Target::Scalar(_) => self.query.scalar_input(),
+            _ => None,
+        };
         let table = if self.unused || matches!(self.target, Target::Exists(_)) {
             scope.scoped_query(self.query, catalog, Destination::exists(), None)?
         } else {
@@ -306,8 +318,10 @@ impl Input {
         };
         let column = match self.target {
             Target::Exists(cell) => {
-                *cell.lock().unwrap() =
-                    Some((Type::Bool, Value::Bool(!table.data.rows.is_empty())));
+                *cell.lock().unwrap() = Some((
+                    InputType::Native(Type::Bool),
+                    Value::Bool(!table.data.rows.is_empty()),
+                ));
                 return Ok(());
             }
             Target::Scalar(cell) => {
@@ -329,8 +343,10 @@ impl Input {
                     .flatten()
                     .next()
                     .unwrap_or(Value::Null);
-                let ty = *ty;
-                *cell.lock().unwrap() = Some((ty, coerce(value, ty)?));
+                let input = signature
+                    .filter(|s| s.runtime() == *ty)
+                    .unwrap_or(InputType::Native(*ty));
+                *cell.lock().unwrap() = Some((input, coerce(value, *ty)?));
                 return Ok(());
             }
             Target::Membership(column) => column,
@@ -338,9 +354,32 @@ impl Input {
         let [ty] = table.types.as_slice() else {
             return Err("IN query must return one column".into());
         };
+        let ty = if unresolved { Type::Null } else { *ty };
         let data: Vec<_> = table.data.rows.into_iter().flatten().collect();
-        *column.lock().unwrap() = Some((*ty, data));
+        *column.lock().unwrap() = Some((ty, data));
         Ok(())
+    }
+}
+
+impl Expr {
+    pub(super) fn untyped_parameter(&self) -> bool {
+        matches!(self, Self::Parameter(slot) if slot.get().is_none_or(|(ty, _)| *ty == Type::Null))
+    }
+}
+
+impl Query {
+    fn untyped_input(&self) -> bool {
+        self.terms.iter().any(|term| match term {
+            super::Term::Grouped(query) => query.untyped_input(),
+            super::Term::Values(rows) => rows
+                .iter()
+                .any(|row| matches!(row.as_slice(), [expr] if expr.untyped_parameter())),
+            super::Term::Select { items, .. } => matches!(
+                items.as_slice(),
+                [super::Item::Expression(expr, _)] if expr.untyped_parameter()
+            ),
+            _ => false,
+        })
     }
 }
 
@@ -419,6 +458,7 @@ impl Parser {
     }
 
     pub(crate) fn scalar_input(&mut self, depth: u8, exists: bool) -> Result<Expr> {
+        self.has_query_input = true;
         let query = self.nested_input(depth)?;
         let cell = Scalar::default();
         let target = if exists {
@@ -437,6 +477,7 @@ impl Parser {
     }
 
     pub(crate) fn membership(&mut self, probe: Expr, depth: u8) -> Result<Expr> {
+        self.has_query_input = true;
         let negated = self.keyword("not");
         self.require("in")?;
         let list = self.eat(Token::LBracket);
@@ -560,6 +601,56 @@ pub(super) fn coerce(value: Value, ty: Type) -> Result<Value> {
 }
 
 impl Predicate {
+    pub(super) fn infer_parameters(&self, binder: &mut super::SourceParameters) -> Option<Type> {
+        let mut pending = Vec::new();
+        let mut input = InputType::Native(Type::Null);
+        let mut operand = |expr: &Expr, input: &mut InputType| {
+            if let Expr::Parameter(slot) = expr {
+                binder.defer(slot);
+                pending.push(slot.index);
+                Some(Type::Null)
+            } else {
+                let ty = binder.infer(expr)?;
+                *input = input.combine(InputType::of(expr, ty), None);
+                Some(ty)
+            }
+        };
+        let probe = operand(&self.probe, &mut input)?;
+        let ty = match &self.candidates {
+            Candidates::Query(column) => {
+                comparison_type(probe, column.lock().unwrap().as_ref()?.0).ok()?
+            }
+            Candidates::Expressions(xs) => {
+                let mut ty = probe;
+                for x in xs {
+                    ty = comparison_with(ty, operand(x, &mut input)?, input_type).ok()?;
+                }
+                ty
+            }
+            Candidates::List(xs, _) => {
+                // A list binds its elements before comparing them with the probe.
+                input = InputType::Native(Type::Null);
+                let mut element = Type::Null;
+                for x in xs {
+                    element = comparison_type(element, operand(x, &mut input)?).ok()?;
+                }
+                if element == Type::Null && !pending.is_empty() {
+                    return None;
+                }
+                comparison_type(probe, element).ok()?;
+                element
+            }
+            Candidates::Bound(_) => return None,
+        };
+        if ty != Type::Double || !matches!(input, InputType::Decimal(..)) {
+            input = InputType::Native(ty);
+        }
+        for slot in pending {
+            binder.coerce(slot, input)?;
+        }
+        Some(Type::Bool)
+    }
+
     pub(super) fn default_sql(&self) -> Result<String> {
         let (items, open, close) = match &self.candidates {
             Candidates::Expressions(xs) => (xs, "(", ")"),
@@ -673,7 +764,7 @@ impl Predicate {
                     } else if probe != Value::Null {
                         matched |= probe.compare(&value)?.is_eq();
                         // Constant probes and filters can stop at the first match.
-                        if (filter || matches!(self.probe, Expr::Literal(_)))
+                        if (filter || matches!(self.probe, Expr::Literal(_) | Expr::Decimal(..)))
                             && matched
                             && matches!(self.candidates, Candidates::Expressions(_))
                         {

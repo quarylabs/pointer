@@ -38,7 +38,7 @@ pub struct Session {
     random: random::Connection,
     default_null_order: query::NullOrder,
     temporary_owner: bool,
-    variables: HashMap<String, (Type, Value)>,
+    variables: HashMap<String, prepared::Slot>,
     prepared: HashMap<String, prepared::Template>,
     committed: Arc<Mutex<Catalog>>,
     transaction: Option<Transaction>,
@@ -76,6 +76,7 @@ struct Parser {
     random: random::Connection,
     bind_error: Option<&'static str>,
     inputs: Vec<membership::Input>,
+    has_query_input: bool,
     query_depth: u8,
     expanded_tokens: usize,
     outer_depth: u8,
@@ -160,9 +161,9 @@ impl Parser {
             if let [Token::Number(n, false), rest @ ..] = self.tokens.as_slice()
                 && !matches!(rest.first(), Some(Token::DoubleColon))
             {
-                let value = Value::number(&format!("-{n}"))?;
+                let value = Expr::number(&format!("-{n}"))?;
                 self.tokens.next();
-                Expr::Literal(value)
+                value
             } else {
                 Expr::Neg(Box::new(self.expr(7, depth + 1)?))
             }
@@ -244,7 +245,7 @@ impl Parser {
         } else {
             match self.tokens.next() {
                 Some(Token::Placeholder(key)) => self.placeholder(&key)?,
-                Some(Token::Number(n, false)) => Expr::Literal(Value::number(&n)?),
+                Some(Token::Number(n, false)) => Expr::number(&n)?,
                 Some(Token::SingleQuotedString(s)) => Expr::Literal(Value::Text(s)),
                 Some(Token::DollarQuotedString(s)) => Expr::Literal(Value::Text(s.value)),
                 Some(Token::Word(w)) => {
@@ -429,6 +430,7 @@ enum Expr {
     Distinct(Box<Expr>, Box<Expr>, bool),
 
     Literal(Value),
+    Decimal(Value, usize, usize),
     Neg(Box<Expr>),
     Regex(Box<regexp::Call>),
     Abs(Box<Expr>),
@@ -486,6 +488,21 @@ enum Dependency {
 }
 
 impl Expr {
+    fn number(text: &str) -> Result<Self> {
+        let value = Value::number(text)?;
+        let unsigned = text.trim_start_matches('-');
+        if let Some((whole, fraction)) = unsigned.split_once('.')
+            && !unsigned.contains(['e', 'E'])
+        {
+            return Ok(Self::Decimal(
+                value,
+                whole.len() + fraction.len(),
+                fraction.len(),
+            ));
+        }
+        Ok(Self::Literal(value))
+    }
+
     fn widened_negation(value: &Value) -> Option<Type> {
         match value {
             Value::TinyInt(i8::MIN) => Some(Type::SmallInt),
@@ -527,7 +544,11 @@ impl Expr {
             Self::Coalesce(args, _) => args.iter().all(|x| x.all_nodes(check)),
             Self::Concat(args) | Self::Like(_, args) => args.iter().all(|arg| arg.all_nodes(check)),
             Self::Regex(call) => call.args.iter().all(|arg| arg.all_nodes(check)),
-            Self::Variable(_) | Self::Parameter(_) | Self::Literal(_) | Self::Setting(..) => true,
+            Self::Variable(_)
+            | Self::Parameter(_)
+            | Self::Literal(_)
+            | Self::Decimal(..)
+            | Self::Setting(..) => true,
             Self::Column(..) | Self::Slot(_) | Self::Random(_) | Self::Scalar(_) => true,
             Self::SetSeed(_, seed) => seed.all_nodes(check),
             Self::Floor(x)
@@ -733,15 +754,16 @@ impl Expr {
             Self::Setting(threads::Setting::PreserveInsertionOrder, _) => Type::Bool,
             Self::Random(_) => Type::Double,
             Self::SetSeed(..) => Type::Null,
-            Self::Scalar(cell) => {
-                cell.lock()
-                    .unwrap()
-                    .as_ref()
-                    .expect("materialized subquery")
-                    .0
-            }
+            Self::Scalar(cell) => cell
+                .lock()
+                .unwrap()
+                .as_ref()
+                .expect("materialized subquery")
+                .0
+                .runtime(),
             Self::In(_) | Self::Like(..) => Type::Bool,
             Self::Concat(_) => Type::Text,
+            Self::Decimal(..) => Type::Double,
             Self::Between(_)
             | Self::Not(_)
             | Self::IsNull(..)
@@ -874,7 +896,7 @@ impl Expr {
                 let mut text = String::with_capacity(24);
                 for arg in args {
                     let value = match arg {
-                        Self::Literal(v) => v,
+                        Self::Literal(v) | Self::Decimal(v, ..) => v,
                         Self::Slot(i) => &row[*i],
                         _ => {
                             if let Some(n) = arg.bigint(row) {
@@ -938,7 +960,7 @@ impl Expr {
             Self::Variable(slot) | Self::Parameter(slot) => {
                 Ok(slot.get().expect("parameter bound").1.clone())
             }
-            Self::Literal(v) => Ok(v.clone()),
+            Self::Literal(v) | Self::Decimal(v, ..) => Ok(v.clone()),
             Self::Setting(setting, snapshot) => {
                 let snapshot = snapshot.get().expect("statement initialized");
                 Ok(match setting {

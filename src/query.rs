@@ -9,9 +9,10 @@ mod mutation;
 mod reduction;
 mod storage;
 mod window;
+use super::prepared::InputType;
 use super::{Catalog, Expr, Output, Parser, Result, Token, Type, Value};
 use mutation::Mutation;
-pub(super) use mutation::{PendingAppend, StoredTable};
+pub(super) use mutation::{PendingAppend, Returning, StoredTable};
 use reduction::Reduction;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, TryReserveError, hash_map::Entry};
@@ -249,6 +250,327 @@ pub(super) struct Query {
     sort_exprs: Vec<Expr>,
     limit: Option<RowCount>,
     offset: Option<RowCount>,
+}
+
+impl Query {
+    pub(super) fn scalar_input(&self) -> Option<InputType> {
+        let expr = match self.terms.as_slice() {
+            [Term::Grouped(query)] => return query.scalar_input(),
+            [Term::Select { items, .. }] => match items.as_slice() {
+                [Item::Expression(expr, _)] => expr,
+                _ => return None,
+            },
+            [Term::Values(rows)] if rows.len() == 1 && rows[0].len() == 1 => &rows[0][0],
+            _ => return None,
+        };
+        Some(InputType::of(expr, Type::Double))
+    }
+
+    pub(super) fn reads_table(&self) -> bool {
+        fn reads(source: &Source) -> bool {
+            match &source.relation {
+                Relation::Derived(query) => query.reads_table(),
+                other => matches!(other, Relation::Table(_)),
+            }
+        }
+        for input in &self.inputs {
+            if input.reads_table() {
+                return true;
+            }
+        }
+        for term in &self.terms {
+            match term {
+                Term::Grouped(query) if query.reads_table() => return true,
+                Term::Select { sources, .. } => {
+                    for from in sources {
+                        if reads(&from.first)
+                            || from.joins.iter().any(|(_, source, _)| reads(source))
+                        {
+                            return true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
+    pub(super) fn bind_membership_source(
+        mut self,
+        catalog: &Catalog,
+        slots: usize,
+    ) -> Result<Option<SourceParameters>> {
+        let mut schema = catalog.clone();
+        schema.schema_only = true;
+        let local;
+        let scope = if self.ctes.is_empty() {
+            &schema
+        } else {
+            local = schema.with_scope(&mut self, &schema)?;
+            &local
+        };
+        for input in std::mem::take(&mut self.inputs) {
+            input.materialize(scope, &schema)?;
+        }
+        let signature = self.insert_parameter_types(slots);
+        scope.scoped_query(self, &schema, Destination::Insert, None)?;
+        Ok(signature)
+    }
+
+    pub(super) fn insert_parameter_types(&self, slots: usize) -> Option<SourceParameters> {
+        if slots == 0 {
+            return Some(SourceParameters::default());
+        }
+        let mut binder = SourceParameters {
+            types: vec![None; slots],
+            ..Default::default()
+        };
+        match self.terms.as_slice() {
+            [Term::Values(rows)] => {
+                for row in rows {
+                    for (i, expr) in row.iter().enumerate() {
+                        binder.index = i;
+                        if let Expr::Parameter(slot) = expr {
+                            // A direct VALUES parameter takes its type from the target.
+                            binder.bind(slot, None);
+                        } else {
+                            binder.infer(expr)?;
+                        }
+                    }
+                }
+            }
+            [Term::Select { items, .. }] => {
+                for (i, item) in items.iter().enumerate() {
+                    if let Item::Expression(expr, _) = item {
+                        binder.index = i;
+                        binder.infer(expr)?;
+                    }
+                }
+            }
+            _ => return None,
+        }
+        for ty in &binder.types {
+            (*ty)?;
+        }
+        Some(binder)
+    }
+}
+
+// A slot is shared by all occurrences in a template. Seeing another occurrence
+// after its input type was pinned forces DuckDB to rebind at EXECUTE.
+#[derive(Default)]
+pub(super) struct SourceParameters {
+    index: usize,
+    rebind: bool,
+    occurrences: usize,
+    types: Vec<Option<(usize, Option<InputType>)>>,
+}
+
+impl SourceParameters {
+    // Known types suffice for INSERT count. Reuse also requires binding
+    // all occurrences, including those outside the projection (e.g. WHERE).
+    pub(super) fn reusable(&self, tokens: &[Token]) -> bool {
+        let mut total = 0;
+        for token in tokens {
+            if matches!(token, Token::Placeholder(_)) {
+                total += 1;
+            }
+        }
+        !self.rebind && total == self.occurrences
+    }
+
+    pub(super) fn resolve(
+        &mut self,
+        table: &StoredTable,
+        columns: Option<&[String]>,
+    ) -> Result<()> {
+        for ty in &mut self.types {
+            let (index, cast) = ty.as_mut().expect("inferred parameter");
+            let slot = match columns {
+                Some(columns) => table.slot(columns.get(*index).ok_or("wrong insert width")?)?,
+                None => *index,
+            };
+            if cast.is_none() {
+                *cast = Some(InputType::Native(
+                    table.column_type(slot).ok_or("wrong insert width")?,
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn input(&self, index: usize) -> Option<InputType> {
+        self.types.get(index)?.as_ref()?.1
+    }
+
+    fn bind(&mut self, slot: &crate::prepared::Slot, ty: Option<InputType>) {
+        self.occurrences += 1;
+        self.rebind |= self.types[slot.index].replace((self.index, ty)).is_some();
+    }
+
+    fn conditional(&mut self, expr: &Expr) -> Option<Type> {
+        use super::conditional::BranchRole;
+        // CASE and COALESCE bind children in order, then coerce bare result
+        // parameters to the common type. Explicit casts bind immediately.
+        let mut common = Type::Null;
+        let mut input = InputType::Native(Type::Null);
+        expr.visit_branches(&mut |expr, role| {
+            if role != BranchRole::Comparison
+                && let Expr::Parameter(slot) = expr
+            {
+                self.defer(slot);
+            } else {
+                let ty = self.infer(expr)?;
+                if role == BranchRole::Result {
+                    common = common.common(ty);
+                    input = input.combine(InputType::of(expr, ty), None);
+                }
+            }
+            Some(())
+        })?;
+        expr.visit_branches(&mut |expr, role| {
+            if let Expr::Parameter(slot) = expr {
+                match role {
+                    BranchRole::Comparison => (),
+                    BranchRole::Predicate => {
+                        self.coerce(slot.index, InputType::Native(Type::Bool))?
+                    }
+                    BranchRole::Result => self.coerce(slot.index, input)?,
+                }
+            }
+            Some(())
+        })?;
+        Some(common)
+    }
+
+    fn defer(&mut self, slot: &crate::prepared::Slot) {
+        self.occurrences += 1;
+        self.rebind |= self.types[slot.index].is_some();
+    }
+
+    fn coerce(&mut self, index: usize, common: InputType) -> Option<()> {
+        if matches!(common, InputType::Native(Type::Mixed | Type::Null)) {
+            return None;
+        }
+        let (_, ty) = self.types[index].get_or_insert((self.index, Some(common)));
+        self.rebind |= *ty != Some(common);
+        Some(())
+    }
+
+    fn infer_as(&mut self, expr: &Expr, ty: Type) -> Option<()> {
+        if let Expr::Parameter(slot) = expr {
+            self.bind(slot, Some(InputType::Native(ty)));
+        } else {
+            self.infer(expr)?;
+        }
+        Some(())
+    }
+
+    fn infer(&mut self, expr: &Expr) -> Option<Type> {
+        Some(match expr {
+            Expr::Parameter(_) | Expr::Slash(..) => return None,
+            Expr::Scalar(cell) => cell.lock().unwrap().as_ref()?.0.runtime(),
+            Expr::Random(_) => Type::Double,
+            Expr::SetSeed(_, seed) => {
+                self.infer_as(seed, Type::Double)?;
+                Type::Null
+            }
+            Expr::In(predicate) => predicate.infer_parameters(self)?,
+            Expr::Cast(inner, ty) => {
+                self.infer_as(inner, *ty)?;
+                *ty
+            }
+            Expr::Case(_) | Expr::Coalesce(..) => self.conditional(expr)?,
+            Expr::Literal(value) | Expr::Decimal(value, ..) => value.ty(),
+            Expr::Neg(x) | Expr::Abs(x) | Expr::Floor(x) => self.infer(x)?,
+            Expr::NullIf(left, right) => {
+                // DuckDB expands the left argument twice.
+                let count = self.occurrences;
+                let ty = self.infer(left)?;
+                self.rebind |= self.occurrences != count;
+                if let Expr::Parameter(slot) = right.as_ref() {
+                    if matches!(ty, Type::Null | Type::Mixed) {
+                        return None;
+                    }
+                    self.bind(slot, Some(InputType::of(left, ty)));
+                } else {
+                    self.infer(right)?;
+                }
+                ty
+            }
+            Expr::Binary(left, op, right) => {
+                let (l, r) = (self.infer(left)?, self.infer(right)?);
+                match op {
+                    Token::Eq | Token::Neq | Token::Lt | Token::Gt | Token::LtEq | Token::GtEq => {
+                        Type::Bool
+                    }
+                    _ if l == Type::Float && (r.integer() || r == Type::Float)
+                        || r == Type::Float && l.integer() =>
+                    {
+                        Type::Float
+                    }
+                    Token::Div => Type::Double,
+                    _ => l.common(r),
+                }
+            }
+            Expr::Distinct(l, r, _) => {
+                match (l.as_ref(), r.as_ref()) {
+                    (Expr::Parameter(slot), other) => {
+                        self.defer(slot);
+                        let ty = self.infer(other)?;
+                        self.coerce(slot.index, InputType::of(other, ty))?;
+                    }
+                    (other, Expr::Parameter(slot)) => {
+                        let ty = self.infer(other)?;
+                        self.defer(slot);
+                        self.coerce(slot.index, InputType::of(other, ty))?;
+                    }
+                    _ => {
+                        self.infer(l)?;
+                        self.infer(r)?;
+                    }
+                }
+                Type::Bool
+            }
+            Expr::And(l, r) | Expr::Or(l, r) => {
+                self.infer(l)?;
+                self.infer(r)?;
+                Type::Bool
+            }
+            Expr::IsTruth(x, ..) => {
+                self.infer_as(x, Type::Bool)?;
+                Type::Bool
+            }
+            Expr::Not(x) | Expr::IsNull(x, _) => {
+                self.infer(x)?;
+                Type::Bool
+            }
+            Expr::Concat(args) | Expr::Like(_, args) => {
+                for arg in args {
+                    self.infer(arg)?;
+                }
+                if matches!(expr, Expr::Concat(_)) {
+                    Type::Text
+                } else {
+                    Type::Bool
+                }
+            }
+            Expr::Between(args) => {
+                for arg in args.iter() {
+                    self.infer(arg)?;
+                }
+                Type::Bool
+            }
+            Expr::Regex(call) => {
+                for arg in &call.args {
+                    self.infer(arg)?;
+                }
+                call.ty()
+            }
+            Expr::Slot(_) | Expr::Variable(_) | Expr::Setting(..) | Expr::Column(..) => Type::Mixed,
+        })
+    }
 }
 
 #[derive(Clone)]
@@ -1263,7 +1585,24 @@ impl Parser {
                 None
             };
             let query = self.insert_source()?;
+            if let Some(params) = &mut self.parameters {
+                params.source_membership = self.has_query_input;
+            }
             let conflict = self.conflict_clause()?;
+            // Only ON CONFLICT introduces the target alias into DuckDB's binder.
+            let alias = alias.filter(|_| conflict.is_some());
+            if self.at_keyword(0, "returning")
+                && let Some(params) = &mut self.parameters
+            {
+                params.returning_lookup_start = self.lookups.variables.len();
+                params.source_division_lookup = self.lookups.division.is_some();
+                // RETURNING ends the single-statement template. Count repeated slots too.
+                params.returning_parameter = self
+                    .tokens
+                    .as_slice()
+                    .iter()
+                    .any(|t| matches!(t, Token::Placeholder(_)));
+            }
             Ok(Statement::Insert(
                 name,
                 columns,
@@ -1553,7 +1892,7 @@ impl Parser {
                 } else {
                     match self.expr(0, 0)? {
                         Expr::Column(None, name) => SortColumn::Name(name),
-                        Expr::Literal(value) => SortColumn::Position(
+                        Expr::Literal(value) | Expr::Decimal(value, ..) => SortColumn::Position(
                             value
                                 .integer()
                                 .and_then(|n| usize::try_from(n).ok())
@@ -2446,6 +2785,14 @@ impl Catalog {
                     }
                     for i in 0..width {
                         numeric_strings[i] &= has_text[i];
+                        // A NULL stand-in cannot establish the type before a string literal.
+                        if (q.membership || numeric_strings[i])
+                            && self.schema_only
+                            && rows.iter().any(|row| row[i].untyped_parameter())
+                        {
+                            types[i] = Type::Null;
+                            continue;
+                        }
                         if numeric_strings[i] && ordered[i] == Type::Mixed {
                             return Err("incompatible VALUES input types".into());
                         }

@@ -266,6 +266,18 @@ SELECT, VALUES, INSERT, UPDATE and DELETE accept expression parameters:
 `?` in occurrence order, one-based `$1` or `?1`, or named `$x` with
 `EXECUTE p(x := 42)`. Do not mix named and positional parameters.
 PREPARE validates syntax and stores tokens, not a cached query plan.
+For INSERT it also binds RETURNING against the current target schema;
+parameters are not allowed in that projection. Qualify columns with the
+table name, or with the target alias when using ON CONFLICT with an alias.
+INSERT sources containing IN predicates are bound against the catalog
+at PREPARE without running their subqueries. Invalid names and subquery
+widths therefore do not replace an existing statement.
+For plain INSERTs with a known source signature (including literal and
+direct parameter VALUES), RETURNING keeps the variable values bound at
+PREPARE. A different argument type, changed target schema, ON CONFLICT,
+table-backed SELECT, or unresolved source such as SELECT ? uses the
+current values instead. Unlike DuckDB, unrelated catalog changes do not
+invalidate the binding.
 EXECUTE binds scalar arguments as typed values and resolves tables and
 columns against the current transaction. Preparing the same name replaces it.
 
