@@ -118,6 +118,16 @@ fn check(sql: &str, expected: &[&str]) {
 }
 
 #[test]
+fn aggregate_filters_preserve_window_rows_and_hidden_counts() {
+    check(
+        "select i, sum(i) filter (where i=2) over (partition by i%2),
+                avg(i) filter (i>1) over ()
+         from range(4) t(i) qualify count(*) filter (where i<2) over () = 2 order by i",
+        &["0,2,2.5", "1,NULL,2.5", "2,2,2.5", "3,NULL,2.5"],
+    );
+}
+
+#[test]
 fn repeated_cte_references_keep_partition_averages_independent() {
     check(
         "with w as (

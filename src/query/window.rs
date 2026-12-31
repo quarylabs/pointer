@@ -277,7 +277,20 @@ impl Parser {
         } else if self.function("dense_rank") {
             Function::Ranking(Ranking::DenseRank)
         } else {
-            return Ok(self.aggregate()?.map(Function::Aggregate));
+            let Some(mut agg) = self.aggregate()? else {
+                return Ok(None);
+            };
+            if self.function("filter") {
+                self.keyword("where");
+                let predicate = self.expr(0, 0)?;
+                if let AggregateKind::Reduce(Reduction::Positional(position)) = &mut agg.kind {
+                    position.filter = Some(predicate);
+                } else {
+                    agg.filter = Some(Box::new(predicate));
+                }
+                self.expect(Token::RParen)?;
+            }
+            return Ok(Some(Function::Aggregate(agg)));
         };
         self.expect(Token::RParen)?;
         Ok(Some(function))
@@ -365,6 +378,9 @@ impl Window {
         self.result_type = match &mut self.function {
             Function::Aggregate(agg) => {
                 agg.arg.bind(names, columns)?;
+                if let Some(predicate) = &mut agg.filter {
+                    predicate.bind(names, columns)?;
+                }
                 agg.bind_type(agg.arg.ty(columns))?
             }
             _ => Type::Int,
@@ -442,6 +458,11 @@ impl Window {
                     let mut state = agg.initial();
                     for &i in partition {
                         let value = agg.arg.eval(rows[i])?;
+                        if let Some(predicate) = &agg.filter
+                            && !predicate.matches_filter(rows[i], true)?
+                        {
+                            continue;
+                        }
                         if value != Value::Null {
                             agg.update(&mut state, value, self.result_type, rows[i], group)?;
                         }
