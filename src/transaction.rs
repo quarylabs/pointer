@@ -306,6 +306,20 @@ mod append_tests {
     }
 
     #[test]
+    fn deferred_enum_binding_keeps_pending_appends_buffered() {
+        let mut db = Session::default();
+        db.execute(
+            "create type e as enum ('a'); create table t(a int,b int);
+                    insert into t values (1,2); begin; insert into t values (3,4);
+                    update t set a=b/2 where 'a'::e='a'",
+        )
+        .unwrap();
+        let tx = db.transaction.as_ref().unwrap();
+        assert!(Arc::ptr_eq(&tx.base.tables["t"], &tx.working.tables["t"]));
+        db.execute_one("rollback").unwrap();
+    }
+
+    #[test]
     fn rollback_keeps_the_snapshot_shared_through_private_edits() {
         for sql in [
             "delete from t where a=3",

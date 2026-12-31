@@ -268,7 +268,8 @@ impl Session {
             lookups.bind_division(|| self.division_mode());
             return Self::resolve_variables(&self.variables, lookups);
         }
-        self.with_catalog(true, refs, lookups, |_, _| Ok(()))
+        // Type and variable binding never reads rows; keep pending appends buffered.
+        self.with_catalog(false, refs, lookups, |_, _| Ok(()))
     }
 
     pub(super) fn execute_action(
