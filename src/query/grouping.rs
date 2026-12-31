@@ -4,6 +4,7 @@ use std::collections::{HashMap, hash_map::Entry};
 
 const MAX_SETS: usize = 65_535;
 
+#[derive(Clone)]
 pub(crate) enum GroupBy {
     Sets(Vec<Vec<Expr>>),
     Cube(Vec<Expr>),
