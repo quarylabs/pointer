@@ -51,11 +51,9 @@ impl ProjectionScope<'_> {
             Expr::Literal(v) | Expr::Decimal(v, ..) => Some(v.ty()),
             Expr::Cast(_, ty) => Some(*ty),
             Expr::Neg(x) if x.literal_expression() => {
-                // Evaluation before binding still uses INT for fitting literals.
                 let ty = self.projection_type(x)?;
                 let wider = x
-                    .eval(&[])
-                    .ok()
+                    .literal_value()
                     .and_then(|value| value.cast(ty).ok())
                     .as_ref()
                     .and_then(Expr::widened_negation);
@@ -171,14 +169,11 @@ impl Input {
         use super::{Item, RowCount, Term};
         let constant_count = |count: &RowCount, null_value: usize| match count {
             RowCount::Literal(n) => Some(*n),
-            RowCount::Expression(x) if x.literal_expression() => {
-                match x.eval(&[]).ok()?.cast(Type::Int).ok()? {
-                    Value::Int(n) => usize::try_from(n).ok(),
-                    Value::Null => Some(null_value),
-                    _ => None,
-                }
-            }
-            _ => None,
+            RowCount::Expression(x) => match x.literal_value()?.cast(Type::Int).ok()? {
+                Value::Int(n) => usize::try_from(n).ok(),
+                Value::Null => Some(null_value),
+                _ => None,
+            },
         };
         let q = &self.query;
         if self.is_scalar()

@@ -1,6 +1,29 @@
 use pointer::{Session, Value::*};
 
 #[test]
+fn prepared_insert_infers_is_predicate_arguments() {
+    let mut db = Session::default();
+    db.execute(
+        "create table flags(b bool); set variable x=1;
+         prepare p as insert into flags values (? is true) returning b,getvariable('x');
+         prepare q as insert into flags values (1 is not distinct from ?) returning b,getvariable('x');
+         set variable x=7",
+    ).unwrap();
+    for (call, x) in [
+        ("p(true)", 1),
+        ("p(1)", 7),
+        ("q(1::bigint)", 7),
+        ("q(1)", 1),
+    ] {
+        assert_eq!(
+            db.execute_one(&format!("execute {call}")).unwrap().rows,
+            [[Bool(true), Int(x)]],
+            "{call}"
+        );
+    }
+}
+
+#[test]
 fn empty_membership_inputs_still_check_supplied_argument_types() {
     for input in ["select ?", "values (?)"] {
         let mut db = Session::default();
