@@ -12,7 +12,7 @@ pub(super) enum Command {
     Rollback,
     Sql(
         Box<Action>,
-        Option<Arc<std::sync::OnceLock<i32>>>,
+        Option<super::Settings>,
         Option<super::query::OrderSlot>,
         Lookups,
     ),
@@ -53,7 +53,7 @@ impl Parser {
     pub(super) fn sql_command(&mut self) -> Result<Command> {
         Ok(Command::Sql(
             Box::new(self.action()?),
-            self.current_threads.take(),
+            self.settings.take(),
             self.current_order.take(),
             std::mem::take(&mut self.lookups),
         ))
@@ -108,6 +108,16 @@ impl Session {
         self.order_defaults.overlay(global)
     }
 
+    pub(super) fn init_settings(&self, settings: &super::Settings) {
+        settings.get_or_init(|| {
+            self.committed
+                .lock()
+                .unwrap()
+                .threads
+                .snapshot(self.session_order)
+        });
+    }
+
     /// Open an independent connection to the same in-memory database.
     pub fn connect(&self) -> Self {
         Self {
@@ -116,6 +126,7 @@ impl Session {
             integer_division: None,
             temporary_owner: false,
             transaction: None,
+            session_order: None,
             variables: Default::default(),
             prepared: Default::default(),
             order_defaults: Default::default(),
@@ -192,7 +203,7 @@ impl Session {
                     tx.publish(&mut self.committed.lock().unwrap())?;
                 }
             }
-            Command::Sql(action, current_threads, current_order, lookups) => {
+            Command::Sql(action, settings, current_order, lookups) => {
                 if self.transaction.as_ref().is_some_and(|tx| tx.aborted) {
                     return Err("transaction is aborted".into());
                 }
@@ -200,8 +211,8 @@ impl Session {
                 if let Some(value) = current_order {
                     value.get_or_init(|| self.order_defaults());
                 }
-                if let Some(value) = current_threads {
-                    value.get_or_init(|| self.committed.lock().unwrap().threads.count());
+                if let Some(value) = settings {
+                    self.init_settings(&value);
                 }
                 return self
                     .execute_action(*action, lookups)

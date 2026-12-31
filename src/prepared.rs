@@ -20,7 +20,7 @@ pub(super) enum Action {
     Execute(
         String,
         Vec<(Option<String>, Expr)>,
-        Option<Arc<OnceLock<i32>>>,
+        Option<super::Settings>,
         Option<super::query::OrderSlot>,
         Lookups,
     ),
@@ -42,12 +42,17 @@ impl Parameters {
 impl Template {
     // Binding consumes the AST. Rebuild it from validated tokens, with fresh
     // parameter slots and statement-local settings, never from argument text.
-    fn instantiate(&self, random: super::random::Connection) -> Result<(Command, Parameters)> {
+    fn instantiate(
+        &self,
+        settings: Option<super::Settings>,
+        random: super::random::Connection,
+    ) -> Result<(Command, Parameters)> {
         let mut parser = Parser {
             random,
             tokens: self.tokens.clone().into_iter(),
             prepared_division: self.integer_division,
             current_order: self.order.clone(),
+            settings,
             parameters: Some(Parameters::default()),
             ..Default::default()
         };
@@ -117,7 +122,7 @@ impl Parser {
                 order: None,
                 integer_division: None,
             };
-            let (command, params) = template.instantiate(self.random.clone())?;
+            let (command, params) = template.instantiate(None, self.random.clone())?;
             // Only freeze defaults for queries without dynamic bindings.
             if let Command::BindError(message) = command {
                 self.bind_error = Some(message);
@@ -157,7 +162,7 @@ impl Parser {
         Ok(Some(Action::Execute(
             name,
             args,
-            self.current_threads.take(),
+            self.settings.take(),
             self.current_order.take(),
             std::mem::take(&mut self.lookups),
         )))
@@ -174,7 +179,7 @@ impl Session {
                     super::variables::DivisionMode::Integer
                 ));
                 if template.tokens.contains(&Token::Div) {
-                    template.instantiate(self.random.clone())?;
+                    template.instantiate(None, self.random.clone())?;
                 }
                 if let Some(slot) = &template.order {
                     slot.get_or_init(|| self.order_defaults());
@@ -184,17 +189,18 @@ impl Session {
             Action::Deallocate(name) => {
                 self.prepared.remove(&name);
             }
-            Action::Execute(name, args, threads, order, lookups) => {
+            Action::Execute(name, args, settings, order, lookups) => {
                 let template = self
                     .prepared
                     .get(&name)
                     .ok_or("unknown prepared statement")?;
-                let (command, mut params) = template.instantiate(self.random.clone())?;
+                let (command, mut params) =
+                    template.instantiate(settings.clone(), self.random.clone())?;
                 if !params.named() && args.len() != params.slots.len() {
                     return Err("parameter count mismatch".into());
                 }
-                if let Some(value) = threads {
-                    value.get_or_init(|| self.committed.lock().unwrap().threads.count());
+                if let Some(value) = settings {
+                    self.init_settings(&value);
                 }
                 if let Some(slot) = order {
                     slot.get_or_init(|| self.order_defaults());
