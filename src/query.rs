@@ -820,7 +820,7 @@ impl Source {
         }
         let value = match query.terms.as_slice() {
             [Term::Select { items, .. }] => {
-                let mut found = None;
+                let mut names = Vec::with_capacity(items.len());
                 for (i, item) in items.iter().enumerate() {
                     let Item::Expression(x, _) = item else {
                         return None;
@@ -843,17 +843,20 @@ impl Source {
                         if column.eq_ignore_ascii_case(name) {
                             return x.literal_expression().then(|| x.eval(&[]).ok()).flatten();
                         }
-                    } else if column.eq_ignore_ascii_case(name) && found.replace(x).is_some() {
-                        return None;
                     }
+                    names.push(column.to_owned());
                 }
-                found?
+                columns::unique_names(&mut names);
+                let slot = names.iter().position(|n| n.eq_ignore_ascii_case(name))?;
+                let Item::Expression(x, _) = &items[slot] else {
+                    return None;
+                };
+                x
             }
             [Term::Values(rows)] if rows.len() == 1 => {
-                let slot = self
-                    .columns
-                    .iter()
-                    .position(|n| n.eq_ignore_ascii_case(name))?;
+                let mut names = self.columns.clone();
+                columns::unique_names(&mut names);
+                let slot = names.iter().position(|n| n.eq_ignore_ascii_case(name))?;
                 rows[0].get(slot)?
             }
             _ => return None,
@@ -2466,17 +2469,14 @@ impl Catalog {
             Relation::Derived(mut q) => {
                 // Regex selectors see the derived schema, not folded lookup keys.
                 q.preserve_names |= preserve_names;
-                let disambiguate = q.preserve_names;
                 let mut table = self.scoped_query(q, catalog, destination, None)?;
-                if disambiguate {
-                    if source.columns.len() > table.data.names.len() {
-                        return Err("too many column aliases".into());
-                    }
-                    for (name, alias) in table.data.names.iter_mut().zip(source.columns.drain(..)) {
-                        *name = alias;
-                    }
-                    columns::unique_names(&mut table.data.names);
+                if source.columns.len() > table.data.names.len() {
+                    return Err("too many column aliases".into());
                 }
+                for (name, alias) in table.data.names.iter_mut().zip(source.columns.drain(..)) {
+                    *name = alias;
+                }
+                columns::unique_names(&mut table.data.names);
                 table.promote_wide_doubles()?;
                 Cow::Owned(table)
             }

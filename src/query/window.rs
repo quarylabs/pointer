@@ -138,6 +138,8 @@ impl Qualify {
         let Predicate::Leaf(expr @ Expr::Binary(l, op, r), _) = &self.predicate else {
             return false;
         };
+        let check_suffix = super::columns::may_be_suffixed(alias);
+        let mut names = Vec::new();
         for (i, item) in items.iter().enumerate() {
             if matches!(item, Item::Star | Item::QualifiedStar(_)) {
                 return false;
@@ -157,6 +159,15 @@ impl Qualify {
             if name.eq_ignore_ascii_case(alias) {
                 // A source column shadows the window alias. Skip its order keys
                 // only when that column proves no row can survive QUALIFY.
+                return source.constant_filter(expr) == Some(false);
+            }
+            if check_suffix {
+                names.push(name.to_owned());
+            }
+        }
+        if check_suffix {
+            super::columns::unique_names(&mut names);
+            if names.iter().any(|name| name.eq_ignore_ascii_case(alias)) {
                 return source.constant_filter(expr) == Some(false);
             }
         }
