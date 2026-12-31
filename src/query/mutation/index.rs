@@ -364,6 +364,32 @@ mod tests {
     }
 
     #[test]
+    fn old_snapshot_cannot_shorten_compact_insert_ids() {
+        let mut db = Session::default();
+        db.execute(
+            "create table s as select i from range(3) r(i);
+             create table t(k bigint, v varchar);
+             insert into t values (10,'ten')",
+        )
+        .unwrap();
+        let mut reader = db.connect();
+        reader.execute("begin; select * from t").unwrap();
+        db.execute(
+            "alter table t rename to u;
+             insert into u select i, concat('n', i) from s",
+        )
+        .unwrap();
+        reader
+            .execute("create index oldidx on t(k); rollback")
+            .unwrap();
+        db.execute("create index newidx on u(k)").unwrap();
+        assert_eq!(
+            check(&mut db, "select v from u where k=2", Some(1)),
+            [vec![Value::Text("n2".into())]]
+        );
+    }
+
+    #[test]
     fn index_covers_compact_rows_and_later_computed_inserts() {
         for method in ["", "using art"] {
             let mut db = Session::default();
@@ -724,6 +750,22 @@ mod tests {
         )
         .unwrap();
         compare(&mut db, 2, 1);
+    }
+
+    #[test]
+    fn replacement_rows_do_not_inherit_the_old_update_cutoff() {
+        for replacement in [
+            "create or replace table t(k int); insert into t values (1)",
+            "create or replace table t as select * from t",
+        ] {
+            let mut db = Session::default();
+            db.execute(&format!(
+                "create table t(k int); insert into t values (1); create index idx on t(k);
+                 begin; {replacement}; update t set k=2; create index idx on t(k); commit"
+            ))
+            .unwrap();
+            compare(&mut db, 2, 1);
+        }
     }
 
     #[test]
