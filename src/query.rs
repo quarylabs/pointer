@@ -221,10 +221,12 @@ impl Destination<'_> {
 }
 
 struct SelectProjection<'a> {
-    catalog: &'a Catalog,
+    filtered_inputs: Vec<(String, membership::Input, bool)>,
     order: &'a [SortKey],
-    hidden_group: &'a mut Option<String>,
+    distinct: bool,
     sort_exprs: &'a mut Vec<Expr>,
+    catalog: &'a Catalog,
+    hidden_group: &'a mut Option<String>,
     mode: Projection<'a>,
     deferred: Vec<membership::Input>,
 }
@@ -333,7 +335,11 @@ impl NullOrder {
 enum SortColumn {
     All,
     Expression(usize),
-    Name(String),
+    Name {
+        name: String,
+        qualified: bool,
+        slot: std::sync::OnceLock<usize>,
+    },
     Position(usize),
 }
 
@@ -344,11 +350,20 @@ impl SortKey {
         hidden_group: Option<&str>,
     ) -> Result<std::ops::Range<usize>> {
         let index = match &self.column {
+            SortColumn::Name { slot, .. } if slot.get().is_some() => *slot.get().unwrap(),
             SortColumn::All => return Ok(0..branches[0].len()),
             SortColumn::Expression(i) => branches[0].len() + i,
             SortColumn::Position(n) if (1..=branches[0].len()).contains(n) => n - 1,
             SortColumn::Position(_) => return Err("ORDER BY position out of range".into()),
-            SortColumn::Name(name) => {
+            SortColumn::Name {
+                name,
+                qualified: true,
+                ..
+            } if branches.len() == 1 => branches[0]
+                .iter()
+                .rposition(|n| n.eq_ignore_ascii_case(name))
+                .ok_or_else(|| format!("unknown ORDER BY column {name}"))?,
+            SortColumn::Name { name, .. } => {
                 let mut slot = None;
                 for names in branches {
                     for (i, n) in names.iter().enumerate() {
@@ -421,6 +436,28 @@ pub(super) enum Item {
     Aggregate(Aggregate, Option<String>),
     QualifiedStar(String),
 }
+fn source_independent_filter(filter: &Expr, items: &[Item]) -> bool {
+    let independent = |expr: &Expr, aliases: &HashSet<String>| {
+        expr.all_nodes(&|node| match node {
+            Expr::Column(Some(q), name) if q == "alias" => aliases.contains(name),
+            Expr::Column(..) | Expr::Slot(_) => false,
+            _ => true,
+        })
+    };
+    let mut aliases = HashSet::new();
+    for item in items {
+        if let Some(name) = item.alias() {
+            let name = name.to_ascii_lowercase();
+            if matches!(item, Item::Expression(expr, _) if independent(expr, &aliases)) {
+                aliases.insert(name);
+            } else {
+                aliases.remove(&name);
+            }
+        }
+    }
+    independent(filter, &aliases)
+}
+
 impl Item {
     fn alias(&self) -> Option<&str> {
         match self {
@@ -1559,7 +1596,15 @@ impl Parser {
                     SortColumn::All
                 } else {
                     match self.expr(0, 0)? {
-                        Expr::Column(None, name) => SortColumn::Name(name),
+                        Expr::Column(table, name)
+                            if table.as_deref().is_none_or(|q| q == "alias") =>
+                        {
+                            SortColumn::Name {
+                                name,
+                                qualified: table.is_some(),
+                                slot: Default::default(),
+                            }
+                        }
                         Expr::Literal(value) => SortColumn::Position(
                             value
                                 .integer()
@@ -2279,34 +2324,76 @@ impl Catalog {
             }
             _ => (None, false),
         };
+        let mut filtered_inputs = vec![];
         let mut deferred = HashMap::<usize, Vec<_>>::new();
         for mut input in std::mem::take(&mut q.inputs) {
-            if let (Some(keys), Some(index), [Term::Select { items, .. }]) =
-                (&required, input.projected, q.terms.as_slice())
+            if let (
+                Some(index),
+                [
+                    Term::Select {
+                        items,
+                        filter,
+                        sources,
+                        ..
+                    },
+                ],
+            ) = (input.projected, q.terms.as_slice())
             {
                 if index == items.len() {
-                    input.unused |= !keys
-                        .iter()
-                        .any(|key| matches!(key.column, SortColumn::Expression(_)));
+                    if let Some(keys) = &required {
+                        input.unused |= !keys
+                            .iter()
+                            .any(|key| matches!(key.column, SortColumn::Expression(_)));
+                    }
                 } else {
                     let alias = items[index].alias();
+                    let shadowed = alias.is_some_and(|name| {
+                        items[index + 1..].iter().any(|item| {
+                            item.alias()
+                                .is_some_and(|other| other.eq_ignore_ascii_case(name))
+                        })
+                    });
+
                     // A preceding wildcard can shift the output ordinal.
                     let shifted = items[..index]
                         .iter()
                         .any(|item| matches!(item, Item::Star | Item::QualifiedStar(_)));
-                    let ordered = keys.iter().any(|key| match &key.column {
-                        SortColumn::All => true,
-                        // Only explicit aliases can be referenced inside a scalar key.
-                        SortColumn::Expression(i) => {
-                            alias.is_some_and(|a| q.sort_exprs[*i].references_alias(a))
-                        }
-                        SortColumn::Position(n) => *n == index + 1 || (shifted && *n > index),
-                        SortColumn::Name(name) => alias.map_or_else(
-                            || shifted || *name == format!("expr{index}"),
-                            |a| a.eq_ignore_ascii_case(name),
-                        ),
+                    let retained = required.as_ref().is_none_or(|keys| {
+                        keys.iter().any(|key| match &key.column {
+                            SortColumn::All => true,
+                            SortColumn::Expression(i) => {
+                                alias.is_some_and(|a| q.sort_exprs[*i].references_alias(a))
+                            }
+                            SortColumn::Position(n) => *n == index + 1 || (shifted && *n > index),
+                            SortColumn::Name {
+                                name, qualified, ..
+                            } => alias.map_or_else(
+                                || shifted || *name == format!("expr{index}"),
+                                |a| (!qualified || !shadowed) && a.eq_ignore_ascii_case(name),
+                            ),
+                        })
                     });
-                    input.unused |= !ordered;
+                    if !shadowed
+                        && let (Some(alias), Some(filter)) = (alias, filter)
+                        && filter.references_qualified_alias(Some(alias))
+                    {
+                        // Only delay a filter input if a real alias.x could shadow it.
+                        let can_shadow = sources.iter().any(|s| {
+                            s.first.qualifier() == Some("alias")
+                                || s.joins
+                                    .iter()
+                                    .any(|(_, source, _)| source.qualifier() == Some("alias"))
+                        });
+                        if can_shadow && (!retained || input.volatile_projection()) {
+                            filtered_inputs.push((alias.to_ascii_lowercase(), input, retained));
+                            continue;
+                        }
+                        if !can_shadow && input.volatile_projection() {
+                            return Err(format!("alias {alias} has side effects"));
+                        }
+                    } else {
+                        input.unused |= !retained;
+                    }
                 }
             }
             // A later COALESCE column can widen an otherwise unused scalar.
@@ -2508,8 +2595,10 @@ impl Catalog {
                         group,
                         qualify,
                         SelectProjection {
-                            catalog,
+                            filtered_inputs: std::mem::take(&mut filtered_inputs),
                             order: if union { &[] } else { &q.order },
+                            distinct,
+                            catalog,
                             hidden_group: &mut hidden_group,
                             mode: projection,
                             sort_exprs: &mut q.sort_exprs,
@@ -2592,7 +2681,7 @@ impl Catalog {
             result.rows.shrink_to_fit();
         }
         result.names = branches.remove(0);
-        if !q.sort_exprs.is_empty() {
+        if types.len() > result.names.len() {
             types.truncate(result.names.len());
             for row in &mut result.rows {
                 row.truncate(result.names.len());
@@ -2763,9 +2852,11 @@ impl Catalog {
         SelectProjection {
             catalog,
             mode: projection,
+            filtered_inputs,
+            order,
+            distinct,
             sort_exprs,
             deferred,
-            order,
             hidden_group,
         }: SelectProjection,
     ) -> Result<Table> {
@@ -2789,6 +2880,8 @@ impl Catalog {
                 }
             }
         }
+        // Ordinary filters still bind during the scan for integer equality pushdown.
+        let alias_filter = filter.take_if(|x| x.references_qualified_alias(None));
         let single = sources.len() == 1 && sources[0].joins.is_empty();
         let Input {
             names,
@@ -2807,13 +2900,16 @@ impl Catalog {
                     order: [],
                     distinct: false
                 }
-            ) && filter
-                .as_ref()
-                .is_none_or(|x| x.constant_filter().is_some())
-                && group.is_none()
+            ) && group.is_none()
                 && qualify.is_none()
                 && !items.iter().any(|item| matches!(item, Item::Window(..)))
-                || (top_rank && filter.is_none() && group.is_none())
+                && filter
+                    .as_ref()
+                    .is_none_or(|x| x.constant_filter().is_some())
+                && alias_filter.as_ref().is_none_or(|x| {
+                    source.qualifier() != Some("alias") && source_independent_filter(x, &items)
+                })
+                || (top_rank && filter.is_none() && alias_filter.is_none() && group.is_none())
             {
                 Destination::exists()
             } else {
@@ -2825,6 +2921,15 @@ impl Catalog {
             self.bind_filter(catalog, &mut filter, deferred, &input.names, &input.columns)?;
             input
         };
+        for (name, mut input, retained) in filtered_inputs {
+            if super::Binding::lookup(&names, &Some("alias".into()), &name)?.is_some() {
+                input.unused |= !retained;
+            } else if input.volatile_projection() {
+                return Err(format!("alias {name} has side effects"));
+            }
+            input.resolve_fallback(&names, &columns)?;
+            input.materialize(self, catalog)?;
+        }
         let group = if let Some(mut key) = group {
             key.bind(&names, &columns)?;
             let Expr::Slot(slot) = key else {
@@ -2839,7 +2944,39 @@ impl Catalog {
         let mut aggregates = vec![];
         let mut windows = vec![];
         let mut aliases = vec![];
-        for item in items {
+        let mut projections = HashMap::new();
+        // The last declaration shadows earlier ones even before it can be referenced.
+        if alias_filter.is_some()
+            || order.iter().any(|key| {
+                matches!(
+                    key.column,
+                    SortColumn::Name {
+                        qualified: true,
+                        ..
+                    }
+                )
+            })
+            || items.iter().any(
+                |item| matches!(item, Item::Expression(x, _) if x.references_qualified_alias(None)),
+            )
+        {
+            for (item, projection) in items.iter().enumerate() {
+                if let Item::Expression(_, Some(name))
+                | Item::Window(_, Some(name))
+                | Item::Aggregate(_, Some(name)) = projection
+                {
+                    projections.insert(
+                        name.to_ascii_lowercase(),
+                        crate::ProjectionAlias {
+                            item,
+                            slot: None,
+                            scalar: matches!(projection, Item::Expression(..)),
+                        },
+                    );
+                }
+            }
+        }
+        for (index, item) in items.into_iter().enumerate() {
             if (qualify.is_some() || !sort_exprs.is_empty())
                 && let Item::Window(_, Some(alias)) | Item::Expression(_, Some(alias)) = &item
             {
@@ -2849,6 +2986,14 @@ impl Catalog {
                     used: false,
                     volatile: matches!(&item, Item::Expression(x, _) if x.is_volatile()),
                 });
+            }
+            if let Item::Expression(_, Some(name))
+            | Item::Window(_, Some(name))
+            | Item::Aggregate(_, Some(name)) = &item
+                && let Some(target) = projections.get_mut(&name.to_ascii_lowercase())
+                && target.item == index
+            {
+                target.slot = Some(exprs.len());
             }
             match item {
                 Item::Window(mut window, alias) => {
@@ -2868,7 +3013,13 @@ impl Catalog {
                             .unwrap_or_else(|| format!("expr{}", exprs.len())),
                     );
                     let bind_input = |expr: &mut Expr| {
-                        expr.bind_scope(&names, &mut [], 0, columns.len(), &columns)
+                        expr.bind_scope(
+                            &names,
+                            &mut crate::Aliases::None,
+                            0,
+                            columns.len(),
+                            &columns,
+                        )
                     };
                     bind_input(&mut agg.arg)?;
                     if let Some(predicate) = &mut agg.filter {
@@ -2935,18 +3086,64 @@ impl Catalog {
                     }
                 }
                 Item::Expression(mut x, alias) => {
-                    out.names
-                        .push(
-                            alias
-                                .map(|a| a.to_ascii_lowercase())
-                                .unwrap_or_else(|| match &x {
-                                    Expr::Column(_, n) => n.clone(),
-                                    _ => format!("expr{}", exprs.len()),
-                                }),
-                        );
-                    x.bind_scope(&names, &mut [], 0, columns.len(), &columns)?;
+                    let name = alias
+                        .as_ref()
+                        .map(|a| a.to_ascii_lowercase())
+                        .unwrap_or_else(|| match &x {
+                            Expr::Column(_, n) => n.clone(),
+                            _ => format!("expr{}", exprs.len()),
+                        });
+                    x.bind_scope(
+                        &names,
+                        &mut crate::Aliases::Projection(&projections, &mut exprs),
+                        0,
+                        columns.len(),
+                        &columns,
+                    )?;
+                    out.names.push(name);
                     types.push(x.ty(&columns));
                     exprs.push(x);
+                }
+            }
+        }
+        if let Some(mut predicate) = alias_filter {
+            predicate.bind_scope(
+                &names,
+                &mut crate::Aliases::Filter(&projections, &mut exprs),
+                0,
+                columns.len(),
+                &columns,
+            )?;
+            predicate.initialize_random();
+            filter = Some(predicate);
+        }
+        // EXISTS and the final sort share keys, so both must see the bound slot.
+        for key in order {
+            let SortColumn::Name {
+                name,
+                qualified,
+                slot,
+            } = &key.column
+            else {
+                continue;
+            };
+            if *qualified && let Some(index) = projections.get(name).and_then(|target| target.slot)
+            {
+                slot.set(index).unwrap();
+            } else if !distinct
+                && group.is_none()
+                && aggregates.is_empty()
+                && !out.names.iter().any(|n| n.eq_ignore_ascii_case(name))
+            {
+                let mut expr = Expr::Column(qualified.then(|| "alias".to_owned()), name.clone());
+                expr.bind(&names, &columns)?;
+                // Scalar keys already occupy slots after the visible projections.
+                slot.set(exprs.len() + sort_exprs.len()).unwrap();
+                if sort_exprs.is_empty() {
+                    types.push(expr.ty(&columns));
+                    exprs.push(expr);
+                } else {
+                    sort_exprs.push(expr);
                 }
             }
         }
@@ -2955,11 +3152,15 @@ impl Catalog {
             && sort_exprs.is_empty()
         {
             for key in order {
-                if let SortColumn::Name(name) = &key.column
-                    && !out.names.contains(name)
+                if let SortColumn::Name {
+                    name,
+                    qualified: false,
+                    ..
+                } = &key.column
+                    && !out.names.iter().any(|n| n.eq_ignore_ascii_case(name))
                 {
                     let mut input = Expr::Column(None, name.clone());
-                    input.bind_scope(&names, &mut [], 0, columns.len(), &columns)?;
+                    input.bind(&names, &columns)?;
                     if !matches!(input, Expr::Slot(i) if i == slot) {
                         return Err("ungrouped column in ORDER BY".into());
                     }
@@ -2987,7 +3188,13 @@ impl Catalog {
                 {
                     *expr = Expr::Slot(columns.len() + slot);
                 } else {
-                    expr.bind_scope(&names, &mut aliases, 0, columns.len(), &scope)?;
+                    expr.bind_scope(
+                        &names,
+                        &mut crate::Aliases::Qualify(&mut aliases),
+                        0,
+                        columns.len(),
+                        &scope,
+                    )?;
                 }
                 types.push(expr.ty(&scope));
             }

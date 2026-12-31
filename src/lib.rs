@@ -411,8 +411,22 @@ impl Binding {
     }
 }
 
+struct ProjectionAlias {
+    scalar: bool,
+    item: usize,
+    slot: Option<usize>,
+}
+
+enum Aliases<'a> {
+    None,
+    Qualify(&'a mut [query::SelectAlias]),
+    Filter(&'a HashMap<String, ProjectionAlias>, &'a mut [Expr]),
+    Projection(&'a HashMap<String, ProjectionAlias>, &'a mut [Expr]),
+}
+
 #[derive(Clone)]
 enum Expr {
+    Alias(Arc<Expr>),
     Random(Arc<random::Stream>),
     SetSeed(random::Connection, Box<Expr>),
     Case(Box<Case>),
@@ -486,6 +500,43 @@ enum Dependency {
 }
 
 impl Expr {
+    fn unaliased(&self) -> &Self {
+        match self {
+            Self::Alias(expr) => expr,
+            _ => self,
+        }
+    }
+
+    fn references_qualified_alias(&self, alias: Option<&str>) -> bool {
+        !self.all_nodes(&|node| {
+            !matches!(node, Self::Column(Some(q), name) if q == "alias" && alias.is_none_or(|a| name.eq_ignore_ascii_case(a)))
+        })
+    }
+
+    fn alias_reference(&mut self, name: &str) -> Result<Self> {
+        // Fitting integer literals adopt the width of each use independently.
+        if let Self::Literal(Value::Int(n)) = self {
+            return Ok(Self::Literal(Value::Int(*n)));
+        }
+        // Chaining can double the expanded tree at every projection, even with shared nodes.
+        let nodes = std::cell::Cell::new(0);
+        if !self.all_nodes(&|_| {
+            nodes.set(nodes.get() + 1);
+            nodes.get() <= 128
+        }) {
+            return Err("alias expansion limit".into());
+        }
+        if self.is_volatile() {
+            return Err(format!("alias {name} has side effects"));
+        }
+        if let Self::Alias(expr) = self {
+            return Ok(Self::Alias(expr.clone()));
+        }
+        let expr = Arc::new(std::mem::replace(self, Self::Literal(Value::Null)));
+        *self = Self::Alias(expr.clone());
+        Ok(Self::Alias(expr))
+    }
+
     fn widened_negation(value: &Value) -> Option<Type> {
         match value {
             Value::TinyInt(i8::MIN) => Some(Type::SmallInt),
@@ -523,6 +574,7 @@ impl Expr {
             return false;
         }
         match self {
+            Self::Alias(expr) => expr.all_nodes(check),
             Self::Case(case) => case.all_nodes(check),
             Self::Coalesce(args, _) => args.iter().all(|x| x.all_nodes(check)),
             Self::Concat(args) | Self::Like(_, args) => args.iter().all(|arg| arg.all_nodes(check)),
@@ -548,7 +600,7 @@ impl Expr {
         }
     }
     fn bind(&mut self, names: &[Binding], columns: &[Type]) -> Result<()> {
-        self.bind_scope(names, &mut [], 0, columns.len(), columns)?;
+        self.bind_scope(names, &mut Aliases::None, 0, columns.len(), columns)?;
         self.initialize_random();
         Ok(())
     }
@@ -564,11 +616,12 @@ impl Expr {
     fn bind_scope(
         &mut self,
         names: &[Binding],
-        aliases: &mut [query::SelectAlias],
+        aliases: &mut Aliases,
         offset: usize,
         input_width: usize,
         columns: &[Type],
     ) -> Result<()> {
+        let in_projection = matches!(aliases, Aliases::Projection(..));
         if let Self::Slash(_, mode, _) = self {
             let op = match mode.get() {
                 Some((_, Value::Bool(true))) => Token::DuckIntDiv,
@@ -586,7 +639,7 @@ impl Expr {
                 let ty = seed.ty(columns);
                 if !(ty.integer()
                     || matches!(ty, Type::Null | Type::Double | Type::Float)
-                    || matches!(**seed, Self::Literal(Value::Text(_))))
+                    || matches!(seed.unaliased(), Self::Literal(Value::Text(_))))
                 {
                     return Err("setseed expects a DOUBLE".into());
                 }
@@ -617,7 +670,32 @@ impl Expr {
             Self::Column(qualifier, name) => {
                 let slot = if let Some((_, i)) = Binding::lookup(names, qualifier, name)? {
                     i
-                } else if qualifier.as_deref().is_none_or(|q| q == "alias") {
+                } else if qualifier.as_deref() == Some("alias")
+                    && let Aliases::Projection(slots, exprs) | Aliases::Filter(slots, exprs) =
+                        aliases
+                    && let Some(alias) = slots.get(name)
+                {
+                    if !alias.scalar {
+                        return Err(format!("expected scalar alias {name}"));
+                    }
+                    let i = alias
+                        .slot
+                        .filter(|&slot| slot < exprs.len())
+                        .ok_or_else(|| format!("alias {name} referenced before definition"))?;
+                    if in_projection
+                        && !exprs[i].all_nodes(&|x| match x {
+                            Self::Scalar(_) => false,
+                            Self::In(p) => !p.has_subquery(),
+                            _ => true,
+                        })
+                    {
+                        return Err(format!("alias {name} contains a subquery"));
+                    }
+                    *self = exprs[i].alias_reference(name)?;
+                    return Ok(());
+                } else if qualifier.as_deref().is_none_or(|q| q == "alias")
+                    && let Aliases::Qualify(aliases) = aliases
+                {
                     let mut matches = aliases.iter_mut().filter(|a| a.name == *name);
                     let alias = matches
                         .next()
@@ -826,6 +904,7 @@ impl Expr {
             Self::Case(case) => case.ty,
             Self::Coalesce(_, ty) => *ty,
             Self::NullIf(x, _) => x.ty(columns),
+            Self::Alias(expr) => expr.ty(columns),
             Self::Slot(i) => columns[*i],
             Self::Variable(slot) | Self::Parameter(slot) => slot.get().expect("parameter bound").0,
             Self::Literal(v) => v.ty(),
@@ -924,6 +1003,9 @@ impl Expr {
     }
 
     fn matches_filter(&self, row: &[Value], allow_numeric: bool) -> Result<bool> {
+        if let Self::Alias(expr) = self {
+            return expr.matches_filter(row, allow_numeric);
+        }
         if let Self::In(p) = self {
             return Ok(p.eval(row, true)? == Value::Bool(true));
         }
@@ -1011,6 +1093,7 @@ impl Expr {
                     Ok(value)
                 }
             }
+            Self::Alias(expr) => expr.eval(row),
             Self::Slot(i) => Ok(row[*i].clone()),
             Self::Column(_, name) => Err(format!("unbound column {name}")),
             Self::IsTruth(x, expected, negated) => {

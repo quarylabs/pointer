@@ -133,6 +133,20 @@ impl Fallback {
 }
 
 impl Input {
+    pub(super) fn volatile_projection(&self) -> bool {
+        use super::{Item, Term};
+        self.query.terms.iter().any(|term| match term {
+            Term::Select { items, filter, .. } => {
+                filter.as_ref().is_some_and(Expr::is_volatile)
+                    || items
+                        .iter()
+                        .any(|item| matches!(item, Item::Expression(expr, _) if expr.is_volatile()))
+            }
+            Term::Values(rows) => rows.iter().flatten().any(Expr::is_volatile),
+            _ => false,
+        }) || self.query.inputs.iter().any(Self::volatile_projection)
+    }
+
     pub(super) fn is_scalar(&self) -> bool {
         matches!(self.target, Target::Scalar(_))
     }
@@ -578,6 +592,10 @@ impl Predicate {
         ))
     }
 
+    pub(crate) fn has_subquery(&self) -> bool {
+        matches!(self.candidates, Candidates::Query(_) | Candidates::Bound(_))
+    }
+
     pub(crate) fn all_nodes(&self, check: &impl Fn(&Expr) -> bool) -> bool {
         self.probe.all_nodes(check)
             && match &self.candidates {
@@ -601,7 +619,7 @@ impl Predicate {
                 if ty != Type::Null
                     && other != Type::Null
                     && (ty == Type::Text) != (other == Type::Text)
-                    && !matches!(self.probe, Expr::Literal(Value::Text(_)))
+                    && !matches!(self.probe.unaliased(), Expr::Literal(Value::Text(_)))
                 {
                     return Err("IN subquery requires an explicit cast".into());
                 }
@@ -620,7 +638,7 @@ impl Predicate {
                 let mut has_strings = false;
                 for x in xs {
                     bind(x)?;
-                    if matches!(x, Expr::Literal(Value::Text(_))) {
+                    if matches!(x.unaliased(), Expr::Literal(Value::Text(_))) {
                         has_strings = true;
                         continue;
                     }
@@ -673,7 +691,7 @@ impl Predicate {
                     } else if probe != Value::Null {
                         matched |= probe.compare(&value)?.is_eq();
                         // Constant probes and filters can stop at the first match.
-                        if (filter || matches!(self.probe, Expr::Literal(_)))
+                        if (filter || matches!(self.probe.unaliased(), Expr::Literal(_)))
                             && matched
                             && matches!(self.candidates, Candidates::Expressions(_))
                         {
