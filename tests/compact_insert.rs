@@ -125,7 +125,7 @@ fn computed_append_and_page_fit_the_debug_worker_budget() {
             "load {{TEST_DIR}}/compact.db\n\nstatement ok\nCREATE TABLE src AS SELECT i FROM range(20000) t(i);\n\n\
          statement ok\nCREATE TABLE dst(i BIGINT, label VARCHAR);\n\n\
          query I\nINSERT INTO dst SELECT i+10, concat('{prefix}', i+10) FROM src;\n----\n20000\n\n\
-         statement ok\nCHECKPOINT;\n\nrestart\n\nquery IT\nSELECT * FROM dst LIMIT 1 OFFSET 19999;\n----\n20009\t{prefix}20009\n"
+         statement ok\nCHECKPOINT;\n\nrestart\n\nquery IT\nSELECT * FROM dst LIMIT 1 OFFSET 19999;\n----\n20009\t{prefix}20009\n\nquery IIT\nSELECT rowid, * FROM dst LIMIT 1 OFFSET 19999;\n----\n19999\t20009\t{prefix}20009\n"
         ),
     )
     .unwrap();
@@ -140,6 +140,6 @@ fn computed_append_and_page_fit_the_debug_worker_budget() {
     assert!(output.status.success(), "{output:?}");
     assert_eq!(
         String::from_utf8(output.stdout).unwrap().trim(),
-        "7\t7\tPASS"
+        "8\t8\tPASS"
     );
 }

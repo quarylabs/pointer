@@ -210,10 +210,19 @@ impl Destination<'_> {
     }
 }
 
+#[derive(Clone, Copy)]
+struct ScanOptions<'a> {
+    catalog: &'a Catalog,
+    with_id: bool,
+    page: Option<(usize, usize)>,
+}
+
 struct SelectProjection<'a> {
+    page: Option<(usize, usize)>,
     catalog: &'a Catalog,
     sort_exprs: &'a mut [Expr],
     mode: Projection<'a>,
+    order: &'a [SortKey],
     deferred: Vec<membership::Input>,
 }
 
@@ -322,28 +331,40 @@ enum SortColumn {
     Expression(usize),
     Name(String),
     Position(usize),
+    QualifiedRowId(String),
+    RowId(Option<String>, std::sync::OnceLock<usize>),
 }
 
 impl SortKey {
     fn resolve(&self, branches: &[Vec<String>]) -> Result<std::ops::Range<usize>> {
         let index = match &self.column {
+            SortColumn::RowId(table, slot) => match slot.get() {
+                Some(slot) => *slot,
+                None if table.is_none() => Self::named_slot("rowid", branches)?,
+                None => return Err("unbound rowid order key".into()),
+            },
+            SortColumn::QualifiedRowId(_) => return Err("expected output ORDER BY column".into()),
             SortColumn::All => return Ok(0..branches[0].len()),
             SortColumn::Expression(i) => branches[0].len() + i,
             SortColumn::Position(n) if (1..=branches[0].len()).contains(n) => n - 1,
             SortColumn::Position(_) => return Err("ORDER BY position out of range".into()),
-            SortColumn::Name(name) => {
-                let mut slot = None;
-                for names in branches {
-                    for (i, n) in names.iter().enumerate() {
-                        if n == name && slot.replace(i).is_some_and(|old| old != i) {
-                            return Err(format!("ambiguous ORDER BY column {name}"));
-                        }
-                    }
-                }
-                slot.ok_or_else(|| format!("unknown ORDER BY column {name}"))?
-            }
+            SortColumn::Name(name) => Self::named_slot(name, branches)?,
         };
         Ok(index..index + 1)
+    }
+
+    fn named_slot(name: &str, branches: &[Vec<String>]) -> Result<usize> {
+        let mut slot = None;
+        for names in branches {
+            for (i, n) in names.iter().enumerate() {
+                if (n == name || (branches.len() == 1 && n.eq_ignore_ascii_case(name)))
+                    && slot.replace(i).is_some_and(|old| old != i)
+                {
+                    return Err(format!("ambiguous ORDER BY column {name}"));
+                }
+            }
+        }
+        slot.ok_or_else(|| format!("unknown ORDER BY column {name}"))
     }
 }
 impl<C> SortKey<C> {
@@ -397,17 +418,40 @@ pub(super) enum Term {
 pub(super) enum Item {
     Window(Window, Option<String>),
     Star,
+    SortRowId(usize),
     Expression(Expr, Option<String>),
     Aggregate(Aggregate, Option<String>),
     QualifiedStar(String),
 }
 impl Item {
+    fn references_rowid(&self) -> bool {
+        match self {
+            Self::Expression(x, _) => x.references_rowid(),
+            Self::Window(w, _) => w.references_rowid(),
+            Self::Aggregate(a, _) => {
+                a.arg.references_rowid()
+                    || match &a.kind {
+                        AggregateKind::Reduce(Reduction::ArgExtreme { key, .. }) => {
+                            key.references_rowid()
+                        }
+                        AggregateKind::Reduce(Reduction::Positional(p)) => {
+                            p.keys.iter().any(|key| key.column.0.references_rowid())
+                                || p.filter.as_ref().is_some_and(Expr::references_rowid)
+                        }
+                        _ => false,
+                    }
+            }
+            Self::SortRowId(_) => true,
+            Self::Star | Self::QualifiedStar(_) => false,
+        }
+    }
+
     fn alias(&self) -> Option<&str> {
         match self {
             Self::Expression(_, alias) | Self::Window(_, alias) | Self::Aggregate(_, alias) => {
                 alias.as_deref()
             }
-            Self::Star | Self::QualifiedStar(_) => None,
+            Self::SortRowId(_) | Self::Star | Self::QualifiedStar(_) => None,
         }
     }
 }
@@ -673,6 +717,7 @@ impl Input<'_> {
         let existence = matches!(kind, Join::Semi | Join::Anti);
         let mut predicates = vec![];
         let mut coalesce = vec![];
+        let mut declared_rowid = None;
         self.columns.extend_from_slice(&right.columns);
         match condition {
             Condition::Cross => (),
@@ -687,6 +732,9 @@ impl Input<'_> {
                         Token::Eq,
                         Box::new(Expr::Slot(r)),
                     ));
+                    if !existence && self.names[li].hidden && !right.names[ri].hidden {
+                        declared_rowid = Some((li, left_names + ri));
+                    }
                     right.names[ri].visible = None;
                     if kind == Join::Right {
                         self.names[li].visible = Some(r);
@@ -704,6 +752,10 @@ impl Input<'_> {
         }
         self.names
             .extend(right.names.into_iter().map(|b| b.offset(left_width)));
+        // Keep the merged key at the declared column's position in *.
+        if let Some((left, right)) = declared_rowid {
+            self.names[right].visible = self.names[left].visible.take();
+        }
         for expr in &mut predicates {
             expr.bind(&self.names, &self.columns)?;
         }
@@ -812,6 +864,9 @@ impl Source {
             [Term::Select { items, .. }] => {
                 let mut found = None;
                 for (i, item) in items.iter().enumerate() {
+                    if matches!(item, Item::SortRowId(_)) {
+                        continue;
+                    }
                     let Item::Expression(x, _) = item else {
                         return None;
                     };
@@ -1405,6 +1460,9 @@ impl Parser {
                     SortColumn::All
                 } else {
                     match self.expr(0, 0)? {
+                        Expr::Column(Some(table), name) if name == "rowid" => {
+                            SortColumn::QualifiedRowId(table)
+                        }
                         Expr::Column(None, name) => SortColumn::Name(name),
                         Expr::Literal(value) => SortColumn::Position(
                             value
@@ -1442,6 +1500,30 @@ impl Parser {
                 offset = Some(self.row_count()?);
             } else {
                 break;
+            }
+        }
+        // A rowid sort may need an extra projection even for SELECT *.
+        if let [Term::Select { items, .. }] = terms.as_mut_slice() {
+            let rowid_alias = items.iter().any(|item| {
+                item.alias()
+                    .is_some_and(|a| a.eq_ignore_ascii_case("rowid"))
+            });
+            for (index, key) in order.iter_mut().enumerate() {
+                let qualifier = match &key.column {
+                    SortColumn::Name(n) if n == "rowid" => None,
+                    SortColumn::QualifiedRowId(t) => Some(t.clone()),
+                    _ => continue,
+                };
+                if qualifier.is_some() || !rowid_alias {
+                    if !sort_exprs.is_empty() {
+                        // Keep all hidden expression keys in the same slot space.
+                        key.column = SortColumn::Expression(sort_exprs.len());
+                        sort_exprs.push(Expr::Column(qualifier, "rowid".into()));
+                        continue;
+                    }
+                    items.push(Item::SortRowId(index));
+                }
+                key.column = SortColumn::RowId(qualifier, Default::default());
             }
         }
         if terms.len() > 1 && self.inputs.len() != page_start {
@@ -1945,10 +2027,11 @@ impl Catalog {
                     .map_err(|_| "created row count out of range")?;
                 result.rows.push(vec![Value::BigInt(count)]);
                 let defaults = vec![(Value::Null, None); table.types.len()];
-                self.tables.insert(
-                    name,
-                    Arc::new(StoredTable::new(display_name, table, defaults)),
-                );
+                let mut stored = StoredTable::new(display_name, table, defaults);
+                if pending.is_some() {
+                    stored.private_start = Some(0);
+                }
+                self.tables.insert(name, Arc::new(stored));
                 return Ok(result);
             }
             Statement::Create(display_name, names, types, defaults, constraints) => {
@@ -1978,14 +2061,14 @@ impl Catalog {
                 for input in inputs {
                     input.materialize(self, self)?;
                 }
-                return self.mutate(name, change);
+                return self.mutate(name, change, pending.is_some());
             }
             Statement::Insert(name, columns, q, alias, conflict, returning) => {
                 if q.ctes.is_empty()
                     && columns.is_none()
                     && conflict.is_none()
                     && returning.is_empty()
-                    && let Some(output) = self.compact_insert(&name, &q)?
+                    && let Some(output) = self.compact_insert(&name, &q, pending.is_some())?
                 {
                     return Ok(output);
                 }
@@ -1996,6 +2079,7 @@ impl Catalog {
                     .ok_or_else(|| format!("unknown table {name}"))?;
                 let mutation::PreparedInsert {
                     rows,
+                    replaced,
                     updates,
                     output,
                 } = table.prepare_insert(
@@ -2008,6 +2092,7 @@ impl Catalog {
                 if rows.is_empty() && updates.is_empty() {
                     return Ok(output);
                 }
+                let private = pending.is_some();
                 // Compact tables have no constraints or conflict targets. Validate
                 // the entire insert before allocating or replacing stored rows.
                 if table.batch.is_some() {
@@ -2015,13 +2100,14 @@ impl Catalog {
                 }
                 if let Some(slot) = pending
                     && updates.is_empty()
+                    && replaced.is_empty()
                     && table.can_buffer_append()
                     && Arc::strong_count(table) > 1
                 {
                     *slot = Some(PendingAppend::new(name, rows));
                 } else {
                     let table = Arc::make_mut(table);
-                    table.append(rows)?;
+                    table.replace_and_append(replaced, rows, private)?;
                     if !updates.is_empty() {
                         table.apply_upsert_updates(updates);
                     }
@@ -2092,6 +2178,10 @@ impl Catalog {
                         SortColumn::Expression(i) => {
                             alias.is_some_and(|a| q.sort_exprs[*i].references_alias(a))
                         }
+                        SortColumn::QualifiedRowId(_) | SortColumn::RowId(Some(_), _) => false,
+                        SortColumn::RowId(None, _) => {
+                            alias.is_some_and(|a| a.eq_ignore_ascii_case("rowid"))
+                        }
                         SortColumn::Position(n) => *n == index + 1 || (shifted && *n > index),
                         SortColumn::Name(name) => alias.map_or_else(
                             || shifted || *name == format!("expr{index}"),
@@ -2114,7 +2204,7 @@ impl Catalog {
             .take()
             .map(|n| n.count(usize::MAX, self.schema_only))
             .transpose()?;
-        let offset = q
+        let mut offset = q
             .offset
             .take()
             .map_or(Ok(0), |n| n.count(0, self.schema_only))?;
@@ -2254,6 +2344,32 @@ impl Catalog {
                             prior_rows: if distinct { 0 } else { result.rows.len() },
                         }
                     };
+                    // Plain column projections preserve row order and cardinality.
+                    // Page compact storage before expanding its computed strings.
+                    let page = if !self.schema_only
+                        && !union
+                        && !distinct
+                        && q.order.is_empty()
+                        && filter.is_none()
+                        && group.is_none()
+                        && qualify.is_none()
+                        && let Some(n @ 0..=MAX_PRODUCT_ROWS) = limit
+                        && let [from] = sources.as_slice()
+                        && from.joins.is_empty()
+                        && let Relation::Table(name) = &from.first.relation
+                        && self.tables.get(name).is_some_and(|t| t.batch.is_some())
+                        && items.iter().all(|item| {
+                            matches!(
+                                item,
+                                Item::Star
+                                    | Item::QualifiedStar(_)
+                                    | Item::Expression(Expr::Column(..), _)
+                            )
+                        }) {
+                        Some((std::mem::take(&mut offset), n))
+                    } else {
+                        None
+                    };
                     let mut table = self.select(
                         items,
                         sources,
@@ -2261,8 +2377,10 @@ impl Catalog {
                         group,
                         qualify,
                         SelectProjection {
+                            page,
                             catalog,
                             mode: projection,
+                            order: &q.order,
                             sort_exprs: &mut q.sort_exprs,
                             deferred: deferred.remove(&index).unwrap_or_default(),
                         },
@@ -2336,12 +2454,13 @@ impl Catalog {
             result.rows.shrink_to_fit();
         }
         result.names = branches.remove(0);
-        if !q.sort_exprs.is_empty() {
+        if types.len() > result.names.len() {
             types.truncate(result.names.len());
             for row in &mut result.rows {
                 row.truncate(result.names.len());
             }
         }
+
         if let Some(aliases) = outer_aliases {
             aliases.extend(branches);
         }
@@ -2375,19 +2494,39 @@ impl Catalog {
 
     fn scan(
         &self,
-        catalog: &Catalog,
+        ScanOptions {
+            catalog,
+            with_id,
+            page,
+        }: ScanOptions,
         source: Source,
         filter: &mut Option<Expr>,
         destination: Destination<'_>,
         deferred: Vec<membership::Input>,
     ) -> Result<Input<'_>> {
         let qualifier = source.qualifier().map(str::to_owned);
-        let table = match source.relation {
-            Relation::Table(n) => self
-                .tables
-                .get(&n)
-                .ok_or_else(|| format!("unknown table {n}"))?
-                .scan_table(self.schema_only)?,
+        let mut base = None;
+        let mut table = match source.relation {
+            Relation::Table(n) => {
+                let stored = self
+                    .tables
+                    .get(&n)
+                    .ok_or_else(|| format!("unknown table {n}"))?;
+                // Scoped WITH bindings share the table map, but not base-table identities.
+                if with_id
+                    && catalog
+                        .tables
+                        .get(&n)
+                        .is_some_and(|t| Arc::ptr_eq(t, stored))
+                {
+                    base = Some(stored);
+                }
+                if let Some((offset, count)) = page {
+                    Cow::Owned(stored.page(offset, count)?)
+                } else {
+                    stored.scan_table(self.schema_only)?
+                }
+            }
             Relation::Derived(q) => {
                 let mut table = self.scoped_query(q, catalog, destination, None)?;
                 table.promote_wide_doubles()?;
@@ -2416,7 +2555,7 @@ impl Catalog {
         if !self.schema_only && table.data.rows.len() > MAX_PRODUCT_ROWS {
             return Err("cross product limit".into());
         }
-        let names: Vec<_> = table
+        let mut names: Vec<_> = table
             .data
             .names
             .iter()
@@ -2429,6 +2568,22 @@ impl Catalog {
                 )
             })
             .collect();
+        if let Some(stored) = base
+            && !names.iter().any(|b| b.name == "rowid")
+        {
+            names.push(super::Binding::rowid(qualifier, names.len()));
+            if self.schema_only {
+                table = Cow::Owned(Table {
+                    types: table.types.clone(),
+                    data: Output::default(),
+                });
+            }
+            let data = table.to_mut();
+            data.types.push(Type::BigInt);
+            for (i, row) in data.data.rows.iter_mut().enumerate() {
+                row.push(stored.rowid(page.map_or(0, |(offset, _)| offset) + i)?);
+            }
+        }
         self.bind_filter(catalog, filter, deferred, &names, &table.types)?;
         if self.schema_only {
             return Ok(Input {
@@ -2472,15 +2627,34 @@ impl Catalog {
             rows,
         })
     }
-    fn scan_sources(&self, sources: Vec<FromItem>, catalog: &Catalog) -> Result<Input<'_>> {
+    fn scan_sources(
+        &self,
+        sources: Vec<FromItem>,
+        catalog: &Catalog,
+        with_id: bool,
+    ) -> Result<Input<'_>> {
+        let with_id = with_id
+            || sources
+                .iter()
+                .flat_map(|s| &s.joins)
+                .any(|(_, _, c)| match c {
+                    Condition::On(x) => x.references_rowid(),
+                    Condition::Using(keys) => keys.iter().any(|k| k == "rowid"),
+                    Condition::Cross => false,
+                });
+        let options = ScanOptions {
+            catalog,
+            with_id,
+            page: None,
+        };
         let mut input: Option<Input<'_>> = None;
         for source in sources {
             let mut chain =
-                self.scan(catalog, source.first, &mut None, Destination::Read, vec![])?;
+                self.scan(options, source.first, &mut None, Destination::Read, vec![])?;
             for (kind, right, condition) in source.joins {
                 chain.join(
                     kind,
-                    self.scan(catalog, right, &mut None, Destination::Read, vec![])?,
+                    self.scan(options, right, &mut None, Destination::Read, vec![])?,
                     condition,
                 )?;
             }
@@ -2504,8 +2678,10 @@ impl Catalog {
         group: Option<Expr>,
         mut qualify: Option<Box<Qualify>>,
         SelectProjection {
+            page,
             catalog,
             mode: projection,
+            order,
             sort_exprs,
             deferred,
         }: SelectProjection,
@@ -2530,6 +2706,10 @@ impl Catalog {
                 }
             }
         }
+        let with_id = items.iter().any(Item::references_rowid)
+            || sort_exprs.iter().any(Expr::references_rowid)
+            || filter.iter().chain(&group).any(Expr::references_rowid)
+            || qualify.as_ref().is_some_and(|q| q.references_rowid());
         let single = sources.len() == 1 && sources[0].joins.is_empty();
         let Input {
             names,
@@ -2560,9 +2740,19 @@ impl Catalog {
             } else {
                 Destination::Read
             };
-            self.scan(catalog, source, &mut filter, destination, deferred)?
+            self.scan(
+                ScanOptions {
+                    catalog,
+                    with_id,
+                    page,
+                },
+                source,
+                &mut filter,
+                destination,
+                deferred,
+            )?
         } else {
-            let input = self.scan_sources(sources, catalog)?;
+            let input = self.scan_sources(sources, catalog, with_id)?;
             self.bind_filter(catalog, &mut filter, deferred, &input.names, &input.columns)?;
             input
         };
@@ -2654,6 +2844,24 @@ impl Catalog {
                     .then(|| (Distinct::default(), agg.arg.ty(&columns)));
                     aggregates.push((exprs.len() - 1, agg, seen));
                 }
+                Item::SortRowId(index) => {
+                    let SortColumn::RowId(qualifier, slot) = &order[index].column else {
+                        unreachable!()
+                    };
+                    if qualifier.is_none()
+                        && out
+                            .names
+                            .iter()
+                            .any(|alias| alias.eq_ignore_ascii_case("rowid"))
+                    {
+                        continue;
+                    }
+                    let mut expr = Expr::Column(qualifier.clone(), "rowid".into());
+                    expr.bind(&names, &columns)?;
+                    slot.set(exprs.len()).unwrap();
+                    types.push(expr.ty(&columns));
+                    exprs.push(expr);
+                }
                 Item::Star | Item::QualifiedStar(_) => {
                     let qualifier = if let Item::QualifiedStar(table) = item {
                         Some(table)
@@ -2661,7 +2869,7 @@ impl Catalog {
                         None
                     };
                     let start = exprs.len();
-                    for binding in &names {
+                    for binding in names.iter().filter(|b| !b.hidden) {
                         if let Some(i) = binding.resolve(&qualifier) {
                             out.names.push(binding.name.clone());
                             exprs.push(Expr::Slot(i));
@@ -2699,10 +2907,16 @@ impl Catalog {
             }
             let scope = [columns.as_slice(), &types].concat();
             for expr in sort_exprs.iter_mut() {
-                // DuckDB reuses the last identical projection, not a new RNG stream.
-                if matches!(expr, Expr::Random(_))
+                // A bare rowid is still an output name alongside scalar keys.
+                if matches!(expr, Expr::Column(None, name) if name == "rowid")
+                    && out.names.iter().any(|n| n.eq_ignore_ascii_case("rowid"))
+                {
+                    let slot = SortKey::named_slot("rowid", std::slice::from_ref(&out.names))?;
+                    *expr = Expr::Slot(columns.len() + slot);
+                } else if matches!(expr, Expr::Random(_))
                     && let Some(slot) = exprs.iter().rposition(|x| matches!(x, Expr::Random(_)))
                 {
+                    // DuckDB reuses the last identical projection, not a new RNG stream.
                     *expr = Expr::Slot(columns.len() + slot);
                 } else {
                     expr.bind_scope(&names, &mut aliases, 0, columns.len(), &scope)?;

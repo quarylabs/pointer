@@ -17,6 +17,13 @@ enum Predicate {
 }
 
 impl Predicate {
+    fn references_rowid(&self) -> bool {
+        match self {
+            Self::And(l, r) | Self::Or(l, r) => l.references_rowid() || r.references_rowid(),
+            Self::Leaf(x, _) => x.references_rowid(),
+        }
+    }
+
     fn new(expr: Expr) -> Self {
         match expr {
             Expr::And(l, r) => Self::And(Box::new(Self::new(*l)), Box::new(Self::new(*r))),
@@ -98,6 +105,10 @@ fn independent_output(expr: &Expr) -> bool {
 }
 
 impl Qualify {
+    pub(super) fn references_rowid(&self) -> bool {
+        self.windows.iter().any(Window::references_rowid) || self.predicate.references_rowid()
+    }
+
     // The first unpartitioned row number is always 1 on nonempty input.
     // Its order keys must bind but need not be evaluated when no row data escapes.
     pub(super) fn only_first_rank(&self, items: &[super::Item], source: &super::Source) -> bool {
@@ -367,5 +378,11 @@ impl Window {
                 Value::Int(number.try_into().map_err(|_| "window rank overflow")?);
         }
         Ok(())
+    }
+}
+
+impl Window {
+    pub(super) fn references_rowid(&self) -> bool {
+        self.keys.iter().any(|k| k.column.references_rowid())
     }
 }

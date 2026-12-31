@@ -320,6 +320,7 @@ struct Binding {
     slot: usize,
     // USING keeps the qualified slot, but redirects or hides the bare name and *.
     visible: Option<usize>,
+    hidden: bool,
 }
 
 impl Binding {
@@ -329,6 +330,14 @@ impl Binding {
             name,
             slot,
             visible: Some(slot),
+            hidden: false,
+        }
+    }
+
+    fn rowid(table: Option<String>, slot: usize) -> Self {
+        Self {
+            hidden: true,
+            ..Self::new(table, "rowid".into(), slot)
         }
     }
 
@@ -343,10 +352,15 @@ impl Binding {
         qualifier: &Option<String>,
         name: &str,
     ) -> Result<Option<(usize, usize)>> {
+        let shadowed = name == "rowid"
+            && qualifier.is_none()
+            && names
+                .iter()
+                .any(|b| !b.hidden && b.name == name && b.visible.is_some());
         let mut matches = names
             .iter()
             .enumerate()
-            .filter(|(_, b)| b.name == name)
+            .filter(|(_, b)| b.name == name && !(shadowed && b.hidden))
             .filter_map(|(i, b)| b.resolve(qualifier).map(|slot| (i, slot)));
         let found = matches.next();
         if matches.next().is_some() {
@@ -461,6 +475,10 @@ impl Expr {
             Self::Column(..) => false,
             _ => true,
         })
+    }
+
+    fn references_rowid(&self) -> bool {
+        !self.all_nodes(&|x| !matches!(x, Self::Column(_, n) if n == "rowid"))
     }
 
     fn references_alias(&self, alias: &str) -> bool {

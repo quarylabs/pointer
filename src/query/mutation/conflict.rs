@@ -115,6 +115,8 @@ impl StoredTable {
         }
 
         let stored = &self.table.data.rows;
+        let rewrite = self.rewrites_key(&assignments);
+        let mut replaced = vec![];
         let mut inserts = vec![];
         let mut updates = std::collections::BTreeMap::new();
         {
@@ -155,6 +157,9 @@ impl StoredTable {
                 for (slot, expr) in &assignments {
                     updated[*slot] = expr.eval(&input)?.cast(self.table.types[*slot])?;
                 }
+                if rewrite {
+                    replaced.push(i);
+                }
                 updates.insert(i, updated);
             }
         }
@@ -167,6 +172,17 @@ impl StoredTable {
         for key in &self.constraints {
             key.check(result.clone())?;
         }
+        if !replaced.is_empty() {
+            // Replacements precede new inserts in conflict input order. Deletion
+            // needs sorted physical positions instead.
+            let mut rows: Vec<_> = replaced
+                .iter()
+                .map(|i| updates.remove(i).unwrap())
+                .collect();
+            rows.append(&mut inserts);
+            inserts = rows;
+            replaced.sort_unstable();
+        }
         if !projection.exprs.is_empty() {
             for row in updates.values().chain(&inserts) {
                 projection.push(row)?;
@@ -175,6 +191,7 @@ impl StoredTable {
         projection.set_count(updates.len() + inserts.len())?;
         Ok(PreparedInsert {
             rows: inserts,
+            replaced,
             updates,
             output: projection.result,
         })

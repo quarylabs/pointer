@@ -49,7 +49,12 @@ fn shifted_column(expr: &Expr, names: &[Binding], types: &[Type]) -> Option<(usi
 }
 
 impl Catalog {
-    pub(super) fn compact_insert(&mut self, target: &str, q: &Query) -> Result<Option<Output>> {
+    pub(super) fn compact_insert(
+        &mut self,
+        target: &str,
+        q: &Query,
+        private: bool,
+    ) -> Result<Option<Output>> {
         let [
             Term::Select {
                 distinct: false,
@@ -149,7 +154,7 @@ impl Catalog {
             len,
         });
         let dest = Arc::get_mut(self.tables.get_mut(target).unwrap()).unwrap();
-        dest.install_batch(batch);
+        dest.install_batch(batch, private);
         Ok(Some(result))
     }
 }

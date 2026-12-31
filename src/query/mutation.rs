@@ -5,6 +5,9 @@ pub(crate) use conflict::ConflictClause;
 
 use std::sync::{Arc, OnceLock};
 
+// DuckDB MAX_ROW_ID starts the transaction-local range.
+const LOCAL_ROW_BASE: u64 = 36_028_797_018_960_000;
+
 #[derive(Clone)]
 pub(crate) struct StoredTable {
     schema: Arc<()>,
@@ -12,6 +15,7 @@ pub(crate) struct StoredTable {
     // Kept in row order. IDs survive deletes; revisions catch even same-value writes.
     versions: OnceLock<Vec<(u64, u64)>>,
     next_id: u64,
+    pub(super) private_start: Option<u64>,
     pub(super) table: Table,
     pub(super) defaults: Vec<Value>,
     pub(super) constraints: Vec<Constraint>,
@@ -54,6 +58,7 @@ impl Parser {
 
 pub(super) struct PreparedInsert {
     pub rows: Vec<crate::Row>,
+    pub replaced: Vec<usize>,
     pub updates: std::collections::BTreeMap<usize, crate::Row>,
     pub output: Output,
 }
@@ -65,6 +70,15 @@ struct Projection {
 
 impl Projection {
     fn bind(table: &StoredTable, name: &str, items: Vec<Returning>) -> Result<Self> {
+        Self::bind_projection(table, name, items, false)
+    }
+
+    fn bind_projection(
+        table: &StoredTable,
+        name: &str,
+        items: Vec<Returning>,
+        with_id: bool,
+    ) -> Result<Self> {
         let mut result = Output::default();
         let mut exprs = vec![];
         let mut bindings = None;
@@ -82,10 +96,9 @@ impl Projection {
                         Expr::Column(_, n) => n.clone(),
                         _ => format!("expr{}", exprs.len()),
                     }));
-                    expr.bind(
-                        bindings.get_or_insert_with(|| table.bindings(name)),
-                        &table.table.types,
-                    )?;
+                    let (names, columns, _) =
+                        bindings.get_or_insert_with(|| table.edit_inputs(name, with_id));
+                    expr.bind(names, columns)?;
                     exprs.push(expr);
                 }
             }
@@ -239,6 +252,7 @@ impl StoredTable {
             batch: None,
             versions: OnceLock::new(),
             next_id,
+            private_start: None,
         }
     }
 
@@ -246,7 +260,10 @@ impl StoredTable {
         self.versions.get().is_none()
     }
 
-    pub(super) fn install_batch(&mut self, batch: Arc<super::compact::Batch>) {
+    pub(super) fn install_batch(&mut self, batch: Arc<super::compact::Batch>, private: bool) {
+        if private {
+            self.private_start.get_or_insert(self.next_id);
+        }
         self.next_id += batch.len as u64;
         self.batch = Some(batch);
     }
@@ -255,6 +272,23 @@ impl StoredTable {
     fn versions(&self) -> &[(u64, u64)] {
         self.versions
             .get_or_init(|| (0..self.next_id).map(|id| (id, 0)).collect())
+    }
+
+    pub(crate) fn publish_ids(table: &mut Arc<Self>) {
+        let Some(start) = table.private_start else {
+            return;
+        };
+        let table = Arc::make_mut(table);
+        table.private_start = None;
+        // Deleted private rows never consume committed IDs.
+        if let Some(versions) = table.versions.get_mut() {
+            let first = versions.partition_point(|v| v.0 < start);
+            table.next_id = start;
+            for (id, _) in &mut versions[first..] {
+                *id = table.next_id;
+                table.next_id += 1;
+            }
+        }
     }
 
     fn reserve_append(&mut self, additional: usize) -> Result<()> {
@@ -279,8 +313,24 @@ impl StoredTable {
         Ok(())
     }
 
-    pub(super) fn append(&mut self, rows: Vec<crate::Row>) -> Result<()> {
-        self.reserve_append(rows.len())?;
+    pub(super) fn append(&mut self, rows: Vec<crate::Row>, private: bool) -> Result<()> {
+        self.replace_and_append(vec![], rows, private)
+    }
+
+    pub(super) fn replace_and_append(
+        &mut self,
+        replaced: Vec<usize>,
+        rows: Vec<crate::Row>,
+        private: bool,
+    ) -> Result<()> {
+        if !replaced.is_empty() {
+            self.versions();
+        }
+        self.reserve_append(rows.len() - replaced.len())?;
+        self.delete(replaced);
+        if private && !rows.is_empty() {
+            self.private_start.get_or_insert(self.next_id);
+        }
         let stored = &mut self.table.data.rows;
         let end = self.next_id + rows.len() as u64;
         if let Some(versions) = self.versions.get_mut() {
@@ -337,7 +387,7 @@ impl StoredTable {
         } else {
             local.table.data.rows[first..].to_vec()
         };
-        self.append(rows)?;
+        self.append(rows, false)?;
         // This is still the staged catalog: disjoint edits can collide on a key.
         for key in &self.constraints {
             key.check(self.table.data.rows.iter())?;
@@ -345,7 +395,7 @@ impl StoredTable {
         Ok(())
     }
 
-    fn delete(&mut self, indices: Vec<usize>) {
+    pub(super) fn delete(&mut self, indices: Vec<usize>) {
         if indices.is_empty() {
             return;
         }
@@ -443,6 +493,7 @@ impl StoredTable {
         projection.set_count(data.rows.len())?;
         Ok(PreparedInsert {
             rows: data.rows,
+            replaced: vec![],
             updates: Default::default(),
             output: projection.result,
         })
@@ -458,9 +509,69 @@ impl StoredTable {
             .collect()
     }
 
+    // Dense IDs can be rebuilt from the row count. Revisions are transaction-local.
+    pub(super) fn sparse_ids(&self) -> Option<(u64, Vec<u64>)> {
+        (self.next_id != self.len() as u64)
+            .then(|| (self.next_id, self.versions().iter().map(|v| v.0).collect()))
+    }
+
+    pub(super) fn restore_ids(&mut self, next_id: u64, ids: Vec<u64>) {
+        self.next_id = next_id;
+        self.versions = ids.into_iter().map(|id| (id, 0)).collect::<Vec<_>>().into();
+    }
+
+    pub(super) fn rowid(&self, index: usize) -> Result<Value> {
+        let len = self.len();
+        let id = if index >= len {
+            // A staged append has not been materialized yet.
+            LOCAL_ROW_BASE + (index - len) as u64
+        } else {
+            let id = self
+                .versions
+                .get()
+                .map_or(index as u64, |rows| rows[index].0);
+            match self.private_start {
+                Some(start) if id >= start => LOCAL_ROW_BASE + (id - start),
+                _ => id,
+            }
+        };
+        Ok(Value::BigInt(id.try_into().map_err(|_| "rowid overflow")?))
+    }
+
+    fn edit_inputs(&self, name: &str, requested: bool) -> (Vec<crate::Binding>, Vec<Type>, bool) {
+        let mut names = self.bindings(name);
+        let mut columns = self.table.types.clone();
+        let with_id = requested && !names.iter().any(|b| b.name == "rowid");
+        if with_id {
+            names.push(crate::Binding::rowid(Some(name.into()), names.len()));
+            columns.push(Type::BigInt);
+        }
+        (names, columns, with_id)
+    }
+
+    fn input_row<'a>(
+        &self,
+        index: usize,
+        row: &'a [Value],
+        with_id: bool,
+    ) -> Result<std::borrow::Cow<'a, [Value]>> {
+        let mut row = std::borrow::Cow::Borrowed(row);
+        if with_id {
+            row.to_mut().push(self.rowid(index)?);
+        }
+        Ok(row)
+    }
+
+    fn rewrites_key(&self, assignments: &[(usize, Expr)]) -> bool {
+        self.constraints
+            .iter()
+            .any(|key| assignments.iter().any(|(slot, _)| key.indexes(*slot)))
+    }
+
     fn stage_from(
         &self,
         source: &[crate::Row],
+        with_id: bool,
         filter: Option<&Expr>,
         updates: &[(usize, Expr)],
     ) -> Result<(Vec<usize>, Vec<Value>, usize)> {
@@ -472,7 +583,7 @@ impl StoredTable {
             return Err("cross product limit".into());
         }
         for (index, original) in rows.iter().enumerate() {
-            let mut row = original.clone();
+            let mut row = self.input_row(index, original, with_id)?.into_owned();
             let width = row.len();
             let start = values.len();
             for right in source {
@@ -512,10 +623,11 @@ impl StoredTable {
         let Some(filter) = &mut filter else {
             return Ok((0..rows.len() + tail.len()).collect());
         };
-        filter.bind(&self.bindings(name), &self.table.types)?;
+        let (names, columns, with_id) = self.edit_inputs(name, filter.references_rowid());
+        filter.bind(&names, &columns)?;
         let mut indices = vec![];
         for (i, row) in rows.iter().chain(tail).enumerate() {
-            if filter.matches_filter(row, true)? {
+            if filter.matches_filter(&self.input_row(i, row, with_id)?, true)? {
                 indices.push(i);
             }
         }
@@ -532,14 +644,15 @@ impl StoredTable {
                 ..
             } => {
                 let name = alias.as_deref().unwrap_or(name);
-                let bindings = self.bindings(name);
+                let (bindings, columns, with_id) =
+                    self.edit_inputs(name, assignments.iter().any(|(_, x)| x.references_rowid()));
                 let mut updates = vec![];
                 for (col, mut expr) in assignments {
                     let slot = self.slot(&col)?;
                     if updates.iter().any(|(i, _)| *i == slot) {
                         return Err(format!("duplicate assignment to {col}"));
                     }
-                    expr.bind(&bindings, &self.table.types)?;
+                    expr.bind(&bindings, &columns)?;
                     updates.push((slot, expr));
                 }
 
@@ -549,8 +662,9 @@ impl StoredTable {
                 // Every assignment sees the original row, including in the append.
                 for &index in &indices {
                     let row = rows.get(index).unwrap_or_else(|| &tail[index - rows.len()]);
+                    let row = self.input_row(index, row, with_id)?;
                     for (slot, expr) in &updates {
-                        values.push(expr.eval(row)?.cast(self.table.types[*slot])?);
+                        values.push(expr.eval(&row)?.cast(self.table.types[*slot])?);
                     }
                 }
                 Edit::Update {
@@ -661,7 +775,7 @@ impl PendingAppend {
 
     pub(crate) fn flush(self, catalog: &mut Catalog) -> Result<()> {
         let stored = Arc::make_mut(catalog.tables.get_mut(&self.name).unwrap());
-        stored.append(self.rows)?;
+        stored.append(self.rows, true)?;
         if let Some(edit) = self.edit {
             stored.apply_edit(edit);
         }
@@ -670,7 +784,12 @@ impl PendingAppend {
 }
 
 impl Catalog {
-    pub(super) fn mutate(&mut self, name: String, mut change: Mutation) -> Result<Output> {
+    pub(super) fn mutate(
+        &mut self,
+        name: String,
+        mut change: Mutation,
+        private: bool,
+    ) -> Result<Output> {
         let missing = || format!("unknown table {name}");
         if let Mutation::DropTable { if_exists } = change {
             if self.tables.remove(&name).is_none() && !if_exists {
@@ -691,9 +810,11 @@ impl Catalog {
             return Ok(Output::default());
         }
         // Finish scanning before borrowing the target for writes, including self joins.
+        let needs_id = matches!(&change, Mutation::Update { assignments, filter, .. }
+            if assignments.iter().any(|(_,x)| x.references_rowid()) || filter.as_ref().is_some_and(Expr::references_rowid));
         let source = match &mut change {
             Mutation::Update { sources, .. } if !sources.is_empty() => Some(
-                self.scan_sources(std::mem::take(sources), self)?
+                self.scan_sources(std::mem::take(sources), self, needs_id)?
                     .into_owned(),
             ),
             _ => None,
@@ -702,7 +823,7 @@ impl Catalog {
         let batch = stored.batch.clone();
         let base_len = stored.table.data.rows.len();
         stored.expand(0)?;
-        Self::mutate_rows(stored, name, change, source).inspect_err(|_| {
+        Self::mutate_rows(stored, name, change, source, private, needs_id).inspect_err(|_| {
             // Edit validation rolls back row changes. Restore the storage layout too.
             if batch.is_some() {
                 stored.table.data.rows.truncate(base_len);
@@ -716,16 +837,27 @@ impl Catalog {
         name: String,
         change: Mutation,
         source: Option<super::Input<'_>>,
+        private: bool,
+        needs_id: bool,
     ) -> Result<Output> {
         match change {
             Mutation::AddPrimary(def) => stored.add_constraint(def)?,
             Mutation::Delete(filter, returning) => {
-                let mut projection = Projection::bind(stored, &name, returning)?;
+                // Only DELETE exposes the old row's hidden ID in RETURNING.
+                let with_id = returning.iter().any(
+                    |item| matches!(item, Returning::Expression(x, _) if x.references_rowid()),
+                ) && !stored.table.data.names.iter().any(|n| n == "rowid");
+                let mut projection =
+                    Projection::bind_projection(stored, &name, returning, with_id)?;
                 let indices = stored.matching_rows(&name, filter, &[])?;
                 projection.set_count(indices.len())?;
                 if !projection.exprs.is_empty() {
                     for &i in &indices {
-                        projection.push(&stored.table.data.rows[i])?;
+                        projection.push(&stored.input_row(
+                            i,
+                            &stored.table.data.rows[i],
+                            with_id,
+                        )?)?;
                     }
                 }
                 stored.delete(indices);
@@ -740,8 +872,7 @@ impl Catalog {
             } => {
                 let target = alias.as_deref().unwrap_or(&name);
                 let mut projection = Projection::bind(stored, target, returning)?;
-                let mut bindings = stored.bindings(target);
-                let mut columns = stored.table.types.clone();
+                let (mut bindings, mut columns, with_id) = stored.edit_inputs(target, needs_id);
                 if let Some(input) = &source {
                     let width = bindings.len();
                     bindings.extend(input.names.iter().cloned().map(|b| b.offset(width)));
@@ -760,14 +891,15 @@ impl Catalog {
                     if let Some(expr) = &mut filter {
                         expr.bind(&bindings, &columns)?;
                     }
-                    stored.stage_from(&input.rows, filter.as_ref(), &updates)?
+                    stored.stage_from(&input.rows, with_id, filter.as_ref(), &updates)?
                 } else {
                     let indices = stored.matching_rows(target, filter, &[])?;
                     let mut values = vec![];
                     for &index in &indices {
-                        let row = &stored.table.data.rows[index];
+                        let row =
+                            stored.input_row(index, &stored.table.data.rows[index], with_id)?;
                         for (slot, expr) in &updates {
-                            values.push(expr.eval(row)?.cast(stored.table.types[*slot])?);
+                            values.push(expr.eval(&row)?.cast(stored.table.types[*slot])?);
                         }
                     }
                     let matched = indices.len();
@@ -777,6 +909,7 @@ impl Catalog {
                 if indices.is_empty() {
                     return Ok(projection.result);
                 }
+                let rewrite = stored.rewrites_key(&updates);
                 stored.versions();
                 let rows = &mut stored.table.data.rows;
                 // Swap back on failure before changing any row revisions.
@@ -806,8 +939,18 @@ impl Catalog {
                         }
                     }
                 }
-                for index in indices {
-                    stored.versions.get_mut().unwrap()[index].1 += 1;
+                // DuckDB rewrites every matched row for an indexed assignment,
+                // even SET key = key. Publish only after all fallible checks.
+                if rewrite {
+                    let replacements = indices
+                        .iter()
+                        .map(|&i| std::mem::take(&mut rows[i]))
+                        .collect();
+                    stored.replace_and_append(indices, replacements, private)?;
+                } else {
+                    for index in indices {
+                        stored.versions.get_mut().unwrap()[index].1 += 1;
+                    }
                 }
                 return Ok(projection.result);
             }
@@ -919,7 +1062,9 @@ mod tests {
         assert_eq!(table.next_id, 1);
 
         for _ in 0..3 {
-            table.append(vec![vec![Value::Int(7)]; 50_000]).unwrap();
+            table
+                .append(vec![vec![Value::Int(7)]; 50_000], false)
+                .unwrap();
         }
         let rows = &table.table.data.rows;
         assert_eq!(rows.len(), 150_001);
