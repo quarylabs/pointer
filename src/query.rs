@@ -2975,6 +2975,12 @@ impl Catalog {
             };
         let project = |row: &[Value]| -> Result<super::Row> {
             let mut values = new_output()?;
+            if required.is_none() && sort_exprs.is_empty() {
+                for expr in &exprs {
+                    values.push(expr.eval(row)?);
+                }
+                return Ok(values);
+            }
             for (i, expr) in exprs.iter().chain(sort_exprs.iter()).enumerate() {
                 project_column(i, expr, row, &mut values)?;
             }
