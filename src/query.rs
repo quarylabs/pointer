@@ -917,7 +917,10 @@ fn range_bounds(kind: RangeKind, args: &mut [Expr]) -> Result<(i128, i128, i128)
     let mut empty = false;
     for arg in args {
         arg.bind(&[], &[])?;
-        match arg.eval(&[])? {
+        let value = arg.eval(&[])?;
+        // A small CTAS falls back to the ordinary scan; reuse volatile bounds.
+        *arg = Expr::Literal(value.clone());
+        match value {
             Value::TinyInt(n) => bounds.push(i128::from(n)),
             Value::SmallInt(n) => bounds.push(i128::from(n)),
             Value::Int(n) => bounds.push(i128::from(n)),

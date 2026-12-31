@@ -235,3 +235,16 @@ fn range_counts_allow_labels_but_constant_only_queries_still_need_rows() {
     );
     assert!(db.execute_one("select 't' from t").is_err());
 }
+
+#[test]
+fn small_range_ctas_evaluates_seeded_bounds_once() {
+    let mut db = Session::default();
+    db.execute_one("select setseed(0.42)").unwrap();
+    let result = db
+        .execute_one(
+            "create table t as with unused as (select 1)
+        select * from range((random()*100)::int)",
+        )
+        .unwrap();
+    assert_eq!(result.rows, [[BigInt(75)]]);
+}
