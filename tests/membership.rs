@@ -610,3 +610,18 @@ fn membership_resolves_coalesce_fallbacks_after_binding_columns() {
         assert_eq!(db.execute_one(sql).unwrap().rows, [[Bool(true)]]);
     }
 }
+
+#[test]
+fn grouped_cte_membership_keeps_outer_bindings() {
+    let mut db = Session::default();
+    for rhs in [
+        "with a as (select 1 k) (select k from a where k=t.i)",
+        "select k from (with a as (select 1 k) ((select k from a where k=t.i))) d",
+    ] {
+        let sql = format!("select i in ({rhs}) from range(2) t(i)");
+        assert_eq!(
+            db.execute_one(&sql).unwrap().rows,
+            [[Bool(false)], [Bool(true)]]
+        );
+    }
+}

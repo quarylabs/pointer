@@ -35,10 +35,7 @@ pub(super) struct Select {
 }
 
 impl Scan {
-    fn prepare(scope: &Catalog, catalog: &Catalog, mut source: Source) -> Result<Self> {
-        if let Relation::Derived(q) = &mut source.relation {
-            *q = super::ungroup(std::mem::take(q));
-        }
+    fn prepare(scope: &Catalog, catalog: &Catalog, source: Source) -> Result<Self> {
         match source.relation {
             Relation::Derived(q) if Select::supported(&q) => {
                 let mut select = Select::prepare(scope, catalog, q, false)?;
@@ -86,12 +83,30 @@ impl Scan {
 }
 
 impl Select {
-    pub(super) fn supported(q: &Query) -> bool {
-        q.order.is_empty()
-            && q.offset.is_none()
-            && matches!(q.terms.as_slice(),
-            [Term::Select { items, group: None, qualify: None, distinct: false, .. }]
-            if items.iter().all(|i| matches!(i, Item::Expression(..) | Item::Star | Item::QualifiedStar(_))))
+    fn supported(q: &Query) -> bool {
+        if !q.order.is_empty() || q.offset.is_some() {
+            return false;
+        }
+        match q.terms.as_slice() {
+            [Term::Grouped(inner)] if q.inputs.is_empty() && q.limit.is_none() => {
+                Self::supported(inner)
+            }
+            [
+                Term::Select {
+                    items,
+                    group: None,
+                    qualify: None,
+                    distinct: false,
+                    ..
+                },
+            ] => items.iter().all(|i| {
+                matches!(
+                    i,
+                    Item::Expression(..) | Item::Star | Item::QualifiedStar(_)
+                )
+            }),
+            _ => false,
+        }
     }
 
     fn prepare(scope: &Catalog, catalog: &Catalog, mut q: Query, unused: bool) -> Result<Self> {
@@ -103,6 +118,9 @@ impl Select {
         if !q.ctes.is_empty() {
             let inner = scope.with_scope(&mut q, catalog)?;
             return Self::prepare(&inner, catalog, q, unused);
+        }
+        if let [Term::Grouped(inner)] = q.terms.as_mut_slice() {
+            return Self::prepare(scope, catalog, std::mem::take(inner), unused);
         }
         let mut deferred = vec![];
         for mut input in q.inputs.into_vec() {
@@ -329,7 +347,6 @@ pub(super) enum ColumnData {
 }
 impl ColumnData {
     pub(super) fn new(scope: &Catalog, catalog: &Catalog, q: Query, unused: bool) -> Result<Self> {
-        let q = super::ungroup(q);
         let (columns, rows) = if Select::supported(&q) {
             match Select::prepare(scope, catalog, q, unused)?.fold(scope.schema_only)? {
                 Scan::Derived(select) => return Ok(Self::Deferred(select)),

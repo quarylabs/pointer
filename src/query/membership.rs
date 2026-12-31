@@ -1132,17 +1132,3 @@ fn extend_scope(scope: &mut Vec<crate::Binding>, outer: &[crate::Binding], width
         scope.push(b.offset(width));
     }
 }
-
-fn ungroup(mut query: Query) -> Query {
-    use super::Term;
-    while query.ctes.is_empty()
-        && query.inputs.is_empty()
-        && query.order.is_empty()
-        && query.limit.is_none()
-        && query.offset.is_none()
-        && let [Term::Grouped(inner)] = query.terms.as_mut_slice()
-    {
-        query = std::mem::take(inner.as_mut());
-    }
-    query
-}
