@@ -1234,8 +1234,11 @@ impl Parser {
             if if_exists {
                 self.require("exists")?;
             }
+            let name = self.ident()?;
+            // All supported constraints belong to the table; there are no external dependents.
+            self.keyword("cascade");
             Ok(Statement::Mutate(
-                self.ident()?,
+                name,
                 Mutation::DropTable { if_exists },
                 vec![],
             ))
