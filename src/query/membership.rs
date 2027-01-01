@@ -190,6 +190,7 @@ impl Input {
                     filter: None,
                     group: None,
                     qualify: None,
+                    sample: None,
                 },
             ] = q.terms.as_slice()
             && sources.is_empty()

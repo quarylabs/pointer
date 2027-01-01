@@ -56,6 +56,7 @@ impl Catalog {
                 items,
                 sources,
                 filter: None,
+                sample: None,
                 group: None,
                 qualify: None,
             },
