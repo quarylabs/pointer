@@ -33,7 +33,7 @@ impl Parser {
         } else if self.keyword("rollback") {
             Command::Rollback
         } else {
-            // Validate the batch up front, but fold constant branches only with
+            // Validate the statement first, but fold constant branches only with
             // the division mode in effect when this statement runs.
             let tokens = self.tokens.as_slice();
             let len = tokens
@@ -129,11 +129,7 @@ impl Session {
         }
     }
 
-    pub(super) fn commands(&mut self, sql: &str) -> Result<Vec<Command>> {
-        self.parse(sql).inspect_err(|_| self.abort())
-    }
-
-    fn abort(&mut self) {
+    pub(super) fn abort(&mut self) {
         if let Some(tx) = &mut self.transaction {
             tx.aborted = true;
         }
@@ -202,7 +198,7 @@ impl Session {
                 if self.transaction.as_ref().is_some_and(|tx| tx.aborted) {
                     return Err("transaction is aborted".into());
                 }
-                // Batches parse up front, but settings are stable only within a statement.
+                // Settings are stable only within a statement.
                 if let Some(value) = current_null_order {
                     value.get_or_init(|| self.default_null_order);
                 }

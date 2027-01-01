@@ -137,7 +137,7 @@ fn fdiv_preserves_float_precision() {
 }
 
 #[test]
-fn invalid_capture_indexes_do_not_replace_prepared_statements_or_commit_batch_writes() {
+fn invalid_capture_indexes_preserve_prepared_statements_and_prior_autocommits() {
     let mut db = Session::default();
     db.execute("create table t(i int); prepare p as select 42")
         .unwrap();
@@ -146,7 +146,10 @@ fn invalid_capture_indexes_do_not_replace_prepared_statements_or_commit_batch_wr
         db.execute(&format!("insert into t values (1); {invalid}"))
             .is_err()
     );
-    assert!(db.execute_one("select * from t").unwrap().rows.is_empty());
+    assert_eq!(
+        db.execute_one("select * from t").unwrap().rows,
+        [vec![Int(1)]]
+    );
     assert!(db.execute_one(&format!("prepare p as {invalid}")).is_err());
     assert_eq!(db.execute_one("execute p").unwrap().rows, [vec![Int(42)]]);
     db.execute("set integer_division=true; prepare p as select regexp_extract('a','(a)',3/2); reset integer_division").unwrap();

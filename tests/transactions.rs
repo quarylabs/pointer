@@ -5,6 +5,73 @@ fn rows(db: &mut Session) -> Vec<Vec<Value>> {
 }
 
 #[test]
+fn batch_runs_only_complete_statements_before_a_syntax_error() {
+    let mut db = Session::default();
+    db.execute_one("create table t(i int)").unwrap();
+    let mut observer = db.connect();
+    let sql = "insert into t values (1); select 1 + ; insert into t values (2)";
+    assert!(db.execute_one(sql).is_err());
+    assert!(rows(&mut observer).is_empty());
+    assert!(db.execute(sql).is_err());
+    assert_eq!(rows(&mut observer), [vec![Value::Int(1)]]);
+    assert!(db.execute("insert into t values (3) select 1").is_err());
+    assert_eq!(rows(&mut db), rows(&mut observer));
+    assert_eq!(rows(&mut db), [vec![Value::Int(1)]]);
+}
+
+#[test]
+fn ordered_insert_with_membership_finishes_before_the_next_parse_error() {
+    let mut db = Session::default();
+    db.execute_one("create table t(i int)").unwrap();
+    let sql = "insert into t select first(i order by i desc)
+               from (values (1),(3),(2)) v(i)
+               where i in (select j from (values (1),(2)) u(j));
+               select 1 + ; insert into t values (4)";
+    assert!(db.execute(sql).is_err());
+    assert_eq!(rows(&mut db.connect()), [vec![Value::Int(2)]]);
+}
+
+#[test]
+fn batch_tokenization_precedes_execution_but_later_syntax_does_not() {
+    let mut db = Session::default();
+    db.execute_one("create table t(i int)").unwrap();
+    for tail in ["select 'unterminated", "/*"] {
+        assert!(
+            db.execute(&format!("insert into t values (1); {tail}"))
+                .is_err()
+        );
+        assert!(rows(&mut db).is_empty());
+    }
+    let error = db.execute_one("select 'bad'::int").unwrap_err();
+    assert_eq!(
+        db.execute("select 'bad'::int; select 1 + ;").unwrap_err(),
+        error
+    );
+}
+
+#[test]
+fn batch_syntax_error_aborts_only_the_transaction_active_at_that_point() {
+    let mut db = Session::default();
+    db.execute_one("create table t(i int)").unwrap();
+    let mut observer = db.connect();
+    assert!(
+        db.execute("begin; insert into t values (1); select 1 + ; commit")
+            .is_err()
+    );
+    assert!(db.execute_one("select 1").unwrap_err().contains("aborted"));
+    db.execute_one("rollback").unwrap();
+    assert!(rows(&mut observer).is_empty());
+
+    db.execute_one("begin").unwrap();
+    assert!(
+        db.execute("insert into t values (2); commit; invalid sql")
+            .is_err()
+    );
+    assert_eq!(rows(&mut observer), [vec![Value::Int(2)]]);
+    assert!(db.execute_one("rollback").is_err());
+}
+
+#[test]
 fn snapshots_include_catalog_and_are_refreshed_only_after_transaction_end() {
     let mut a = Session::default();
     a.execute(
