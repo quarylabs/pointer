@@ -45,6 +45,7 @@ pub(crate) enum Reduction {
     Avg {
         counts: Vec<usize>,
         integer: bool,
+        order: Option<Box<AverageOrder>>,
     },
     WeightedAvg {
         weight: Box<Expr>,
@@ -84,9 +85,69 @@ enum Endpoint {
 }
 
 #[derive(Clone)]
+struct AggregateKeys(Vec<super::SortKey<(Expr, Type)>>);
+
+impl AggregateKeys {
+    fn bind(&mut self, names: &[crate::Binding], columns: &[Type]) -> Result<()> {
+        for key in &mut self.0 {
+            let (expr, ty) = &mut key.column;
+            expr.bind_scope(names, &mut [], 0, columns.len(), columns)?;
+            *ty = expr.ty(columns);
+            if *ty == Type::Mixed {
+                return Err("invalid aggregate order key type".into());
+            }
+        }
+        Ok(())
+    }
+
+    fn initialize_random(&self) {
+        for key in &self.0 {
+            key.column.0.initialize_random();
+        }
+    }
+
+    fn evaluate(&self, row: &[Value]) -> Result<Vec<Value>> {
+        self.0
+            .iter()
+            .map(|key| key.column.0.eval(row)?.cast(key.column.1))
+            .collect()
+    }
+
+    fn compare(&self, a: &[Value], b: &[Value]) -> std::cmp::Ordering {
+        self.0
+            .iter()
+            .enumerate()
+            .map(|(i, key)| key.compare_as(&a[i], &b[i], key.column.1))
+            .find(|order| !order.is_eq())
+            .unwrap_or(std::cmp::Ordering::Equal)
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct AverageOrder {
+    pub(super) filter: Option<Expr>,
+    keys: AggregateKeys,
+    groups: Vec<Vec<(Vec<Value>, Value)>>,
+}
+
+impl AverageOrder {
+    pub(super) fn sum(&mut self, group: usize, integer: bool) -> Result<Value> {
+        let Some(rows) = self.groups.get_mut(group) else {
+            return Ok(Value::Null);
+        };
+        rows.sort_by(|a, b| self.keys.compare(&a.0, &b.0));
+        let mut sum = Value::Null;
+        for (_, value) in rows.drain(..) {
+            accumulate(&mut sum, integer, value)?;
+        }
+        Ok(sum)
+    }
+}
+
+#[derive(Clone)]
 pub(crate) struct Position {
     endpoint: Endpoint,
-    pub(super) keys: Vec<super::SortKey<(Expr, Type)>>,
+    keys: AggregateKeys,
     pub(super) filter: Option<Expr>,
     best: Vec<Option<Vec<Value>>>,
 }
@@ -99,11 +160,7 @@ impl Position {
         row: &[Value],
         group: usize,
     ) -> Result<()> {
-        let candidate = self
-            .keys
-            .iter()
-            .map(|key| key.column.0.eval(row)?.cast(key.column.1))
-            .collect::<Result<Vec<_>>>()?;
+        let candidate = self.keys.evaluate(row)?;
         if let Some(filter) = &self.filter
             && !filter.matches_filter(row, true)?
         {
@@ -118,15 +175,11 @@ impl Position {
         let last = self.endpoint == Endpoint::Last;
         if let Some(best) = &self.best[group] {
             // Ordered endpoints keep the first tie, like arg_min_null/arg_max_null.
-            let order = self
-                .keys
-                .iter()
-                .enumerate()
-                .map(|(i, key)| key.compare_as(&candidate[i], &best[i], key.column.1))
-                .find(|order| !order.is_eq());
-            let better = match order {
-                Some(order) => order.is_gt() == last,
-                None => last && self.keys.is_empty(),
+            let order = self.keys.compare(&candidate, best);
+            let better = if order.is_eq() {
+                last && self.keys.0.is_empty()
+            } else {
+                order.is_gt() == last
             };
             if !better {
                 return Ok(());
@@ -139,8 +192,7 @@ impl Position {
 }
 
 impl Parser {
-    fn positional(&mut self, endpoint: Endpoint) -> Result<Option<Aggregate>> {
-        let arg = self.expr(0, 0)?;
+    fn aggregate_keys(&mut self) -> Result<AggregateKeys> {
         let mut keys = vec![];
         if self.keyword("order") {
             self.require("by")?;
@@ -153,6 +205,12 @@ impl Parser {
             }
         }
         self.expect(Token::RParen)?;
+        Ok(AggregateKeys(keys))
+    }
+
+    fn positional(&mut self, endpoint: Endpoint) -> Result<Option<Aggregate>> {
+        let arg = self.expr(0, 0)?;
+        let keys = self.aggregate_keys()?;
         Ok(Some(Aggregate::reduction(
             arg,
             Reduction::Positional(Box::new(Position {
@@ -236,10 +294,23 @@ impl Parser {
             return self.weighted_average().map(Some);
         }
         let kind = if self.function("avg") || self.function("mean") {
-            Reduction::Avg {
-                counts: vec![],
-                integer: false,
-            }
+            let arg = self.expr(0, 0)?;
+            let keys = self.aggregate_keys()?;
+            let order = (!keys.0.is_empty()).then(|| {
+                Box::new(AverageOrder {
+                    filter: None,
+                    keys,
+                    groups: vec![],
+                })
+            });
+            return Ok(Some(Aggregate::reduction(
+                arg,
+                Reduction::Avg {
+                    counts: vec![],
+                    integer: false,
+                    order,
+                },
+            )));
         } else if self.function("stddev_samp") {
             Reduction::StddevSamp(vec![])
         } else if self.function("first") || self.function("arbitrary") {
@@ -301,6 +372,85 @@ impl Parser {
 }
 
 impl Reduction {
+    pub(super) fn initialize_random(&self) {
+        match self {
+            Self::Positional(position) => {
+                if let Some(predicate) = &position.filter {
+                    predicate.initialize_random();
+                }
+                position.keys.initialize_random();
+            }
+            Self::Avg {
+                order: Some(order), ..
+            } => {
+                order.keys.initialize_random();
+                if let Some(predicate) = &order.filter {
+                    predicate.initialize_random();
+                }
+            }
+            Self::ArgExtreme { key, .. } => key.initialize_random(),
+            Self::WeightedAvg {
+                weight,
+                denominator,
+                ..
+            } => {
+                weight.initialize_random();
+                if let Some(args) = denominator {
+                    args.0.initialize_random();
+                    args.1.initialize_random();
+                }
+            }
+            _ => (),
+        }
+    }
+
+    pub(super) fn bind_inputs(&mut self, names: &[crate::Binding], columns: &[Type]) -> Result<()> {
+        let bind_input =
+            |expr: &mut Expr| expr.bind_scope(names, &mut [], 0, columns.len(), columns);
+        match self {
+            Self::WeightedAvg {
+                weight,
+                denominator,
+                ..
+            } => {
+                bind_input(weight)?;
+                check_numeric(weight.ty(columns))?;
+                if let Some(args) = denominator {
+                    bind_input(&mut args.0)?;
+                    bind_input(&mut args.1)?;
+                }
+            }
+            Self::Positional(position) => {
+                if let Some(predicate) = &mut position.filter {
+                    bind_input(predicate)?;
+                }
+                position.keys.bind(names, columns)?;
+            }
+            Self::Avg {
+                order: Some(order), ..
+            } => {
+                order.keys.bind(names, columns)?;
+                if let Some(predicate) = &mut order.filter {
+                    bind_input(predicate)?;
+                }
+                for key in &order.keys.0 {
+                    let (expr, ty) = &key.column;
+                    if *ty == Type::TextList {
+                        return Err("invalid aggregate order key type".into());
+                    }
+                    if let Expr::Literal(value) = expr
+                        && value.integer().is_none()
+                    {
+                        return Err("ORDER BY non-integer literal has no effect".into());
+                    }
+                }
+            }
+            Self::ArgExtreme { key, .. } => bind_input(key)?,
+            _ => (),
+        }
+        Ok(())
+    }
+
     pub(super) fn bind_type(&mut self, input: Type) -> Result<Type> {
         match self {
             Self::WeightedAvg { .. } | Self::StddevSamp(_) => {
@@ -378,19 +528,41 @@ impl Reduction {
                     )?;
                 }
             }
+            Self::Avg {
+                counts,
+                integer,
+                order,
+            } => {
+                if let Some(order) = order {
+                    let keys = order.keys.evaluate(row)?;
+                    if let Some(predicate) = &order.filter
+                        && !predicate.matches_filter(row, true)?
+                    {
+                        return Ok(());
+                    }
+                    if value == Value::Null {
+                        return Ok(());
+                    }
+                    if group >= order.groups.len() {
+                        order.groups.resize_with(group + 1, Vec::new);
+                    }
+                    order.groups[group].push((keys, value));
+                } else if value == Value::Null {
+                    return Ok(());
+                } else {
+                    accumulate(state, *integer, value)?;
+                }
+                if group >= counts.len() {
+                    counts.resize(group + 1, 0);
+                }
+                counts[group] += 1;
+            }
             _ if value == Value::Null => (),
             Self::StddevSamp(samples) => {
                 if group >= samples.len() {
                     samples.resize_with(group + 1, Sample::default);
                 }
                 samples[group].add(value.real()?);
-            }
-            Self::Avg { counts, integer } => {
-                if group >= counts.len() {
-                    counts.resize(group + 1, 0);
-                }
-                counts[group] += 1;
-                accumulate(state, *integer, value)?;
             }
             Self::BoolAnd | Self::BoolOr => {
                 let Value::Bool(b) = value else {

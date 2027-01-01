@@ -524,7 +524,7 @@ impl Aggregate {
                 Value::BigInt(n)
             }
             (
-                AggregateKind::Sum | AggregateKind::Reduce(Reduction::Avg { .. }),
+                AggregateKind::Sum | AggregateKind::Reduce(Reduction::Avg { order: None, .. }),
                 Expr::Slot(i),
                 false,
             ) if columns[*i].integer() || columns[*i] == Type::Null => {
@@ -1467,6 +1467,12 @@ impl Parser {
                                 &mut agg.kind
                             {
                                 position.filter = Some(predicate);
+                            } else if let AggregateKind::Reduce(Reduction::Avg {
+                                order: Some(order),
+                                ..
+                            }) = &mut agg.kind
+                            {
+                                order.filter = Some(predicate);
                             } else {
                                 agg.filter = Some(Box::new(predicate));
                             }
@@ -2912,35 +2918,8 @@ impl Catalog {
                     if let Some(predicate) = &mut agg.filter {
                         bind_input(predicate)?;
                     }
-                    if let AggregateKind::Reduce(Reduction::Positional(position)) = &mut agg.kind {
-                        if let Some(predicate) = &mut position.filter {
-                            bind_input(predicate)?;
-                        }
-                        for key in &mut position.keys {
-                            let (expr, ty) = &mut key.column;
-                            bind_input(expr)?;
-                            *ty = expr.ty(&columns);
-                            if *ty == Type::Mixed {
-                                return Err("invalid aggregate order key type".into());
-                            }
-                        }
-                    }
-                    if let AggregateKind::Reduce(Reduction::ArgExtreme { key, .. }) = &mut agg.kind
-                    {
-                        bind_input(key)?;
-                    }
-                    if let AggregateKind::Reduce(Reduction::WeightedAvg {
-                        weight,
-                        denominator,
-                        ..
-                    }) = &mut agg.kind
-                    {
-                        bind_input(weight)?;
-                        reduction::check_numeric(weight.ty(&columns))?;
-                        if let Some(args) = denominator {
-                            bind_input(&mut args.0)?;
-                            bind_input(&mut args.1)?;
-                        }
+                    if let AggregateKind::Reduce(reduction) = &mut agg.kind {
+                        reduction.bind_inputs(&names, &columns)?;
                     }
                     types.push(agg.bind_type(agg.arg.ty(&columns))?);
                     exprs.push(Expr::Literal(if matches!(agg.kind, AggregateKind::Count) {
@@ -3131,28 +3110,8 @@ impl Catalog {
             if let Some(predicate) = &agg.filter {
                 predicate.initialize_random();
             }
-            match &agg.kind {
-                AggregateKind::Reduce(Reduction::Positional(position)) => {
-                    if let Some(predicate) = &position.filter {
-                        predicate.initialize_random();
-                    }
-                    for key in &position.keys {
-                        key.column.0.initialize_random();
-                    }
-                }
-                AggregateKind::Reduce(Reduction::ArgExtreme { key, .. }) => key.initialize_random(),
-                AggregateKind::Reduce(Reduction::WeightedAvg {
-                    weight,
-                    denominator,
-                    ..
-                }) => {
-                    weight.initialize_random();
-                    if let Some(args) = denominator {
-                        args.0.initialize_random();
-                        args.1.initialize_random();
-                    }
-                }
-                _ => {}
+            if let AggregateKind::Reduce(reduction) = &agg.kind {
+                reduction.initialize_random();
             }
         }
         // Reserve projection streams only after the SELECT and QUALIFY have bound.
@@ -3324,7 +3283,7 @@ impl Catalog {
             Cow::Borrowed(rows) => rows.iter().try_for_each(visit)?,
             Cow::Owned(rows) => rows.into_iter().try_for_each(|row| visit(&row))?,
         }
-        for (i, agg, _) in aggregates {
+        for (i, mut agg, _) in aggregates {
             if let AggregateKind::Reduce(Reduction::StddevSamp(samples)) = &agg.kind {
                 for (row, sample) in out.rows.iter_mut().zip(samples) {
                     row[i] = sample.stddev();
@@ -3338,8 +3297,16 @@ impl Catalog {
                 }
                 continue;
             }
-            if let AggregateKind::Reduce(Reduction::Avg { counts, .. }) = &agg.kind {
+            if let AggregateKind::Reduce(Reduction::Avg {
+                counts,
+                order,
+                integer,
+            }) = &mut agg.kind
+            {
                 for (group, row) in out.rows.iter_mut().enumerate() {
+                    if let Some(order) = order {
+                        row[i] = order.sum(group, *integer)?;
+                    }
                     row[i] = match row[i] {
                         Value::Null => continue,
                         Value::HugeInt(sum) => {

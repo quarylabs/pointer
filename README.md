@@ -150,8 +150,9 @@ encounter order. With ORDER BY all three keep the first row on equal keys;
 add a unique final key to break ties. ARG_MIN and ARG_MAX ignore
 rows with either argument NULL and keep the first tie. STRING_AGG skips NULL
 values and accepts a literal separator (default comma, NULL yields NULL);
-output is limited to 64 MiB per aggregate across groups. Only FIRST, LAST
-and ANY_VALUE accept aggregate-local ORDER BY. None of these additional
+output is limited to 64 MiB per aggregate across groups. AVG (MEAN) also
+accepts aggregate-local ORDER BY. It sorts non-NULL inputs within each group
+before summing, so floating-point results can depend on the order. None of these additional
 functions accept DISTINCT.
 
 All aggregates accept FILTER (WHERE predicate) or FILTER (predicate)
