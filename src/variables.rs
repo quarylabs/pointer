@@ -75,16 +75,24 @@ impl DivisionMode {
     }
 }
 
-struct Lookup {
-    name: Expr,
-    required: bool,
-    value: Arc<OnceLock<(Type, Value)>>,
+enum Lookup {
+    Share(Arc<OnceLock<(Type, Value)>>),
+    Variable {
+        name: Expr,
+        required: bool,
+        value: Arc<OnceLock<(Type, Value)>>,
+    },
 }
 
 impl Parser {
+    pub(super) fn share_lookup(&mut self) -> Expr {
+        let value = Arc::new(OnceLock::new());
+        self.lookups.variables.push(Lookup::Share(value.clone()));
+        Expr::Variable(value)
+    }
     pub(super) fn lookup(&mut self, name: Expr, required: bool) -> Expr {
         let value = Arc::new(OnceLock::new());
-        self.lookups.variables.push(Lookup {
+        self.lookups.variables.push(Lookup::Variable {
             name,
             required,
             value: value.clone(),
@@ -240,11 +248,23 @@ impl Session {
 
     pub(super) fn resolve_variables(&self, lookups: Lookups) -> Result<()> {
         lookups.bind_division(|| self.division_mode());
-        for mut lookup in lookups.variables {
-            let value = match lookup.name.eval_constant()? {
+        for lookup in lookups.variables {
+            let (mut name, required, slot) = match lookup {
+                Lookup::Share(slot) => {
+                    let id = self.share_transaction()?;
+                    slot.get_or_init(|| (Type::Text, Value::Text(id)));
+                    continue;
+                }
+                Lookup::Variable {
+                    name,
+                    required,
+                    value,
+                } => (name, required, value),
+            };
+            let value = match name.eval_constant()? {
                 Value::Text(name) => match self.variables.get(&name.to_ascii_lowercase()) {
                     Some(value) => value.clone(),
-                    None if lookup.required => {
+                    None if required => {
                         return Err(format!("Values were not provided for parameter {name}"));
                     }
                     None => (Type::Null, Value::Null),
@@ -252,7 +272,7 @@ impl Session {
                 Value::Null => (Type::Null, Value::Null),
                 _ => return Err("getvariable requires a constant VARCHAR name".into()),
             };
-            lookup.value.get_or_init(|| value);
+            slot.get_or_init(|| value);
         }
         Ok(())
     }
