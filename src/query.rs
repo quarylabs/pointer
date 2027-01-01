@@ -967,6 +967,7 @@ impl Source {
             Relation::Tokenize(_) => Some("sql_tokenize"),
             Relation::Autocomplete(_) => Some("sql_auto_complete"),
             Relation::DatabaseSize => Some("pragma_database_size"),
+            Relation::DuckDbColumns => Some("duckdb_columns"),
             Relation::Derived(_) | Relation::Csv(_) => None,
         })
     }
@@ -976,6 +977,7 @@ enum Relation {
     Table(String),
     Derived(Query),
     DatabaseSize,
+    DuckDbColumns,
     Tokenize(Box<Expr>),
     Autocomplete(Box<autocomplete::Arguments>),
     Range(RangeKind, Vec<Expr>, Option<usize>),
@@ -1812,6 +1814,9 @@ impl Parser {
         } else if self.function("pragma_database_size") {
             self.expect(Token::RParen)?;
             Relation::DatabaseSize
+        } else if self.function("duckdb_columns") {
+            self.expect(Token::RParen)?;
+            Relation::DuckDbColumns
         } else if let Some(kind) = [RangeKind::Range, RangeKind::GenerateSeries]
             .into_iter()
             .find(|kind| self.function(kind.name()))
@@ -2677,6 +2682,7 @@ impl Catalog {
             Relation::Tokenize(arg) => Cow::Owned(self.sql_tokenize(*arg)?),
             Relation::Autocomplete(arg) => Cow::Owned(catalog.autocomplete(*arg)?),
             Relation::DatabaseSize => Cow::Owned(catalog.database_size()?),
+            Relation::DuckDbColumns => Cow::Owned(catalog.duckdb_columns()?),
             Relation::Csv(scan) => Cow::Owned(scan.read(self)?),
             Relation::Range(kind, args, _) if self.schema_only => {
                 for mut arg in args {

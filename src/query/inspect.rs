@@ -80,6 +80,36 @@ impl Catalog {
         }
     }
 
+    pub(super) fn duckdb_columns(&self) -> Result<Table> {
+        let mut rows = vec![];
+        if !self.schema_only {
+            let mut tables: Vec<_> = self.tables.values().collect();
+            tables.sort_unstable_by_key(|t| &t.display_name);
+            for stored in tables {
+                if rows.len().saturating_add(stored.table.types.len()) > super::MAX_PRODUCT_ROWS {
+                    return Err("duckdb_columns row limit".into());
+                }
+                for (i, ty) in stored.table.types.iter().enumerate() {
+                    rows.push(vec![
+                        Value::Text(stored.display_name.clone()),
+                        Value::Text(stored.column_names[i].clone()),
+                        Value::Int((i + 1) as i32),
+                        Value::Text(ty.sql_name()?),
+                    ]);
+                }
+            }
+        }
+        Ok(Table {
+            types: vec![Type::Text, Type::Text, Type::Int, Type::Text],
+            data: Output {
+                names: ["table_name", "column_name", "column_index", "data_type"]
+                    .map(String::from)
+                    .into(),
+                rows,
+            },
+        })
+    }
+
     pub(super) fn describe(&self, name: &str) -> Result<Table> {
         let mut data = Output {
             names: [
