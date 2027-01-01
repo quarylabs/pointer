@@ -956,16 +956,12 @@ fn projected_page_rejects_list_sort_keys() {
 }
 
 #[test]
-fn projected_page_rejects_ambiguous_columns() {
+fn ctas_rejects_case_collisions_with_window_aliases() {
     let mut db = Session::default();
-    db.execute_one("create table dup as select row_number() over () as X, 2 as x")
-        .unwrap();
-    let sql = "select x from dup order by x";
-    let error = db.execute_one(sql).unwrap_err();
-    assert_eq!(error, "ambiguous column x");
     assert_eq!(
-        db.execute_one(&format!("{sql} limit 1")).unwrap_err(),
-        error
+        db.execute_one("create table dup as select row_number() over () as X, 2 as x")
+            .unwrap_err(),
+        "duplicate column x"
     );
 }
 

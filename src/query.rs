@@ -506,6 +506,14 @@ impl Distinct {
 }
 
 impl Aggregate {
+    fn initial(&self) -> Value {
+        if matches!(self.kind, AggregateKind::Count) {
+            Value::BigInt(0)
+        } else {
+            Value::Null
+        }
+    }
+
     // Direct column reductions can borrow values instead of evaluating and
     // cloning a scalar for each input row.
     fn reduce(&self, rows: &[super::Row], columns: &[Type]) -> Option<Value> {
@@ -662,7 +670,18 @@ impl Aggregate {
                 } else {
                     std::cmp::Ordering::Greater
                 };
-                if *state == Value::Null || value.compare(state)? == better {
+                let replace = match (&value, &*state) {
+                    (_, Value::Null) => true,
+                    (Value::TextList(a), Value::TextList(b)) => {
+                        // DuckDB compares list elements lexicographically, NULL last.
+                        fn key(v: &Option<String>) -> (bool, Option<&str>) {
+                            (v.is_none(), v.as_deref())
+                        }
+                        a.iter().map(key).cmp(b.iter().map(key)) == better
+                    }
+                    _ => value.compare(state)? == better,
+                };
+                if replace {
                     *state = value;
                 }
             }
@@ -1459,22 +1478,8 @@ impl Parser {
                         self.expect(Token::Period)?;
                         self.expect(Token::Mul)?;
                         items.push(Item::QualifiedStar(table))
-                    } else if let Some(mut agg) = self.aggregate()? {
-                        if self.function("filter") {
-                            self.keyword("where");
-                            let predicate = self.expr(0, 0)?;
-                            if let AggregateKind::Reduce(Reduction::Positional(position)) =
-                                &mut agg.kind
-                            {
-                                position.filter = Some(predicate);
-                            } else {
-                                agg.filter = Some(Box::new(predicate));
-                            }
-                            self.expect(Token::RParen)?;
-                        }
-                        items.push(Item::Aggregate(agg, self.alias()?))
-                    } else if let Some(window) = self.ranking_window()? {
-                        items.push(Item::Window(window, self.alias()?))
+                    } else if let Some(item) = self.aggregate_or_window()? {
+                        items.push(item)
                     } else {
                         items.push(Item::Expression(self.expr(0, 0)?, self.alias()?))
                     }
@@ -2152,7 +2157,7 @@ impl Catalog {
                 let mut table = self.query(q)?;
                 let mut seen = HashSet::new();
                 for col in &table.data.names {
-                    if !seen.insert(col) {
+                    if !seen.insert(col.to_ascii_lowercase()) {
                         return Err(format!("duplicate column {col}"));
                     }
                 }
@@ -2890,12 +2895,9 @@ impl Catalog {
             }
             match item {
                 Item::Window(mut window, alias) => {
-                    for key in &mut window.keys {
-                        key.column.bind(&names, &columns)?;
-                    }
+                    types.push(window.bind(&names, &columns)?);
                     out.names
                         .push(alias.unwrap_or_else(|| format!("expr{}", exprs.len())));
-                    types.push(window.ty());
                     windows.push((exprs.len(), window));
                     exprs.push(Expr::Literal(Value::Null));
                 }
@@ -2943,11 +2945,7 @@ impl Catalog {
                         }
                     }
                     types.push(agg.bind_type(agg.arg.ty(&columns))?);
-                    exprs.push(Expr::Literal(if matches!(agg.kind, AggregateKind::Count) {
-                        Value::BigInt(0)
-                    } else {
-                        Value::Null
-                    }));
+                    exprs.push(Expr::Literal(agg.initial()));
                     // Extrema are duplicate-insensitive, so don't retain their inputs.
                     let seen = (agg.distinct
                         && !matches!(agg.kind, AggregateKind::Min | AggregateKind::Max))
@@ -3104,7 +3102,7 @@ impl Catalog {
             }
         }
         if !windows.is_empty() && (group.is_some() || !aggregates.is_empty()) {
-            return Err("ranking over grouped results requires a derived table".into());
+            return Err("windows over grouped results require a derived table".into());
         }
         if let Some(slot) = group
             && columns[slot] == Type::Mixed
@@ -3177,7 +3175,16 @@ impl Catalog {
         if filter.is_none() && group.is_none() && aggregates.is_empty() && qualify.is_none() {
             check_union_size(prior_rows, rows.len())?;
         }
-        if !windows.is_empty() {
+        // After pruning, only owned scans can reuse their rows in place.
+        let borrowed_window_scan = !windows.is_empty() && matches!(rows, Cow::Borrowed(_));
+        if let Some(keep) = &required {
+            windows.retain(|(slot, _)| {
+                *slot >= exprs.len()
+                    || keep[*slot]
+                    || qualify.as_ref().is_some_and(|q| q.uses_alias(*slot))
+            });
+        }
+        if !windows.is_empty() || qualify.is_some() || borrowed_window_scan {
             let mut selected = Vec::new();
             for row in rows.iter() {
                 if let Some(x) = &filter
@@ -3187,9 +3194,9 @@ impl Catalog {
                 }
                 selected.push(row);
             }
-            let mut ranks = vec![];
+            let mut window_slots = vec![];
             if qualify.is_some() {
-                ranks.extend(windows.iter().map(|(i, _)| *i).filter(|i| *i < exprs.len()));
+                window_slots.extend(windows.iter().map(|(i, _)| *i).filter(|i| *i < exprs.len()));
                 out.rows
                     .resize_with(selected.len(), || vec![Value::Null; exprs.len() + hidden]);
             } else {
@@ -3198,11 +3205,20 @@ impl Catalog {
                     out.rows.push(project(row)?);
                 }
             }
+            let mut deferred = Vec::new();
             for (slot, window) in windows {
-                window.apply(&selected, &mut out.rows, slot, &columns)?;
+                let shared = qualify.as_ref().map(|_| &mut deferred);
+                window.apply(&selected, &mut out.rows, slot, &columns, shared)?;
             }
             if let Some(q) = qualify {
-                q.filter(&selected, &mut out.rows, &exprs, &ranks, project)?;
+                q.filter(
+                    &selected,
+                    &mut out.rows,
+                    &exprs,
+                    &window_slots,
+                    &deferred,
+                    project,
+                )?;
                 check_union_size(prior_rows, out.rows.len())?;
             }
             return Ok(Table { types, data: out });
@@ -3340,14 +3356,7 @@ impl Catalog {
             }
             if let AggregateKind::Reduce(Reduction::Avg { counts, .. }) = &agg.kind {
                 for (group, row) in out.rows.iter_mut().enumerate() {
-                    row[i] = match row[i] {
-                        Value::Null => continue,
-                        Value::HugeInt(sum) => {
-                            Value::Real(reduction::integer_average(sum, counts[group]))
-                        }
-                        Value::Real(sum) => Value::Real(sum / counts[group] as f64),
-                        _ => unreachable!(),
-                    };
+                    row[i] = reduction::average(row[i].clone(), counts, group);
                 }
                 continue;
             }
@@ -3370,4 +3379,24 @@ fn check_union_size(prior: usize, additional: usize) -> Result<()> {
         return Err("UNION ALL row limit".into());
     }
     Ok(())
+}
+
+#[test]
+fn projected_page_rejects_ambiguous_columns() {
+    let mut db = crate::Session::default();
+    db.execute_one("create table dup as select 1 as x, 2 as y")
+        .unwrap();
+    // CTAS now rejects case collisions, so simulate a legacy table.
+    {
+        let mut catalog = db.committed.lock().unwrap();
+        let table = Arc::make_mut(catalog.tables.get_mut("dup").unwrap());
+        table.table.data.names[1] = "x".into();
+    }
+    let sql = "select x from dup order by x";
+    let error = db.execute_one(sql).unwrap_err();
+    assert_eq!(error, "ambiguous column x");
+    assert_eq!(
+        db.execute_one(&format!("{sql} limit 1")).unwrap_err(),
+        error
+    );
 }

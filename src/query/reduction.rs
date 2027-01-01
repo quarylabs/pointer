@@ -426,6 +426,15 @@ impl Reduction {
     }
 }
 
+pub(super) fn average(state: Value, counts: &[usize], group: usize) -> Value {
+    match state {
+        Value::Null => Value::Null,
+        Value::HugeInt(sum) => Value::Real(integer_average(sum, counts[group])),
+        Value::Real(sum) => Value::Real(sum / counts[group] as f64),
+        _ => unreachable!(),
+    }
+}
+
 pub(super) fn check_numeric(ty: Type) -> Result<()> {
     if ty.integer() || matches!(ty, Type::Float | Type::Double | Type::Null) {
         Ok(())

@@ -178,10 +178,17 @@ PERCENT_RANK returns DOUBLE: (rank − 1) / (partition size − 1), or zero
 for a singleton. Use a derived table to rank grouped results. Named windows
 and frames are not supported.
 
-QUALIFY filters ranked rows before outer ordering and LIMIT. It can reference
-input columns, explicit SELECT aliases and inline rankings not in the output.
+COUNT(*), COUNT(), COUNT(expr), SUM, MIN, MAX and AVG can use OVER () or
+OVER (PARTITION BY ...). Each filtered row gets its whole partition's result.
+COUNT(*) and COUNT() count rows; the other forms ignore NULL inputs. With
+no non-NULL inputs COUNT(expr) returns zero and the others return NULL.
+An empty input produces no window rows. AVG uses DOUBLE. Aggregate windows
+reject ORDER BY and explicit frames rather than computing a running result.
+
+QUALIFY filters window results before outer ordering and LIMIT. It can reference
+input columns, explicit SELECT aliases and inline windows not in the output.
 Input names take precedence over bare aliases; use alias.name to disambiguate.
-At least one ranking function must appear in this SELECT or its QUALIFY.
+At least one window function must appear in this SELECT or its QUALIFY.
 
 ```sql
 SELECT i FROM range(10) t(i)

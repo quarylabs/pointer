@@ -118,6 +118,207 @@ fn check(sql: &str, expected: &[&str]) {
 }
 
 #[test]
+fn exists_prunes_unused_windows_but_keeps_qualify_inputs() {
+    let window = "count(*) filter (where cast('x' as integer)>0) over ()";
+    check(
+        &format!("select exists(select {window} from range(1) qualify false)"),
+        &["false"],
+    );
+    check(
+        &format!("select exists(select {window} from range(1))"),
+        &["true"],
+    );
+    check(
+        &format!("select exists(select {window} from range(0))"),
+        &["false"],
+    );
+    check(
+        &format!("select exists(select {window} from range(1) qualify row_number() over ()=2)"),
+        &["false"],
+    );
+    assert!(
+        Session::default()
+            .execute_one(&format!(
+                "select exists(select {window} as c from range(1) qualify c>0)"
+            ))
+            .unwrap_err()
+            .contains("invalid numeric cast")
+    );
+}
+
+#[test]
+fn aggregate_filters_preserve_window_rows_and_hidden_counts() {
+    check(
+        "select i, sum(i) filter (where i=2) over (partition by i%2),
+                avg(i) filter (i>1) over ()
+         from range(4) t(i) qualify count(*) filter (where i<2) over () = 2 order by i",
+        &["0,2,2.5", "1,NULL,2.5", "2,2,2.5", "3,NULL,2.5"],
+    );
+}
+
+#[test]
+fn repeated_cte_references_keep_partition_averages_independent() {
+    check(
+        "with w as (
+            select i, avg(i) over (partition by i%2) as a from range(5) t(i)
+            qualify i > a and count(*) over () = 5
+         ) select * from w union all select * from w order by i",
+        &["3,2.0", "3,2.0", "4,2.0", "4,2.0"],
+    );
+}
+
+#[test]
+fn aggregates_repeat_on_original_rows_and_ignore_null_arguments() {
+    check(
+        "select id, count(*) over (partition by k), count(v) over (partition by k),
+           sum(v) over (partition by k), min(v) over (partition by k),
+           max(v) over (partition by k), avg(v) over (partition by k), count() over ()
+           from (values (1,null,3),(2,1,null),(3,null,null),(4,1,null),(5,null,6)) t(id,k,v)",
+        &[
+            "1,3,2,9,3,6,4.5,5",
+            "2,2,0,NULL,NULL,NULL,NULL,5",
+            "3,3,2,9,3,6,4.5,5",
+            "4,2,0,NULL,NULL,NULL,NULL,5",
+            "5,3,2,9,3,6,4.5,5",
+        ],
+    );
+    check(
+        "select min(s) over (), max(s) over () from (values ('z'),('a')) t(s)",
+        &["a,z", "a,z"],
+    );
+}
+
+#[test]
+fn windows_share_wide_integer_reductions() {
+    check(
+        "select sum(v) over (), avg(v) over ()
+         from (values (9223372036854775807),(-9223372036854775806)) t(v)",
+        &["1,0.5", "1,0.5"],
+    );
+    check(
+        "select sum(v) over () from (values (9223372036854775807),(1)) t(v)",
+        &["9223372036854775808", "9223372036854775808"],
+    );
+}
+
+#[test]
+fn qualify_binds_hidden_extremum_as_text() {
+    check(
+        "select id from (values (1,'a'), (2,'z')) t(id,s)
+         qualify max(s) over () like 'z%' order by id",
+        &["1", "2"],
+    );
+}
+
+#[test]
+fn aggregates_see_filtered_rows_before_qualify_and_limit() {
+    check(
+        "select i, sum(i+1) over (partition by i%2, 1) as total,
+           row_number() over (partition by i%2 order by i desc) as rn
+           from range(8) t(i) where i < 5
+           qualify total > 5 and rn = 1 and count(*) over () = 5 order by i limit 1",
+        &["3,6,1"],
+    );
+    check(
+        "select i from range(5) t(i) qualify i > avg(i) over ()",
+        &["3", "4"],
+    );
+}
+
+#[test]
+fn empty_windows_do_not_create_an_aggregate_row() {
+    check(
+        "select count(*) over (), sum(i) over (), avg(i) over () from range(0) t(i)",
+        &[],
+    );
+    check("select count(*) over () from range(2) where false", &[]);
+    check(
+        "select count(*), sum(i), min(i) from range(0) t(i)",
+        &["0,NULL,NULL"],
+    );
+    check(
+        "select count(null) over (), sum(null) over (), avg(null) over ()",
+        &["0,NULL,NULL"],
+    );
+}
+
+#[test]
+fn reject_invalid_aggregate_windows_before_execution() {
+    for sql in [
+        "select sum(missing) over () from range(0)",
+        "select avg('bad') over () from range(0)",
+        "select 1 from range(0) qualify min(missing) over () = 1",
+        "select count(*) over (), sum(1)",
+        "select count(*) over (order by 1)",
+        "select sum(distinct 1) over ()",
+        "select product(1) over ()",
+        "select sum(1) over (partition by 1 rows 1 preceding)",
+        "select min(1) over (range between unbounded preceding and current row)",
+        "select count(*) over (groups current row)",
+        "select sum(rank() over ()) over ()",
+    ] {
+        assert!(Session::default().execute_one(sql).is_err(), "{sql}");
+    }
+}
+
+#[test]
+fn window_extrema_widen_before_outer_arithmetic() {
+    check(
+        "select m + 1 from (select min(v) over () as m
+           from (values (2147483647),(2147483648.0)) t(v)) s",
+        &["2147483648.0", "2147483648.0"],
+    );
+}
+
+#[test]
+fn list_extrema_order_prefixes_and_null_elements() {
+    check(
+        "select min(xs) over (), max(xs) over ()
+         from (select regexp_extract_all(s, '(a)?b', 1) as xs
+               from (values ('abab'),('ab'),('b')) t(s)) lists limit 1",
+        &["[a],[NULL]"],
+    );
+}
+
+#[test]
+fn qualify_shares_list_extrema_until_filtering() {
+    let sql = format!(
+        "select max(regexp_extract_all(case when i=0 then '{}' end, '.')) over ()
+         from range(4000) t(i) qualify i=0",
+        "a".repeat(1024)
+    );
+    let result = Session::default().execute_one(&sql).unwrap();
+    assert_eq!(result.rows.len(), 1);
+    assert_eq!(
+        result.rows[0][0],
+        pointer::Value::TextList(vec![Some("a".into()); 1024])
+    );
+}
+
+#[test]
+fn qualify_shares_large_text_extrema_until_filtering() {
+    let mut db = Session::default();
+    db.execute_one("create table docs as select i as id, 'a' as body from range(50000) t(i)")
+        .unwrap();
+    db.execute_one(&format!(
+        "insert into docs values (50000,'{}')",
+        "z".repeat(16384)
+    ))
+    .unwrap();
+    let result = db
+        .execute_one("select id from docs qualify max(body) over () = body")
+        .unwrap();
+    assert_eq!(result.rows.len(), 1);
+    assert_eq!(result.rows[0][0].to_string(), "50000");
+    check(
+        "select id, min(s) over (partition by k) as lo
+         from (values (1,1,'b'),(2,2,null),(3,1,'a'),(4,2,'c')) t(id,k,s)
+         qualify lo = s and max(s) over (partition by k) >= lo",
+        &["3,a", "4,c"],
+    );
+}
+
+#[test]
 fn partitions_reset_and_null_peers_leave_rank_gaps() {
     check(
         "select id,
@@ -238,6 +439,31 @@ fn qualify_not_between_binds_alias_and_source_after_hidden_rank() {
          order by i",
         &["3,4", "4,5"],
     );
+}
+
+#[test]
+fn window_aliases_bind_case_insensitively_and_keep_catalog_spelling() {
+    check(
+        "select total from (select sum(i) over () as Total from range(3) t(i)
+           qualify Total between 2 and 4) s limit 1",
+        &["3"],
+    );
+    let mut db = Session::default();
+    db.execute_one("create table w as select count(*) over () as RowCount")
+        .unwrap();
+    assert_eq!(
+        db.execute_one("describe w").unwrap().rows[0][0].to_string(),
+        "RowCount"
+    );
+}
+
+#[test]
+fn derived_window_aliases_keep_declared_case_through_ctas() {
+    let mut db = Session::default();
+    db.execute_one("create table w as select * from (select row_number() over () as RowNum, count(*) over () as RowCount) t").unwrap();
+    let columns = db.execute_one("describe w").unwrap().rows;
+    assert_eq!(columns[0][0].to_string(), "RowNum");
+    assert_eq!(columns[1][0].to_string(), "RowCount");
 }
 
 #[test]
