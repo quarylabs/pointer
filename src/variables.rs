@@ -1,9 +1,9 @@
 use super::{
     Expr, Output, Parser, Result, Session, Token, Type, Value,
+    prepared::{Binding, InputType, Slot},
     query::{NullOrder, Query, Statement},
     threads::Setting,
 };
-use std::sync::{Arc, OnceLock};
 
 pub(super) enum Action {
     Statement(Statement),
@@ -19,25 +19,25 @@ pub(super) enum Action {
 // start so nested calls and assignments see the previous statement's values.
 #[derive(Default)]
 pub(super) struct Lookups {
-    division: Option<super::prepared::Slot>,
-    variables: Vec<Lookup>,
+    pub(super) division: Option<Slot>,
+    pub(super) variables: Vec<Lookup>,
 }
 
 impl Lookups {
     pub(super) fn bind_division(&self, mode: impl FnOnce() -> DivisionMode) {
-        if let Some(slot) = &self.division {
-            slot.get_or_init(|| {
-                let value = match mode() {
-                    DivisionMode::Floating => Value::Bool(false),
-                    DivisionMode::Integer => Value::Bool(true),
-                    DivisionMode::Null => Value::Null,
-                };
-                (Type::Bool, value)
-            });
+        if let Some(slot) = &self.division
+            && slot.get().is_none()
+        {
+            let value = match mode() {
+                DivisionMode::Floating => Value::Bool(false),
+                DivisionMode::Integer => Value::Bool(true),
+                DivisionMode::Null => Value::Null,
+            };
+            slot.bind((Type::Bool, value));
         }
     }
 
-    pub(super) fn division_slot(&mut self) -> super::prepared::Slot {
+    pub(super) fn division_slot(&mut self) -> Slot {
         self.division.get_or_insert_default().clone()
     }
 }
@@ -75,15 +75,15 @@ impl DivisionMode {
     }
 }
 
-struct Lookup {
+pub(super) struct Lookup {
     name: Expr,
     required: bool,
-    value: Arc<OnceLock<(Type, Value)>>,
+    pub(super) value: Slot,
 }
 
 impl Parser {
     pub(super) fn lookup(&mut self, name: Expr, required: bool) -> Expr {
-        let value = Arc::new(OnceLock::new());
+        let value = Slot::default();
         self.lookups.variables.push(Lookup {
             name,
             required,
@@ -238,12 +238,12 @@ impl Session {
             .unwrap_or_else(|| *self.global_integer_division.lock().unwrap())
     }
 
-    pub(super) fn resolve_variables(&self, lookups: Lookups) -> Result<()> {
+    pub(super) fn resolve_variables(&self, mut lookups: Lookups) -> Result<Lookups> {
         lookups.bind_division(|| self.division_mode());
-        for mut lookup in lookups.variables {
+        for lookup in &mut lookups.variables {
             let value = match lookup.name.eval_constant()? {
                 Value::Text(name) => match self.variables.get(&name.to_ascii_lowercase()) {
-                    Some(value) => value.clone(),
+                    Some(value) => value.get().expect("assigned variable").clone(),
                     None if lookup.required => {
                         return Err(format!("Values were not provided for parameter {name}"));
                     }
@@ -252,9 +252,9 @@ impl Session {
                 Value::Null => (Type::Null, Value::Null),
                 _ => return Err("getvariable requires a constant VARCHAR name".into()),
             };
-            lookup.value.get_or_init(|| value);
+            lookup.value.bind(value);
         }
-        Ok(())
+        Ok(lookups)
     }
 
     pub(super) fn execute_action(&mut self, action: Action, lookups: Lookups) -> Result<Output> {
@@ -292,9 +292,12 @@ impl Session {
             }
             Action::Set(name, mut expr) => {
                 let value = expr.eval_constant()?;
-                self.variables.insert(name, (expr.ty(&[]), value));
+                let ty = expr.ty(&[]);
+                self.variables
+                    .insert(name, Binding::variable(ty, value, InputType::of(&expr, ty)));
             }
             Action::SetQuery(name, query) => {
+                let signature = query.scalar_input();
                 let mut table = self.with_catalog(true, |catalog, _| catalog.query(query))?;
                 let mut output = table.data;
                 if table.types.len() != 1 || output.rows.len() > 1 {
@@ -305,7 +308,18 @@ impl Session {
                     .pop()
                     .and_then(|mut row| row.pop())
                     .unwrap_or(Value::Null);
-                self.variables.insert(name, (table.types.remove(0), value));
+                let ty = table.types.remove(0);
+                self.variables.insert(
+                    name,
+                    Binding::variable(
+                        ty,
+                        value,
+                        match (ty, signature) {
+                            (Type::Double, Some(input)) => input,
+                            _ => InputType::Native(ty),
+                        },
+                    ),
+                );
             }
         }
         Ok(Output::default())

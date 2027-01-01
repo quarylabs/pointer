@@ -7,7 +7,7 @@ use std::sync::{Arc, OnceLock};
 
 #[derive(Clone)]
 pub(crate) struct StoredTable {
-    schema: Arc<()>,
+    pub(crate) schema: Arc<()>,
     pub(super) batch: Option<Arc<super::compact::Batch>>,
     // Kept in row order. IDs survive deletes; revisions catch even same-value writes.
     versions: OnceLock<Vec<(u64, u64)>>,
@@ -392,7 +392,7 @@ impl StoredTable {
         Ok(())
     }
 
-    fn slot(&self, column: &str) -> Result<usize> {
+    pub(crate) fn slot(&self, column: &str) -> Result<usize> {
         self.table
             .data
             .names
@@ -404,6 +404,14 @@ impl StoredTable {
     pub(super) fn can_buffer_append(&self) -> bool {
         // Key checks need the full post-edit row set before the statement returns.
         !self.table.data.rows.is_empty() && self.constraints.is_empty()
+    }
+
+    pub(crate) fn column_type(&self, slot: usize) -> Option<Type> {
+        self.table.types.get(slot).copied()
+    }
+
+    pub(crate) fn bind_returning(&self, name: &str, items: Vec<Returning>) -> Result<()> {
+        Projection::bind(self, name, items).map(drop)
     }
 
     pub(super) fn prepare_insert(

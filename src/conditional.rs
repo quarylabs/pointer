@@ -21,6 +21,7 @@ impl Expr {
         let child = |x: &Self| x.literal_tree().map(Box::new);
         Some(match self {
             Self::Literal(v) => Self::Literal(v.clone()),
+            Self::Decimal(v, w, s) => Self::Decimal(v.clone(), *w, *s),
             Self::Cast(x, ty) => Self::Cast(child(x)?, *ty),
             Self::Abs(x) => Self::Abs(child(x)?),
             Self::Neg(x) => Self::Neg(child(x)?),
@@ -213,6 +214,45 @@ pub(super) fn result_type<'a>(
         return Err("incompatible conditional result types".into());
     }
     Ok(ty)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum BranchRole {
+    Comparison,
+    Predicate,
+    Result,
+}
+
+impl Expr {
+    pub(super) fn visit_branches(
+        &self,
+        visit: &mut dyn FnMut(&Expr, BranchRole) -> Option<()>,
+    ) -> Option<()> {
+        match self {
+            Self::Case(case) => {
+                let role = if let Some(expr) = &case.operand {
+                    visit(expr, BranchRole::Comparison)?;
+                    BranchRole::Comparison
+                } else {
+                    BranchRole::Predicate
+                };
+                for arm in &case.arms {
+                    for (_, test) in &arm.tests {
+                        visit(test, role)?;
+                    }
+                    visit(&arm.result, BranchRole::Result)?;
+                }
+                visit(&case.fallback, BranchRole::Result)?;
+            }
+            Self::Coalesce(args, _) => {
+                for arg in args {
+                    visit(arg, BranchRole::Result)?;
+                }
+            }
+            _ => unreachable!(),
+        }
+        Some(())
+    }
 }
 
 impl Case {
