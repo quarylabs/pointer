@@ -6,6 +6,7 @@ mod cte;
 mod inspect;
 pub(super) mod membership;
 mod mutation;
+mod parquet_export;
 mod reduction;
 mod storage;
 mod window;

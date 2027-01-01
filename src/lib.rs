@@ -1142,11 +1142,15 @@ impl Session {
     }
     /// Enforce the one-statement contract before evaluating a test record.
     pub fn execute_one(&mut self, sql: &str) -> Result<Output> {
+        let command = self.single_command(sql)?;
+        self.run(command)
+    }
+    fn single_command(&mut self, sql: &str) -> Result<Command> {
         let mut statements = self.commands(sql)?;
         if statements.len() != 1 {
             return Err("expected exactly one statement".into());
         }
-        self.run(statements.remove(0))
+        Ok(statements.remove(0))
     }
     fn parse(&self, sql: &str) -> Result<Vec<Command>> {
         let tokens = query::execution_tokens(sql)?;

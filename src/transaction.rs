@@ -139,25 +139,36 @@ impl Session {
         }
     }
 
+    pub(super) fn bind_command(&mut self, command: Command) -> Result<Command> {
+        let command = if let Command::BindDivision(tokens) = command {
+            let mode = self.division_mode();
+            let mut parser = Parser {
+                random: self.random.clone(),
+                tokens: tokens.into_iter(),
+                prepared_division: Some(matches!(mode, super::variables::DivisionMode::Integer)),
+                ..Default::default()
+            };
+            let command = parser.sql_command().inspect_err(|_| self.abort())?;
+            if let Command::Sql(_, _, _, lookups) = &command {
+                // A concurrent SET GLOBAL cannot split / and current_setting.
+                lookups.bind_division(|| mode);
+            }
+            parser.bind_error.map_or(command, Command::BindError)
+        } else {
+            command
+        };
+        if let Command::BindError(message) = command {
+            self.abort();
+            return Err(message.into());
+        }
+        Ok(command)
+    }
+
     pub(super) fn run(&mut self, command: Command) -> Result<Output> {
         match command {
-            Command::BindDivision(tokens) => {
-                let mode = self.division_mode();
-                let mut parser = Parser {
-                    random: self.random.clone(),
-                    tokens: tokens.into_iter(),
-                    prepared_division: Some(matches!(
-                        mode,
-                        super::variables::DivisionMode::Integer
-                    )),
-                    ..Default::default()
-                };
-                let command = parser.sql_command().inspect_err(|_| self.abort())?;
-                if let Command::Sql(_, _, _, lookups) = &command {
-                    // A concurrent SET GLOBAL cannot split / and current_setting.
-                    lookups.bind_division(|| mode);
-                }
-                return self.run(parser.bind_error.map_or(command, Command::BindError));
+            Command::BindDivision(_) | Command::BindError(_) => {
+                let bound = self.bind_command(command)?;
+                return self.run(bound);
             }
             Command::Checkpoint => {
                 if self.transaction.is_some() {
@@ -165,10 +176,6 @@ impl Session {
                     return Err("cannot checkpoint inside a transaction".into());
                 }
                 self.flush_checkpoint()?;
-            }
-            Command::BindError(message) => {
-                self.abort();
-                return Err(message.into());
             }
             Command::Prepared(action) => {
                 if self.transaction.as_ref().is_some_and(|tx| tx.aborted) {
@@ -198,23 +205,35 @@ impl Session {
                     tx.publish(&mut self.committed.lock().unwrap())?;
                 }
             }
-            Command::Sql(action, settings, current_null_order, lookups) => {
-                if self.transaction.as_ref().is_some_and(|tx| tx.aborted) {
-                    return Err("transaction is aborted".into());
-                }
-                // Batches parse up front, but settings are stable only within a statement.
-                if let Some(value) = current_null_order {
-                    value.get_or_init(|| self.default_null_order);
-                }
-                if let Some(value) = settings {
-                    self.init_settings(&value);
-                }
-                return self
-                    .execute_action(*action, lookups)
-                    .inspect_err(|_| self.abort());
+            Command::Sql(action, settings, order, lookups) => {
+                return self.run_sql(settings, order, lookups, |session| {
+                    session.execute_action(*action)
+                });
             }
         }
         Ok(Output::default())
+    }
+
+    pub(super) fn run_sql<T>(
+        &mut self,
+        settings: Option<super::Settings>,
+        current_null_order: Option<Arc<std::sync::OnceLock<super::query::NullOrder>>>,
+        lookups: Lookups,
+        execute: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        if self.transaction.as_ref().is_some_and(|tx| tx.aborted) {
+            return Err("transaction is aborted".into());
+        }
+        // Batches parse up front, but settings are stable only within a statement.
+        if let Some(value) = current_null_order {
+            value.get_or_init(|| self.default_null_order);
+        }
+        if let Some(value) = settings {
+            self.init_settings(&value);
+        }
+        self.resolve_variables(lookups)
+            .and_then(|()| execute(self))
+            .inspect_err(|_| self.abort())
     }
 
     pub(super) fn with_catalog<T>(
