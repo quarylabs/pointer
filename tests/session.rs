@@ -1258,3 +1258,47 @@ fn integer_scan_filters_keep_aliases_duplicates_nulls_and_join_scope() {
         [vec![Int(2)], vec![Int(4)]]
     );
 }
+
+#[test]
+fn direct_reductions_borrow_large_stored_inputs() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(i bigint);
+         insert into t select * from range(500000);
+         insert into t select * from range(500000);
+         insert into t values (null)",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select sum(a.x), count(x), count(*), min(x), max(x) from t a(x)")
+            .unwrap()
+            .rows,
+        [vec![
+            HugeInt(249_999_500_000),
+            BigInt(1_000_000),
+            BigInt(1_000_001),
+            BigInt(0),
+            BigInt(499_999)
+        ]]
+    );
+    assert_eq!(
+        db.execute_one("select exists(select sum(i), count(*) from t order by 2)")
+            .unwrap()
+            .rows,
+        [vec![Bool(true)]]
+    );
+    for sql in [
+        "select * from t",
+        "select sum(i), sum(i + 1) from t",
+        "select count(distinct i) from t",
+        "select sum(i) from t where i > 0",
+        "select sum(i) from t group by i",
+        "select sum(a.i) from t a, t b",
+    ] {
+        let err = db.execute_one(sql).unwrap_err();
+        assert!(
+            err.to_string().contains("cross product limit"),
+            "{sql}: {err}"
+        );
+    }
+}

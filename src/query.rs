@@ -2661,6 +2661,7 @@ impl Catalog {
         filter: &mut Option<Expr>,
         destination: Destination<'_>,
         deferred: Vec<membership::Input>,
+        direct_reduction: bool,
     ) -> Result<Input<'_>> {
         let qualifier = source.qualifier().map(str::to_owned);
         let table = match source.relation {
@@ -2695,7 +2696,10 @@ impl Catalog {
         if source.columns.len() > table.data.names.len() {
             return Err("too many column aliases".into());
         }
-        if !self.schema_only && table.data.rows.len() > MAX_PRODUCT_ROWS {
+        if !self.schema_only
+            && table.data.rows.len() > MAX_PRODUCT_ROWS
+            && !(direct_reduction && matches!(table, Cow::Borrowed(_)))
+        {
             return Err("cross product limit".into());
         }
         let names: Vec<_> = table
@@ -2757,12 +2761,18 @@ impl Catalog {
     fn scan_sources(&self, sources: Vec<FromItem>, catalog: &Catalog) -> Result<Input<'_>> {
         let mut input: Option<Input<'_>> = None;
         for source in sources {
-            let mut chain =
-                self.scan(catalog, source.first, &mut None, Destination::Read, vec![])?;
+            let mut chain = self.scan(
+                catalog,
+                source.first,
+                &mut None,
+                Destination::Read,
+                vec![],
+                false,
+            )?;
             for (kind, right, condition) in source.joins {
                 chain.join(
                     kind,
-                    self.scan(catalog, right, &mut None, Destination::Read, vec![])?,
+                    self.scan(catalog, right, &mut None, Destination::Read, vec![], false)?,
                     condition,
                 )?;
             }
@@ -2845,7 +2855,21 @@ impl Catalog {
             } else {
                 Destination::Read
             };
-            self.scan(catalog, source, &mut filter, destination, deferred)?
+            // Only direct reductions can consume oversized stored inputs without copying them.
+            let direct_reduction = group.is_none()
+                && filter.is_none()
+                && qualify.is_none()
+                && items
+                    .iter()
+                    .all(|item| matches!(item, Item::Aggregate(agg, _) if !agg.distinct));
+            self.scan(
+                catalog,
+                source,
+                &mut filter,
+                destination,
+                deferred,
+                direct_reduction,
+            )?
         } else {
             let input = self.scan_sources(sources, catalog)?;
             self.bind_filter(catalog, &mut filter, deferred, &input.names, &input.columns)?;
@@ -3258,14 +3282,19 @@ impl Catalog {
         }
         if group.is_none()
             && filter.is_none()
-            && aggregates.len() == exprs.len()
             && let Some(values) = aggregates
                 .iter()
                 .map(|(_, agg, _)| agg.reduce(&rows, &columns))
-                .collect::<Option<_>>()
+                .collect::<Option<Vec<_>>>()
         {
-            out.rows[0] = values;
+            // Ordered EXISTS may have pruned aggregates between live slots.
+            for ((slot, _, _), value) in aggregates.iter().zip(values) {
+                out.rows[0][*slot] = value;
+            }
             return Ok(Table { types, data: out });
+        }
+        if rows.len() > MAX_PRODUCT_ROWS {
+            return Err("cross product limit".into());
         }
         let mut groups = HashMap::new();
         let mut visit = |row: &super::Row| -> Result<()> {
