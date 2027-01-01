@@ -1,8 +1,8 @@
 use super::{Aggregate, Expr, Parser, Result, Token, Type, Value};
 
-pub(super) fn integer_average(sum: i128, count: usize) -> f64 {
+pub(super) fn integer_average(sum: i128, count: usize, rewrite: bool) -> f64 {
     let magnitude = sum.unsigned_abs();
-    if magnitude <= 1 << f64::MANTISSA_DIGITS {
+    if rewrite || magnitude <= 1 << f64::MANTISSA_DIGITS {
         return sum as f64 / count as f64;
     }
     // Keep two guard bits beyond the 53-bit mantissa. The low bit records
@@ -45,6 +45,7 @@ pub(crate) enum Reduction {
     Avg {
         counts: Vec<usize>,
         integer: bool,
+        rewrite: bool,
     },
     WeightedAvg {
         weight: Box<Expr>,
@@ -235,10 +236,12 @@ impl Parser {
         if self.function("weighted_avg") || self.function("wavg") {
             return self.weighted_average().map(Some);
         }
-        let kind = if self.function("avg") || self.function("mean") {
+        let avg = self.function("avg");
+        let kind = if avg || self.function("mean") {
             Reduction::Avg {
                 counts: vec![],
                 integer: false,
+                rewrite: avg,
             }
         } else if self.function("stddev_samp") {
             Reduction::StddevSamp(vec![])
@@ -385,7 +388,9 @@ impl Reduction {
                 }
                 samples[group].add(value.real()?);
             }
-            Self::Avg { counts, integer } => {
+            Self::Avg {
+                counts, integer, ..
+            } => {
                 if group >= counts.len() {
                     counts.resize(group + 1, 0);
                 }
