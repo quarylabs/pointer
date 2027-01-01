@@ -226,6 +226,10 @@ impl Parser {
             let y = self.expr(0, depth + 1)?;
             self.expect(Token::RParen)?;
             Expr::Floor(Box::new(Expr::Binary(Box::new(x), Token::Div, Box::new(y))))
+        } else if self.function("error") {
+            let message = self.expr(0, depth + 1)?;
+            self.expect(Token::RParen)?;
+            Expr::Error(Box::new(message))
         } else if self.function("random") {
             self.expect(Token::RParen)?;
             Expr::Random(Arc::new(random::Stream::new(self.random.clone())))
@@ -443,6 +447,7 @@ enum Expr {
     Neg(Box<Expr>),
     Regex(Box<regexp::Call>),
     Abs(Box<Expr>),
+    Error(Box<Expr>),
     Extremum(scalar_extrema::Kind, Vec<Expr>, Type),
     Floor(Box<Expr>),
     Concat(Vec<Expr>),
@@ -549,6 +554,7 @@ impl Expr {
             | Self::IsNull(x, _)
             | Self::IsTruth(x, ..)
             | Self::Neg(x)
+            | Self::Error(x)
             | Self::Abs(x)
             | Self::Cast(x, _) => x.all_nodes(check),
             Self::In(p) => p.all_nodes(check),
@@ -621,6 +627,12 @@ impl Expr {
                     arg.bind_scope(names, aliases, offset, input_width, columns)?;
                 }
                 *ty = conditional::result_type(args.iter(), columns)?;
+            }
+            Self::Error(message) => {
+                message.bind_scope(names, aliases, offset, input_width, columns)?;
+                if !matches!(message.ty(columns), Type::Text | Type::Null) {
+                    return Err("error() requires a VARCHAR message".into());
+                }
             }
             Self::Regex(call) => {
                 for arg in &mut call.args {
@@ -844,6 +856,7 @@ impl Expr {
         match self {
             Self::Slash(..) | Self::Column(..) => unreachable!("unbound expression"),
             Self::Case(case) => case.ty,
+            Self::Error(_) => Type::Null,
             Self::Coalesce(_, ty) | Self::Extremum(_, _, ty) => *ty,
             Self::NullIf(x, _) => x.ty(columns),
             Self::Slot(i) => columns[*i],
@@ -1013,6 +1026,11 @@ impl Expr {
                 Ok(Value::Text(text))
             }
             Self::Case(case) => case.eval(row),
+            Self::Error(message) => match message.eval(row)? {
+                Value::Null => Ok(Value::Null),
+                Value::Text(text) => Err(format!("Invalid Input Error: {text}")),
+                _ => Err("error() requires a VARCHAR message".into()),
+            },
             Self::Coalesce(args, ty) => {
                 for arg in args {
                     let value = arg.eval(row)?;
