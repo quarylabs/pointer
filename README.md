@@ -75,6 +75,12 @@ integer literals. No filesystem completion or extension loading. Very long
 or deeply nested inputs, unusual literals and malformed SQL may produce
 incomplete or different suggestions.
 
+`CALL check_peg_parser('select 1')` (also available as a table function)
+scans SQL without executing it and returns an empty Boolean `success` column.
+Like pinned DuckDB, it rejects unterminated block comments, single-quoted
+strings and quoted identifiers, but accepts unfinished dollar strings and
+does not check grammar: even `SELECT 1 +` passes the checker.
+
 Queries can start with FROM. Omit SELECT for all columns (`FROM items`),
 or put the projection before WHERE (`FROM items SELECT label WHERE price > 1`).
 

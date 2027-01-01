@@ -421,6 +421,7 @@ impl<C> SortKey<C> {
 #[derive(Clone)]
 pub(super) enum Term {
     Grouped(Box<Query>),
+    CheckPeg(Box<Expr>),
     ShowTables,
     Describe(String),
     Values(Vec<Vec<Expr>>),
@@ -965,6 +966,9 @@ impl Source {
             Relation::Table(name) => Some(name),
             Relation::Range(kind, ..) => Some(kind.name()),
             Relation::Tokenize(_) => Some("sql_tokenize"),
+            Relation::Derived(q) if matches!(q.terms.as_slice(), [Term::CheckPeg(_)]) => {
+                Some("check_peg_parser")
+            }
             Relation::Autocomplete(_) => Some("sql_auto_complete"),
             Relation::DatabaseSize => Some("pragma_database_size"),
             Relation::Derived(_) | Relation::Csv(_) => None,
@@ -1205,7 +1209,25 @@ impl Parser {
             Ok(None)
         }
     }
+    fn checker_query(&mut self) -> Result<Query> {
+        let start = self.inputs.len();
+        let arg = self.expr(0, 0)?;
+        self.expect(Token::RParen)?;
+        if self.inputs.len() != start {
+            return Err("Table function cannot contain subqueries".into());
+        }
+        Ok(Query {
+            terms: vec![Term::CheckPeg(Box::new(arg))],
+            ..Query::default()
+        })
+    }
+
     pub(super) fn statement(&mut self) -> Result<Statement> {
+        if self.at_keyword(1, "check_peg_parser") && self.keyword("call") {
+            self.require("check_peg_parser")?;
+            self.expect(Token::LParen)?;
+            return Ok(Statement::Read(self.checker_query()?));
+        }
         if self.keyword("create") {
             let replace = self.keyword("or");
             if replace {
@@ -1799,6 +1821,8 @@ impl Parser {
             let q = self.query(depth + 1)?;
             self.expect(Token::RParen)?;
             Relation::Derived(q)
+        } else if self.function("check_peg_parser") {
+            Relation::Derived(self.checker_query()?)
         } else if self.function("sql_tokenize") {
             let inputs = self.inputs.len();
             let sql = self.expr(0, 0)?;
@@ -2504,6 +2528,7 @@ impl Catalog {
                     }
                     Table { types, data }
                 }
+                Term::CheckPeg(arg) => Catalog::check_peg_parser(*arg)?,
                 Term::Select {
                     distinct,
                     items,
