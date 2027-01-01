@@ -65,6 +65,8 @@ impl Session {
 
 #[derive(Clone, Default)]
 struct Catalog {
+    // Only a transaction's working catalog holds its ALTER reservations alive.
+    alter_owner: Option<Arc<()>>,
     csv: Option<Arc<CsvReader>>,
     checkpoint: Option<Arc<Mutex<std::fs::File>>>,
     schema_only: bool,

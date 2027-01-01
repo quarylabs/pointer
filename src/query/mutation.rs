@@ -3,11 +3,29 @@ use super::constraint::{Constraint, Definition};
 use super::{Catalog, Expr, Output, Parser, Result, Table, Token, Type, Value};
 pub(crate) use conflict::ConflictClause;
 
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+
+#[derive(Default)]
+struct AlterState {
+    owner: Weak<()>,
+    storage_changed: bool,
+    retired: bool,
+}
+
+impl AlterState {
+    fn conflicts(&self, owner: Option<&Arc<()>>) -> bool {
+        self.owner.strong_count() != 0
+            && !owner.is_some_and(|id| self.owner.ptr_eq(&Arc::downgrade(id)))
+    }
+}
 
 #[derive(Clone)]
 pub(crate) struct StoredTable {
     schema: Arc<()>,
+    // Shared across row edits and metadata changes, not storage replacements.
+    alter: Arc<Mutex<AlterState>>,
+    // ADD PRIMARY KEY enforces the key immediately, but planning sees it after commit.
+    pending_primary: Weak<()>,
     pub(super) batch: Option<Arc<super::compact::Batch>>,
     // Kept in row order. IDs survive deletes; revisions catch even same-value writes.
     versions: OnceLock<Vec<(u64, u64)>>,
@@ -241,10 +259,46 @@ impl StoredTable {
             defaults,
             constraints: vec![],
             schema: Arc::new(()),
+            alter: Default::default(),
+            pending_primary: Weak::new(),
             batch: None,
             versions: OnceLock::new(),
             next_id,
         }
+    }
+
+    pub(super) fn visible_unique_keys(&self) -> impl Iterator<Item = &[usize]> {
+        self.constraints
+            .iter()
+            .filter(|key| !key.primary() || self.pending_primary.strong_count() == 0)
+            .filter_map(Constraint::unique_columns)
+    }
+
+    pub(crate) fn retire_storage(&self, owner: &Arc<()>) {
+        let mut alter = self.alter.lock().unwrap();
+        if alter.storage_changed && alter.owner.ptr_eq(&Arc::downgrade(owner)) {
+            alter.retired = true;
+        }
+    }
+
+    pub(crate) fn check_append(&self, owner: Option<&Arc<()>>, publishing: bool) -> Result<()> {
+        let alter = self.alter.lock().unwrap();
+        if alter.retired || ((publishing || alter.storage_changed) && alter.conflicts(owner)) {
+            return Err(format!(
+                "transaction conflict: table {} has been altered",
+                self.display_name
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn appended_to(&self, base: &Self) -> bool {
+        Arc::ptr_eq(&self.alter, &base.alter)
+            && self.next_id > base.next_id
+            && self
+                .versions
+                .get()
+                .is_none_or(|rows| rows.last().is_some_and(|&(id, _)| id >= base.next_id))
     }
 
     pub(super) fn dense(&self) -> bool {
@@ -300,14 +354,27 @@ impl StoredTable {
         Ok(())
     }
 
-    // Copy-on-write can detach a table even when no rows match.
-    pub(crate) fn unchanged_from(&self, base: &Self) -> bool {
+    // Private IDs allocated and deleted in one transaction need not be published.
+    pub(crate) fn same_rows_and_schema(&self, base: &Self) -> bool {
         std::ptr::eq(self, base)
             || (Arc::ptr_eq(&self.schema, &base.schema)
-                && self.next_id == base.next_id
-                && self.table.data.rows.len() == base.table.data.rows.len()
-                && (self.versions.get().is_none() && base.versions.get().is_none()
-                    || self.versions() == base.versions()))
+                && match (self.versions.get(), base.versions.get()) {
+                    (None, None) => self.next_id == base.next_id,
+                    (Some(a), Some(b)) => a == b,
+                    (Some(rows), None) => Self::matches_dense(rows, base.next_id),
+                    (None, Some(rows)) => Self::matches_dense(rows, self.next_id),
+                })
+    }
+
+    fn matches_dense(rows: &[(u64, u64)], count: u64) -> bool {
+        rows.len() as u64 == count && rows.iter().copied().eq((0..count).map(|id| (id, 0)))
+    }
+
+    // Committed IDs, however, must not be reused across overlapping snapshots.
+    pub(crate) fn unchanged_from(&self, base: &Self) -> bool {
+        self.next_id == base.next_id
+            && self.table.data.rows.len() == base.table.data.rows.len()
+            && self.same_rows_and_schema(base)
     }
 
     // Rebase local edits onto the latest committed rows, never rerunning predicates.
@@ -676,6 +743,7 @@ impl StoredTable {
                     row.remove(i);
                 }
                 self.schema = Arc::new(());
+                self.alter = Default::default();
             }
         }
         Ok(())
@@ -749,7 +817,66 @@ impl PendingAppend {
     }
 }
 
+impl super::Statement {
+    pub(crate) fn alter_target(&self) -> Option<(&String, &Mutation)> {
+        match self {
+            Self::Mutate(
+                _,
+                Mutation::Update { .. } | Mutation::Delete(..) | Mutation::DropTable { .. },
+                _,
+            ) => None,
+            Self::Mutate(name, change, _) => Some((name, change)),
+            _ => None,
+        }
+    }
+}
+
 impl Catalog {
+    pub(crate) fn run(
+        &mut self,
+        stmt: super::Statement,
+        pending: Option<&mut Option<PendingAppend>>,
+    ) -> Result<Output> {
+        let Some((name, change)) = stmt.alter_target() else {
+            return self.run_statement(stmt, pending);
+        };
+        let Some(table) = self.tables.get(name) else {
+            return self.run_statement(stmt, pending);
+        };
+        let state = table.alter.clone();
+        let mut alter = state.lock().unwrap();
+        if alter.retired || alter.conflicts(self.alter_owner.as_ref()) {
+            return Err(format!(
+                "transaction conflict: table {name} is being altered"
+            ));
+        }
+        let autocommit = pending.is_none();
+        let schema = table.schema.clone();
+        let name = name.clone();
+        let staged_drop = matches!(change, Mutation::DropColumn(_));
+        let adding_primary = matches!(change, Mutation::AddPrimary(_));
+        let output = self.run_statement(stmt, pending)?;
+        let table = self.tables.get(&name);
+        // A buffered DROP changes storage before its schema is materialized.
+        if !staged_drop && table.is_some_and(|t| Arc::ptr_eq(&schema, &t.schema)) {
+            return Ok(output);
+        }
+        let replaced = staged_drop || table.is_some_and(|t| !Arc::ptr_eq(&state, &t.alter));
+        if autocommit {
+            alter.retired = replaced;
+        } else {
+            let owner = self.alter_owner.get_or_insert_with(Default::default);
+            alter.storage_changed =
+                replaced || (alter.owner.strong_count() != 0 && alter.storage_changed);
+            alter.owner = Arc::downgrade(owner);
+            if adding_primary {
+                Arc::make_mut(self.tables.get_mut(&name).unwrap()).pending_primary =
+                    alter.owner.clone();
+            }
+        }
+        Ok(output)
+    }
+
     pub(super) fn mutate(&mut self, name: String, mut change: Mutation) -> Result<Output> {
         let missing = || format!("unknown table {name}");
         if let Mutation::DropTable { if_exists } = change {
@@ -801,6 +928,11 @@ impl Catalog {
         change: Mutation,
         source: Option<super::Input<'_>>,
     ) -> Result<Output> {
+        let constraints = stored.constraints.len();
+        let changes_storage = matches!(
+            change,
+            Mutation::Add { .. } | Mutation::DropColumn(_) | Mutation::ChangeType(..)
+        );
         match change {
             Mutation::AddPrimary(def) => stored.add_constraint(def)?,
             Mutation::Delete {
@@ -984,6 +1116,10 @@ impl Catalog {
             }
         }
         stored.schema = Arc::new(());
+        // Metadata-only changes keep accepting private inserts until COMMIT.
+        if changes_storage || stored.constraints.len() > constraints {
+            stored.alter = Default::default();
+        }
         Ok(Output::default())
     }
 }
@@ -1071,6 +1207,24 @@ mod delete_version_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn comparing_private_deletes_keeps_the_base_dense() {
+        let mut db = crate::Session::default();
+        db.execute("create table t(i int); insert into t values (1), (2)")
+            .unwrap();
+        let catalog = db.committed.lock().unwrap();
+        let base = &catalog.tables["t"];
+        let mut local = StoredTable::clone(base);
+        local.append(vec![vec![Value::Int(3)]]).unwrap();
+        local.delete(vec![2]).unwrap();
+        assert!(local.same_rows_and_schema(base));
+        assert!(base.dense());
+        local.append(vec![vec![Value::Int(4)]]).unwrap();
+        local.delete(vec![0]).unwrap();
+        assert!(!local.same_rows_and_schema(base));
+        assert!(base.dense());
+    }
 
     #[test]
     fn bulk_growth_and_failed_reservations_preserve_row_ids() {

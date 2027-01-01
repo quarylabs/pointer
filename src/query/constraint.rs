@@ -113,6 +113,10 @@ impl Definition {
 }
 
 impl Constraint {
+    pub(super) fn unique_columns(&self) -> Option<&[usize]> {
+        (self.kind != Kind::NotNull).then_some(&self.columns)
+    }
+
     pub(super) fn definition(&self, names: &[String]) -> Definition {
         Definition {
             kind: self.kind,

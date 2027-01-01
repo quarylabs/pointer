@@ -282,10 +282,17 @@ impl Session {
             }
             Action::NullOrder(order) => self.default_null_order = order,
             Action::Statement(stmt) => {
-                return self
-                    .with_catalog(matches!(stmt, Statement::Read(_)), |catalog, pending| {
+                // Serialize reservation with append checks through publication.
+                // Autocommit already holds this lock in with_catalog.
+                let publication = (self.transaction.is_some() && stmt.alter_target().is_some())
+                    .then(|| self.committed.clone());
+                return self.with_catalog(
+                    matches!(stmt, Statement::Read(_)),
+                    |catalog, pending| {
+                        let _guard = publication.as_ref().map(|db| db.lock().unwrap());
                         catalog.run(stmt, pending)
-                    });
+                    },
+                );
             }
             Action::Reset(name) => {
                 self.variables.remove(&name);

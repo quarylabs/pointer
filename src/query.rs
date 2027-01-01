@@ -205,6 +205,7 @@ pub(super) enum Statement {
 enum Destination<'a> {
     Read,
     Insert,
+    BatchInsert(&'a mut bool),
     Exists {
         keys: Vec<&'a SortKey>,
         needs_order: bool,
@@ -1955,6 +1956,33 @@ fn top_n<T>(
     best
 }
 
+fn projects_unique_key(catalog: &Catalog, sources: &[FromItem], items: &[Item]) -> bool {
+    let [from] = sources else { return false };
+    let Relation::Table(name) = &from.first.relation else {
+        return false;
+    };
+    let Some(table) = catalog.tables.get(name) else {
+        return false;
+    };
+    let projected = |&i: &usize| {
+        let column = from
+            .first
+            .columns
+            .get(i)
+            .unwrap_or(&table.table.data.names[i]);
+        table.constraints.iter().any(|c| c.requires_value(i))
+            && items.iter().any(|item| match item {
+                Item::Star | Item::QualifiedStar(_) => true,
+                Item::Expression(Expr::Column(_, name), _) => name == column,
+                _ => false,
+            })
+    };
+    from.joins.is_empty()
+        && table
+            .visible_unique_keys()
+            .any(|key| key.iter().all(projected))
+}
+
 impl Query {
     fn guaranteed_empty(&self) -> bool {
         if matches!(&self.limit, Some(RowCount::Expression(x)) if matches!(**x, Expr::Literal(Value::Int(0))))
@@ -1965,6 +1993,60 @@ impl Query {
         matches!(self.terms.as_slice(), [Term::Select {filter: Some(filter), group, items, ..}]
             if filter.constant_filter() == Some(false)
                 && (group.is_some() || !items.iter().any(|item| matches!(item, Item::Aggregate(..)))))
+    }
+
+    // DuckDB's batch insert opens the append target even without input.
+    // Range scans lack batch indexes unless replaced by an empty result
+    // or followed by a sort that supplies them.
+    fn supports_batch_insert(&self, catalog: &Catalog) -> bool {
+        let [
+            Term::Select {
+                distinct,
+                sources,
+                items,
+                qualify,
+                filter,
+                ..
+            },
+        ] = self.terms.as_slice()
+        else {
+            return true;
+        };
+        if *distinct {
+            if !self.order.is_empty() {
+                return true;
+            }
+            // Only a surviving key scan can eliminate DISTINCT and supply batch indexes.
+            if filter
+                .as_ref()
+                .is_some_and(|f| membership::Input::folded_predicate(f, &[]) == Some(false))
+                || items.iter().any(|item| match item {
+                    Item::Aggregate(..) => true,
+                    Item::Window(w, _) => w.partitioned(),
+                    _ => false,
+                })
+                || qualify
+                    .as_ref()
+                    .is_some_and(|q| q.windows.iter().any(Window::partitioned))
+            {
+                return false;
+            }
+            return projects_unique_key(catalog, sources, items);
+        }
+        if self.order.is_empty()
+            && let [from] = sources.as_slice()
+            && from.joins.is_empty()
+            && matches!(from.first.relation, Relation::Range(..))
+        {
+            return self.guaranteed_empty()
+                || items
+                    .iter()
+                    .any(|item| matches!(item, Item::Window(w, _) if w.globally_ordered()))
+                || qualify
+                    .as_ref()
+                    .is_some_and(|q| q.windows.iter().any(Window::globally_ordered));
+        }
+        true
     }
 
     fn direct_scan(terms: &mut [Term]) -> Option<&mut Relation> {
@@ -2095,7 +2177,7 @@ impl Catalog {
             data: Output { names, rows },
         })
     }
-    pub(super) fn run(
+    fn run_statement(
         &mut self,
         mut stmt: Statement,
         mut pending: Option<&mut Option<PendingAppend>>,
@@ -2213,11 +2295,21 @@ impl Catalog {
                     && columns.is_none()
                     && conflict.is_none()
                     && returning.is_empty()
-                    && let Some(output) = self.compact_insert(&name, &q)?
+                    && let Some(output) = self.compact_insert(&name, &q, pending.is_none())?
                 {
                     return Ok(output);
                 }
-                let data = self.scoped_query(q, self, Destination::Insert, None)?.data;
+                let mut opens_append = false;
+                let destination = if returning.is_empty()
+                    && conflict.is_none()
+                    && self.threads.snapshot(None).threads > 1
+                {
+                    Destination::BatchInsert(&mut opens_append)
+                } else {
+                    Destination::Insert
+                };
+                let data = self.scoped_query(q, self, destination, None)?.data;
+                opens_append |= !data.rows.is_empty();
                 let table = self
                     .tables
                     .get_mut(&name)
@@ -2233,6 +2325,12 @@ impl Catalog {
                     conflict,
                     returning,
                 )?;
+                if opens_append {
+                    table.check_append(
+                        self.alter_owner.as_ref(),
+                        pending.is_none() && !rows.is_empty(),
+                    )?;
+                }
                 if rows.is_empty() && updates.is_empty() {
                     return Ok(output);
                 }
@@ -2283,8 +2381,12 @@ impl Catalog {
                 outer_aliases,
             );
         }
-        let inserting = matches!(destination, Destination::Insert);
-        let (required, needs_order) = match destination {
+        let inserting = matches!(
+            destination,
+            Destination::Insert | Destination::BatchInsert(_)
+        );
+        let (required, needs_order, batch_insert) = match destination {
+            Destination::BatchInsert(opens_append) => (None, false, Some(opens_append)),
             Destination::Exists {
                 mut keys,
                 needs_order,
@@ -2295,9 +2397,9 @@ impl Catalog {
                 if needs_order {
                     keys.extend(&q.order);
                 }
-                (Some(keys), needs_order && q.order.is_empty())
+                (Some(keys), needs_order && q.order.is_empty(), None)
             }
-            _ => (None, false),
+            _ => (None, false, None),
         };
         let mut deferred = HashMap::<usize, Vec<_>>::new();
         let mut projected = HashMap::<usize, Vec<_>>::new();
@@ -2341,11 +2443,19 @@ impl Catalog {
                 input.materialize(self, catalog)?;
             }
         }
+        // A runtime zero limits the scan but does not replace it with an empty plan.
+        let runtime_limit = batch_insert.is_some()
+            && matches!(&q.limit,
+            Some(RowCount::Expression(expr)) if expr.is_volatile()
+                || !expr.all_nodes(&|node| !matches!(node, Expr::Scalar(_))));
         let limit = q
             .limit
             .take()
             .map(|n| n.count(usize::MAX, self.schema_only))
             .transpose()?;
+        if let Some(opens_append) = batch_insert {
+            *opens_append = (limit == Some(0) && !runtime_limit) || q.supports_batch_insert(self);
+        }
         let offset = q
             .offset
             .take()

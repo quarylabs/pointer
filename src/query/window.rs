@@ -296,6 +296,14 @@ impl WindowKey {
 }
 
 impl Window {
+    pub(super) fn partitioned(&self) -> bool {
+        self.partition_len != 0
+    }
+
+    pub(super) fn globally_ordered(&self) -> bool {
+        self.partition_len == 0 && !self.keys.is_empty()
+    }
+
     pub(super) fn ty(&self) -> Type {
         match self.function {
             Function::PercentRank => Type::Double,

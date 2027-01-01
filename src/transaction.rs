@@ -73,8 +73,13 @@ impl Transaction {
         let mut next = committed.clone();
         for (name, base) in &self.base.tables {
             let local = self.working.tables.get(name);
-            if local.is_some_and(|t| t.unchanged_from(base)) {
+            if local.is_some_and(|t| t.same_rows_and_schema(base)) {
                 continue;
+            }
+            if let Some(table) = local
+                && table.appended_to(base)
+            {
+                table.check_append(self.working.alter_owner.as_ref(), true)?;
             }
             let current = next
                 .tables
@@ -95,6 +100,12 @@ impl Transaction {
         for (name, table) in self.working.tables {
             if !self.base.tables.contains_key(&name) && next.tables.insert(name, table).is_some() {
                 return Err("transaction conflict: table created".into());
+            }
+        }
+        // Only retire old storage after every change has passed validation.
+        if let Some(owner) = &self.working.alter_owner {
+            for table in self.base.tables.values() {
+                table.retire_storage(owner);
             }
         }
         *committed = next;

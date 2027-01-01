@@ -143,3 +143,19 @@ fn computed_append_and_page_fit_the_debug_worker_budget() {
         "7\t7\tPASS"
     );
 }
+
+#[test]
+fn detached_insert_target_still_observes_pending_alter() {
+    let mut a = Session::default();
+    a.execute("create table t as select i, concat('a', i) as v from range(2) r(i)")
+        .unwrap();
+    let mut b = a.connect();
+    b.execute("begin; insert into t values (4,'local'); select * from t")
+        .unwrap();
+    a.execute("begin; alter table t add j int").unwrap();
+    let insert = "insert into t select i+2, concat('b', i+10) from t";
+    assert!(b.execute_one(insert).unwrap_err().contains("conflict"));
+    b.execute_one("rollback").unwrap();
+    a.execute_one("rollback").unwrap();
+    assert_eq!(b.execute_one(insert).unwrap().rows, [vec![BigInt(2)]]);
+}
