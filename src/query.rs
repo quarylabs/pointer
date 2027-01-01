@@ -12,7 +12,9 @@ mod window;
 use super::{Catalog, Expr, Output, Parser, Result, Token, Type, Value};
 use mutation::Mutation;
 pub(super) use mutation::{PendingAppend, StoredTable};
+mod scan;
 use reduction::Reduction;
+pub use scan::STANDARD_VECTOR_SIZE;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, TryReserveError, hash_map::Entry};
 use std::sync::Arc;
@@ -845,10 +847,14 @@ impl Input<'_> {
             }
         }
         if matches!(kind, Join::Right | Join::Full) {
-            for (matched, r) in matched_right.into_iter().zip(right.rows.iter()) {
+            let mut right_rows = right.rows;
+            for (i, matched) in matched_right.into_iter().enumerate() {
                 if !matched {
                     let mut row = vec![Value::Null; left_width];
-                    row.extend_from_slice(r);
+                    match &mut right_rows {
+                        Cow::Borrowed(input) => row.extend_from_slice(&input[i]),
+                        Cow::Owned(input) => row.append(&mut input[i]),
+                    }
                     rows.push(row);
                 }
             }
@@ -3230,9 +3236,52 @@ impl Catalog {
             };
             return Ok(Table { types, data: out });
         }
+        if let Cow::Borrowed(input) = &rows
+            && sort_exprs.is_empty()
+            && group.is_none()
+            && aggregates.is_empty()
+        {
+            let slots: Option<Vec<_>> = exprs
+                .iter()
+                .map(|expr| match expr {
+                    Expr::Slot(slot) => Some(*slot),
+                    _ => None,
+                })
+                .collect();
+            out.rows
+                .try_reserve_exact(input.len())
+                .map_err(|_| scan::projection_error())?;
+            out.rows.resize_with(input.len(), Vec::new);
+            self.threads.for_rows(&mut out.rows, |offset, chunk| {
+                let mut written = 0;
+                let mut error = scan::projection_error();
+                scan::scan(
+                    &input[offset..offset + chunk.len()],
+                    filter.as_ref(),
+                    |selected| {
+                        let end = written + selected.len();
+                        scan::project_batch(
+                            selected,
+                            slots.as_deref(),
+                            &mut chunk[written..end],
+                            &exprs,
+                            required.as_deref(),
+                            &mut error,
+                        )?;
+                        written = end;
+                        Ok(())
+                    },
+                )
+            })?;
+            if filter.is_some() {
+                out.rows.retain(|row| !row.is_empty());
+            }
+            return Ok(Table { types, data: out });
+        }
         if group.is_none() && aggregates.is_empty() {
             out.rows = rows.into_owned();
             self.threads.for_rows(&mut out.rows, |_, chunk| {
+                let mut error = scan::projection_error();
                 for row in chunk {
                     if let Some(x) = &filter
                         && !x.matches_filter(row, true)?
@@ -3244,9 +3293,13 @@ impl Catalog {
                         && row.len() == 1
                         && let [expr] = exprs.as_slice()
                     {
-                        row[0] = expr.eval(row)?;
-                    } else {
+                        row[0] = expr.eval_with_oom(row, &mut || std::mem::take(&mut error))?;
+                    } else if !sort_exprs.is_empty() {
                         *row = project(row)?;
+                    } else {
+                        *row = scan::project_row(&exprs, required.as_deref(), row, &mut || {
+                            std::mem::take(&mut error)
+                        })?;
                     }
                 }
                 Ok(())
@@ -3268,12 +3321,7 @@ impl Catalog {
             return Ok(Table { types, data: out });
         }
         let mut groups = HashMap::new();
-        let mut visit = |row: &super::Row| -> Result<()> {
-            if let Some(x) = &filter
-                && !x.matches_filter(row, true)?
-            {
-                return Ok(());
-            }
+        let mut consume = |row: &super::Row| -> Result<()> {
             let index = if let Some(slot) = group {
                 match groups.entry(GroupKey::new(&row[slot])) {
                     Entry::Occupied(e) => *e.get(),
@@ -3321,8 +3369,19 @@ impl Catalog {
             Ok(())
         };
         match rows {
-            Cow::Borrowed(rows) => rows.iter().try_for_each(visit)?,
-            Cow::Owned(rows) => rows.into_iter().try_for_each(|row| visit(&row))?,
+            Cow::Borrowed(input) => scan::scan(input, filter.as_ref(), |selected| {
+                selected.iter().try_for_each(|row| consume(row))
+            })?,
+            Cow::Owned(input) => {
+                for row in input {
+                    if let Some(predicate) = &filter
+                        && !predicate.matches_filter(&row, true)?
+                    {
+                        continue;
+                    }
+                    consume(&row)?;
+                }
+            }
         }
         for (i, agg, _) in aggregates {
             if let AggregateKind::Reduce(Reduction::StddevSamp(samples)) = &agg.kind {
