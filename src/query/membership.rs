@@ -578,6 +578,10 @@ impl Predicate {
         ))
     }
 
+    pub(crate) fn has_subquery(&self) -> bool {
+        matches!(self.candidates, Candidates::Query(_) | Candidates::Bound(_))
+    }
+
     pub(crate) fn all_nodes(&self, check: &impl Fn(&Expr) -> bool) -> bool {
         self.probe.all_nodes(check)
             && match &self.candidates {

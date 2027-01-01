@@ -5,6 +5,15 @@ fn rows(db: &mut Session) -> Vec<Vec<Value>> {
 }
 
 #[test]
+fn invalid_text_ordering_does_not_cancel_a_preceding_commit() {
+    let mut db = Session::default();
+    db.execute("create table t(i int); begin; insert into t values (1)")
+        .unwrap();
+    assert!(db.execute("commit; select 2 < '10'::varchar").is_err());
+    assert_eq!(rows(&mut db.connect()), [vec![Value::Int(1)]]);
+}
+
+#[test]
 fn snapshots_include_catalog_and_are_refreshed_only_after_transaction_end() {
     let mut a = Session::default();
     a.execute(

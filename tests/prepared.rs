@@ -1,6 +1,24 @@
 use pointer::{Session, Value::*};
 
 #[test]
+fn integer_ordering_distinguishes_literal_and_typed_arguments_per_execution() {
+    let mut db = Session::default();
+    db.execute_one("prepare p as select 2 < $1, $1 > 2, $1")
+        .unwrap();
+    for _ in 0..2 {
+        assert_eq!(
+            db.execute_one("execute p('10')").unwrap().rows,
+            [vec![Bool(true), Bool(true), Text("10".into())]]
+        );
+        assert!(db.execute_one("execute p('10'::varchar)").is_err());
+        assert_eq!(
+            db.execute_one("execute p('bad')").unwrap_err(),
+            "invalid numeric cast"
+        );
+    }
+}
+
+#[test]
 fn insert_values_wrappers_are_not_target_columns() {
     let mut db = Session::default();
     db.execute(

@@ -430,7 +430,7 @@ enum Expr {
     Coalesce(Vec<Expr>, Type),
     NullIf(Box<Expr>, Box<Expr>),
     Like(like::Like, Vec<Expr>),
-    Parameter(prepared::Slot),
+    Parameter(prepared::ArgumentSlot),
     Variable(prepared::Slot),
     Setting(threads::Setting, Settings),
     Column(Option<String>, String),
@@ -513,6 +513,7 @@ impl Expr {
             Self::Slot(i) => slot == Dependency::Group(Some(*i)),
             // Scalars are independent of the group key but not foldable constants.
             Self::Scalar(_) => matches!(slot, Dependency::Group(_)),
+            Self::In(p) if p.has_subquery() => matches!(slot, Dependency::Group(_)),
             Self::Column(..) => false,
             _ => true,
         })
@@ -716,14 +717,19 @@ impl Expr {
                 } else if matches!(
                     op,
                     Token::Eq | Token::Neq | Token::Lt | Token::Gt | Token::LtEq | Token::GtEq
-                ) && let Some(value) = l
-                    .compare_constant_sum(op, r, false)
-                    .or_else(|| r.compare_constant_sum(op, l, true))
-                {
-                    *self = match value {
-                        Value::Null => Self::Cast(Box::new(Self::Literal(Value::Null)), Type::Bool),
-                        _ => Self::Literal(value),
-                    };
+                ) {
+                    Self::bind_integer_text(l, op, r, columns)?;
+                    if let Some(value) = l
+                        .compare_constant_sum(op, r, false)
+                        .or_else(|| r.compare_constant_sum(op, l, true))
+                    {
+                        *self = match value {
+                            Value::Null => {
+                                Self::Cast(Box::new(Self::Literal(Value::Null)), Type::Bool)
+                            }
+                            _ => Self::Literal(value),
+                        };
+                    }
                 }
             }
             Self::Distinct(l, r, _) | Self::And(l, r) | Self::Or(l, r) | Self::NullIf(l, r) => {
@@ -740,6 +746,47 @@ impl Expr {
                     **operand = Self::Cast(Box::new(inner), Type::Double);
                 }
             }
+        }
+        Ok(())
+    }
+    fn bind_integer_text(
+        left: &mut Self,
+        op: &Token,
+        right: &mut Self,
+        columns: &[Type],
+    ) -> Result<()> {
+        let (text, ty, number_on_left) = match (left.ty(columns), right.ty(columns)) {
+            (t, Type::Text) if t.integer() => (right, t, Some(left)),
+            (Type::Text, t) if t.integer() => (left, t, None),
+            _ => return Ok(()),
+        };
+        let literal = match text {
+            Self::Literal(value) => Some(&*value),
+            Self::Parameter(slot) => {
+                let arg = slot.get().expect("parameter bound");
+                arg.string_literal.then_some(&arg.value)
+            }
+            _ => None,
+        };
+        if literal.is_none() && !matches!(op, Token::Eq | Token::Neq) {
+            return Err("ordering VARCHAR and integer requires an explicit cast".into());
+        }
+        // Keep failed conversions lazy for unevaluated CASE arms and empty inputs.
+        if let Some(v) = literal
+            && let Ok(value) = v.clone().cast(ty)
+        {
+            *text = Self::Literal(value);
+        } else {
+            // DuckDB folds a constant NULL on the left before converting the right.
+            if let Some(number) = number_on_left
+                && number.depends_only_on(Dependency::Constant)
+                && !number.is_volatile()
+                && number.eval(&[]) == Ok(Value::Null)
+            {
+                return Ok(());
+            }
+            let expr = std::mem::replace(text, Self::Literal(Value::Null));
+            *text = Self::Cast(Box::new(expr), ty);
         }
         Ok(())
     }
@@ -847,7 +894,8 @@ impl Expr {
             Self::Coalesce(_, ty) | Self::Extremum(_, _, ty) => *ty,
             Self::NullIf(x, _) => x.ty(columns),
             Self::Slot(i) => columns[*i],
-            Self::Variable(slot) | Self::Parameter(slot) => slot.get().expect("parameter bound").0,
+            Self::Variable(slot) => slot.get().expect("variable bound").0,
+            Self::Parameter(slot) => slot.get().expect("parameter bound").ty,
             Self::Literal(v) => v.ty(),
             Self::Setting(threads::Setting::Threads, _) => Type::Int,
             Self::Setting(threads::Setting::PreserveInsertionOrder, _) => Type::Bool,
@@ -1055,9 +1103,8 @@ impl Expr {
                 .clone()),
             Self::Like(op, args) => op.eval(args, row),
             Self::IsNull(x, negated) => Ok(Value::Bool((x.eval(row)? == Value::Null) != *negated)),
-            Self::Variable(slot) | Self::Parameter(slot) => {
-                Ok(slot.get().expect("parameter bound").1.clone())
-            }
+            Self::Variable(slot) => Ok(slot.get().expect("variable bound").1.clone()),
+            Self::Parameter(slot) => Ok(slot.get().expect("parameter bound").value.clone()),
             Self::Literal(v) => Ok(v.clone()),
             Self::Setting(setting, snapshot) => {
                 let snapshot = snapshot.get().expect("statement initialized");
