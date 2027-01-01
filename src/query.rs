@@ -2039,12 +2039,12 @@ impl Catalog {
             return None;
         }
         let stored = self.tables.get(name)?;
-        if stored.batch.is_some() {
+        if stored.batch.is_some() && !stored.repeated() {
             return None;
         }
         let table = &stored.table;
         let rows = &table.data.rows;
-        if rows.len() > MAX_PRODUCT_ROWS {
+        if stored.len() > MAX_PRODUCT_ROWS {
             return None;
         }
         let mut names = vec![];
@@ -2075,9 +2075,10 @@ impl Catalog {
                 keys.push((slots[i], key));
             }
         }
-        let page = page_indices(rows.len(), offset, limit, |&a, &b| {
+        let row = |i: usize| &rows[i % rows.len()];
+        let page = page_indices(stored.len(), offset, limit, |&a, &b| {
             for &(i, key) in &keys {
-                let ord = key.compare_as(&rows[a][i], &rows[b][i], table.types[i]);
+                let ord = key.compare_as(&row(a)[i], &row(b)[i], table.types[i]);
                 if !ord.is_eq() {
                     return ord;
                 }
@@ -2088,7 +2089,7 @@ impl Catalog {
         let types = slots.iter().map(|&i| table.types[i]).collect();
         let rows = page
             .iter()
-            .map(|&i| slots.iter().map(|&j| rows[i][j].clone()).collect())
+            .map(|&i| slots.iter().map(|&j| row(i)[j].clone()).collect())
             .collect();
         Some(Table {
             types,
@@ -2208,14 +2209,31 @@ impl Catalog {
                 }
                 return self.mutate(name, change);
             }
-            Statement::Insert(name, columns, q, alias, conflict, returning) => {
-                if q.ctes.is_empty()
-                    && columns.is_none()
-                    && conflict.is_none()
-                    && returning.is_empty()
-                    && let Some(output) = self.compact_insert(&name, &q)?
-                {
-                    return Ok(output);
+            Statement::Insert(name, columns, mut q, alias, conflict, returning) => {
+                if columns.is_none() && conflict.is_none() && returning.is_empty() {
+                    if !self.schema_only
+                        && q.inputs.is_empty()
+                        && q.order.is_empty()
+                        && q.limit.is_none()
+                        && q.offset.is_none()
+                        && let Some(Relation::Table(source)) = Query::direct_scan(&mut q.terms)
+                        && *source == name
+                        && !q.ctes.iter().any(|cte| cte.name == name)
+                        && let Some(table) = self.tables.get_mut(&name)
+                        && table.can_copy_rows()?
+                    {
+                        let count = table.len();
+                        StoredTable::double_rows(table)?;
+                        return Ok(Output {
+                            names: vec!["Count".into()],
+                            rows: vec![vec![Value::BigInt(count as i64)]],
+                        });
+                    }
+                    if q.ctes.is_empty()
+                        && let Some(output) = self.compact_insert(&name, &q)?
+                    {
+                        return Ok(output);
+                    }
                 }
                 let data = self.scoped_query(q, self, Destination::Insert, None)?.data;
                 let table = self
@@ -2360,7 +2378,7 @@ impl Catalog {
             && let Some(stored) = self.tables.get(name)
         {
             if stored.batch.is_some() {
-                return stored.page(offset, n);
+                return stored.page(offset, n).map_err(String::from);
             }
             let table = &stored.table;
             let rows = table.data.rows.get(offset..).unwrap_or_default();
@@ -2692,11 +2710,23 @@ impl Catalog {
                 Cow::Owned(range(kind, args, &self.threads, spare)?)
             }
         };
-        if source.columns.len() > table.data.names.len() {
-            return Err("too many column aliases".into());
-        }
         if !self.schema_only && table.data.rows.len() > MAX_PRODUCT_ROWS {
             return Err("cross product limit".into());
+        }
+        self.bind_input(catalog, table, qualifier, source.columns, filter, deferred)
+    }
+
+    fn bind_input<'a>(
+        &self,
+        catalog: &Catalog,
+        table: Cow<'a, Table>,
+        qualifier: Option<String>,
+        aliases: Vec<String>,
+        filter: &mut Option<Expr>,
+        deferred: Vec<membership::Input>,
+    ) -> Result<Input<'a>> {
+        if aliases.len() > table.data.names.len() {
+            return Err("too many column aliases".into());
         }
         let names: Vec<_> = table
             .data
@@ -2704,11 +2734,7 @@ impl Catalog {
             .iter()
             .enumerate()
             .map(|(i, name)| {
-                super::Binding::new(
-                    qualifier.clone(),
-                    source.columns.get(i).unwrap_or(name).clone(),
-                    i,
-                )
+                super::Binding::new(qualifier.clone(), aliases.get(i).unwrap_or(name).clone(), i)
             })
             .collect();
         self.bind_filter(catalog, filter, deferred, &names, &table.types)?;
@@ -2815,12 +2841,39 @@ impl Catalog {
                 }
             }
         }
+        // Only a direct reduction can safely read a single physical period.
+        let repeated = if let [source] = sources.as_slice()
+            && source.joins.is_empty()
+            && filter.is_none()
+            && group.is_none()
+            && qualify.is_none()
+            && items
+                .iter()
+                .all(|item| matches!(item, Item::Aggregate(agg, _) if !agg.distinct))
+            && let Relation::Table(name) = &source.first.relation
+            && let Some(stored) = self.tables.get(name)
+            && stored.repeated()
+        {
+            Some(stored)
+        } else {
+            None
+        };
         let single = sources.len() == 1 && sources[0].joins.is_empty();
         let Input {
             names,
             columns,
             rows,
-        } = if single {
+        } = if let Some(stored) = repeated {
+            let source = sources.pop().unwrap().first;
+            self.bind_input(
+                catalog,
+                Cow::Borrowed(&stored.table),
+                source.qualifier().map(str::to_owned),
+                source.columns,
+                &mut filter,
+                deferred,
+            )?
+        } else if single {
             // A single derived source can discard values when the outer
             // EXISTS needs only its row count, not any input columns.
             let source = sources.pop().unwrap().first;
@@ -3258,14 +3311,36 @@ impl Catalog {
         }
         if group.is_none()
             && filter.is_none()
-            && aggregates.len() == exprs.len()
+            && (repeated.is_some() || aggregates.len() == exprs.len())
             && let Some(values) = aggregates
                 .iter()
-                .map(|(_, agg, _)| agg.reduce(&rows, &columns))
-                .collect::<Option<_>>()
+                .map(|(_, agg, _)| match repeated {
+                    Some(table) => agg.reduce_period(&rows, &columns, table.len()),
+                    None => agg.reduce(&rows, &columns),
+                })
+                .collect::<Option<Vec<_>>>()
         {
-            out.rows[0] = values;
+            // EXISTS can prune aggregate outputs other than its order keys.
+            for ((slot, _, _), value) in aggregates.iter().zip(values) {
+                out.rows[0][*slot] = value;
+            }
             return Ok(Table { types, data: out });
+        }
+        // Filtered scalar reductions can stream the logical rows in order
+        // without materializing the repeated table or retaining row sets.
+        if repeated.is_some_and(|table| table.len() > MAX_PRODUCT_ROWS)
+            && !(aggregates.iter().any(|(_, agg, _)| agg.filter.is_some())
+                && aggregates.iter().all(|(_, agg, _)| {
+                    matches!(
+                        agg.kind,
+                        AggregateKind::Sum
+                            | AggregateKind::Count
+                            | AggregateKind::Min
+                            | AggregateKind::Max
+                    ) && matches!(agg.arg, Expr::Slot(_) | Expr::Literal(_))
+                }))
+        {
+            return Err("cross product limit".into());
         }
         let mut groups = HashMap::new();
         let mut visit = |row: &super::Row| -> Result<()> {
@@ -3321,6 +3396,9 @@ impl Catalog {
             Ok(())
         };
         match rows {
+            Cow::Borrowed(rows) if let Some(table) = repeated => {
+                rows.iter().cycle().take(table.len()).try_for_each(visit)?
+            }
             Cow::Borrowed(rows) => rows.iter().try_for_each(visit)?,
             Cow::Owned(rows) => rows.into_iter().try_for_each(|row| visit(&row))?,
         }

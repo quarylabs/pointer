@@ -1,4 +1,5 @@
 mod conflict;
+mod self_copy;
 use super::constraint::{Constraint, Definition};
 use super::{Catalog, Expr, Output, Parser, Result, Table, Token, Type, Value};
 pub(crate) use conflict::ConflictClause;
@@ -252,7 +253,7 @@ impl StoredTable {
     }
 
     pub(super) fn install_batch(&mut self, batch: Arc<super::compact::Batch>) {
-        self.next_id += batch.len as u64;
+        self.next_id += batch.len() as u64;
         self.batch = Some(batch);
     }
 
@@ -314,6 +315,24 @@ impl StoredTable {
     pub(crate) fn merge(&mut self, base: &Self, local: &Self) -> Result<()> {
         if !Arc::ptr_eq(&self.schema, &base.schema) || !Arc::ptr_eq(&local.schema, &base.schema) {
             return Err("transaction conflict: schema changed".into());
+        }
+        // Dense writers with the original physical prefix only appended
+        // whole periods. Publish the local delta, not a replay of the insert.
+        let period = base.table.data.rows.len();
+        if self.repeated()
+            && local.repeated()
+            && self.dense()
+            && local.dense()
+            && self.table.data.rows.len() == period
+            && local.table.data.rows.len() == period
+        {
+            let added = local.len() - base.len();
+            let len = self.len().checked_add(added).ok_or("cross product limit")?;
+            self.batch = Some(Arc::new(super::compact::Batch::Repeat {
+                len: len - period,
+            }));
+            self.next_id = len as u64;
+            return Ok(());
         }
         self.expand(0)?;
         let mut deleted = vec![];
@@ -786,13 +805,13 @@ impl Catalog {
         let batch = stored.batch.clone();
         let base_len = stored.table.data.rows.len();
         stored.expand(0)?;
-        Self::mutate_rows(stored, name, change, source).inspect_err(|_| {
-            // Edit validation rolls back row changes. Restore the storage layout too.
-            if batch.is_some() {
-                stored.table.data.rows.truncate(base_len);
-                stored.batch = batch;
-            }
-        })
+        let result = Self::mutate_rows(stored, name, change, source);
+        // A rejected or unmatched edit leaves the original period intact.
+        if batch.is_some() && !matches!(result, Ok((_, true))) {
+            stored.table.data.rows.truncate(base_len);
+            stored.batch = batch;
+        }
+        result.map(|(output, _changed)| output)
     }
 
     fn mutate_rows(
@@ -800,7 +819,7 @@ impl Catalog {
         name: String,
         change: Mutation,
         source: Option<super::Input<'_>>,
-    ) -> Result<Output> {
+    ) -> Result<(Output, bool)> {
         match change {
             Mutation::AddPrimary(def) => stored.add_constraint(def)?,
             Mutation::Delete {
@@ -821,8 +840,9 @@ impl Catalog {
                         projection.push(&stored.table.data.rows[i])?;
                     }
                 }
+                let changed = !indices.is_empty();
                 stored.delete(indices)?;
-                return Ok(projection.result);
+                return Ok((projection.result, changed));
             }
             Mutation::Update {
                 assignments,
@@ -862,7 +882,7 @@ impl Catalog {
                 };
                 projection.set_count(matched)?;
                 if indices.is_empty() {
-                    return Ok(projection.result);
+                    return Ok((projection.result, false));
                 }
                 stored.versions();
                 let rows = &mut stored.table.data.rows;
@@ -896,7 +916,7 @@ impl Catalog {
                 for index in indices {
                     stored.versions.get_mut().unwrap()[index].1 += 1;
                 }
-                return Ok(projection.result);
+                return Ok((projection.result, true));
             }
             Mutation::RenameTable(_) | Mutation::DropTable { .. } => unreachable!(),
             Mutation::RenameColumn(old, display_name) => {
@@ -918,7 +938,7 @@ impl Catalog {
                 let column = display_name.to_ascii_lowercase();
                 if stored.table.data.names.contains(&column) {
                     if if_missing {
-                        return Ok(Output::default());
+                        return Ok((Output::default(), false));
                     }
                     return Err(format!("duplicate column {column}"));
                 }
@@ -984,7 +1004,7 @@ impl Catalog {
             }
         }
         stored.schema = Arc::new(());
-        Ok(Output::default())
+        Ok((Output::default(), true))
     }
 }
 

@@ -368,6 +368,15 @@ impl Snapshot {
             let mut stored = StoredTable::new(display_name, table, defaults);
             let batch: Option<super::compact::Batch> =
                 rmp_serde::from_read(&mut reader).map_err(storage_error)?;
+            if let Some(super::compact::Batch::Repeat { len }) = &batch
+                && (count == 0
+                    || *len == 0
+                    || !len.is_multiple_of(count)
+                    || count.checked_add(*len).is_none()
+                    || !constraints.is_empty())
+            {
+                return Err("invalid repeated row batch".into());
+            }
             if let Some(batch) = batch {
                 stored.install_batch(Arc::new(batch));
             }
