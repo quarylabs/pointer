@@ -160,6 +160,14 @@ fn storage_error(error: impl std::fmt::Display) -> String {
 }
 
 impl Catalog {
+    pub(crate) fn database_name(&self) -> &'static str {
+        if self.checkpoint.is_some() {
+            "temporary"
+        } else {
+            "memory"
+        }
+    }
+
     pub(super) fn database_size(&self) -> Result<Table, String> {
         let metadata = self
             .checkpoint
@@ -181,11 +189,6 @@ impl Catalog {
                 (Value::Int(512), Value::Int(count), Value::Int(0))
             }
             _ => (Value::Null, Value::Null, Value::Null),
-        };
-        let name = if metadata.is_some() {
-            "temporary"
-        } else {
-            "memory"
         };
         Ok(Table {
             types: vec![
@@ -214,7 +217,7 @@ impl Catalog {
                 .map(String::from)
                 .into(),
                 rows: vec![vec![
-                    Value::Text(name.into()),
+                    Value::Text(self.database_name().into()),
                     Value::Text(format!("{bytes} bytes")),
                     block_size,
                     blocks.clone(),

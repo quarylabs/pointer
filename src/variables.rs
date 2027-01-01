@@ -19,11 +19,16 @@ pub(super) enum Action {
 // start so nested calls and assignments see the previous statement's values.
 #[derive(Default)]
 pub(super) struct Lookups {
+    database: Option<super::prepared::Slot>,
     division: Option<super::prepared::Slot>,
     variables: Vec<Lookup>,
 }
 
 impl Lookups {
+    pub(super) fn database_slot(&mut self) -> super::prepared::Slot {
+        self.database.get_or_insert_default().clone()
+    }
+
     pub(super) fn bind_division(&self, mode: impl FnOnce() -> DivisionMode) {
         if let Some(slot) = &self.division {
             slot.get_or_init(|| {
@@ -240,6 +245,10 @@ impl Session {
 
     pub(super) fn resolve_variables(&self, lookups: Lookups) -> Result<()> {
         lookups.bind_division(|| self.division_mode());
+        if let Some(slot) = lookups.database {
+            let name = self.committed.lock().unwrap().database_name();
+            slot.get_or_init(|| (Type::Text, Value::Text(name.into())));
+        }
         for mut lookup in lookups.variables {
             let value = match lookup.name.eval_constant()? {
                 Value::Text(name) => match self.variables.get(&name.to_ascii_lowercase()) {

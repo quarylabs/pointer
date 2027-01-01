@@ -185,6 +185,9 @@ impl Parser {
             }
             self.expect(Token::RParen)?;
             Expr::Concat(args)
+        } else if self.function("current_database") {
+            self.expect(Token::RParen)?;
+            Expr::Variable(self.lookups.database_slot())
         } else if self.function("getvariable") {
             // Resolve names before rows exist, never against QUALIFY window slots.
             let windows = self.qualify_windows.take();

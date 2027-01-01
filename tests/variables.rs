@@ -4,6 +4,49 @@ use pointer::{
 };
 
 #[test]
+fn current_database_resolves_before_variable_and_prepared_arguments() {
+    let mut db = Session::default();
+    let results = db
+        .execute(
+            "SET VARIABLE initial_database = current_database();
+         SET VARIABLE memory = 'found';
+         SELECT getvariable('initial_database'), getvariable(CURRENT_DATABASE());
+         PREPARE p AS SELECT current_database(), $1;
+         EXECUTE p(current_database())",
+        )
+        .unwrap();
+    assert_eq!(
+        results[2].rows,
+        [[Text("memory".into()), Text("found".into())]]
+    );
+    assert_eq!(
+        results[4].rows,
+        [[Text("memory".into()), Text("memory".into())]]
+    );
+    assert!(db.execute_one("SELECT current_database(1)").is_err());
+}
+
+#[test]
+fn current_database_matches_storage_across_connections_and_restart() {
+    let mut owner = Session::default().load_temporary().unwrap();
+    let mut peer = owner.connect();
+    peer.execute("BEGIN; SET VARIABLE saved = current_database()")
+        .unwrap();
+    assert_eq!(
+        peer.execute_one("SELECT getvariable('saved'), database_name FROM pragma_database_size()")
+            .unwrap()
+            .rows,
+        [[Text("temporary".into()), Text("temporary".into())]]
+    );
+    drop(peer);
+    owner = owner.restart().unwrap();
+    assert_eq!(
+        owner.execute_one("SELECT current_database()").unwrap().rows,
+        [[Text("temporary".into())]]
+    );
+}
+
+#[test]
 fn from_first_variable_pages_report_created_rows() {
     use pointer::Value::BigInt;
     let mut db = Session::default();
