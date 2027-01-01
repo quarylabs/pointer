@@ -161,9 +161,9 @@ impl Parser {
             if let [Token::Number(n, false), rest @ ..] = self.tokens.as_slice()
                 && !matches!(rest.first(), Some(Token::DoubleColon))
             {
-                let value = Value::number(&format!("-{n}"))?;
+                let literal = Expr::number(&format!("-{n}"))?;
                 self.tokens.next();
-                Expr::Literal(value)
+                literal
             } else {
                 Expr::Neg(Box::new(self.expr(7, depth + 1)?))
             }
@@ -255,7 +255,7 @@ impl Parser {
         } else {
             match self.tokens.next() {
                 Some(Token::Placeholder(key)) => self.placeholder(&key)?,
-                Some(Token::Number(n, false)) => Expr::Literal(Value::number(&n)?),
+                Some(Token::Number(n, false)) => Expr::number(&n)?,
                 Some(Token::SingleQuotedString(s)) => Expr::Literal(Value::Text(s)),
                 Some(Token::DollarQuotedString(s)) => Expr::Literal(Value::Text(s.value)),
                 Some(Token::Word(w)) => {
@@ -344,7 +344,14 @@ impl Parser {
                     break;
                 }
                 let op = self.tokens.next().unwrap();
-                let right = self.expr(prec + 1, depth + 1)?;
+                let mut right = self.expr(prec + 1, depth + 1)?;
+                // Scalar pruning can evaluate constant conditions before binding.
+                if matches!(op, Token::Div | Token::DuckIntDiv)
+                    && left.literal_expression()
+                    && right.literal_expression()
+                {
+                    Expr::bind_float_division(&mut left, &op, &mut right, &[]);
+                }
                 left = match (op, self.prepared_division) {
                     (Token::Div, None) => Expr::Slash(
                         Box::new(left),
@@ -455,6 +462,7 @@ enum Expr {
     Not(Box<Expr>),
     And(Box<Expr>, Box<Expr>),
     Or(Box<Expr>, Box<Expr>),
+    DecimalLiteral(Value),
 }
 // A lone integer literal can still adopt a narrow type. Two literals
 // together resolve to their ordinary integer type.
@@ -498,6 +506,37 @@ enum Dependency {
 }
 
 impl Expr {
+    fn number(text: &str) -> Result<Self> {
+        match Value::number(text)? {
+            value @ Value::Real(_) if !text.contains(['e', 'E']) => Ok(Self::DecimalLiteral(value)),
+            value => Ok(Self::Literal(value)),
+        }
+    }
+
+    fn is_decimal_literal(&self) -> bool {
+        match self {
+            Self::DecimalLiteral(_) => true,
+            Self::Neg(inner) => inner.is_decimal_literal(),
+            _ => false,
+        }
+    }
+
+    fn binds_as_float(&self, ty: Type, op: &Token, other: Type) -> bool {
+        matches!(op, Token::Div | Token::DuckIntDiv)
+            && other == Type::Float
+            && (ty.integer() || self.is_decimal_literal())
+    }
+
+    fn bind_float_division(l: &mut Self, op: &Token, r: &mut Self, columns: &[Type]) {
+        let (lt, rt) = (l.ty(columns), r.ty(columns));
+        for (operand, ty, other) in [(l, lt, rt), (r, rt, lt)] {
+            if operand.binds_as_float(ty, op, other) {
+                let inner = std::mem::replace(operand, Self::Literal(Value::Null));
+                *operand = Self::Cast(Box::new(inner), Type::Float);
+            }
+        }
+    }
+
     fn widened_negation(value: &Value) -> Option<Type> {
         match value {
             Value::TinyInt(i8::MIN) => Some(Type::SmallInt),
@@ -541,7 +580,11 @@ impl Expr {
             }
             Self::Concat(args) | Self::Like(_, args) => args.iter().all(|arg| arg.all_nodes(check)),
             Self::Regex(call) => call.args.iter().all(|arg| arg.all_nodes(check)),
-            Self::Variable(_) | Self::Parameter(_) | Self::Literal(_) | Self::Setting(..) => true,
+            Self::Variable(_)
+            | Self::Parameter(_)
+            | Self::Literal(_)
+            | Self::DecimalLiteral(_)
+            | Self::Setting(..) => true,
             Self::Column(..) | Self::Slot(_) | Self::Random(_) | Self::Scalar(_) => true,
             Self::SetSeed(_, seed) => seed.all_nodes(check),
             Self::Floor(x)
@@ -713,6 +756,9 @@ impl Expr {
                 ) {
                     l.bind_integer_literal(r, columns);
                     r.bind_integer_literal(l, columns);
+                }
+                if matches!(op, Token::Div | Token::DuckIntDiv) {
+                    Self::bind_float_division(l, op, r, columns);
                 } else if matches!(
                     op,
                     Token::Eq | Token::Neq | Token::Lt | Token::Gt | Token::LtEq | Token::GtEq
@@ -848,7 +894,7 @@ impl Expr {
             Self::NullIf(x, _) => x.ty(columns),
             Self::Slot(i) => columns[*i],
             Self::Variable(slot) | Self::Parameter(slot) => slot.get().expect("parameter bound").0,
-            Self::Literal(v) => v.ty(),
+            Self::Literal(v) | Self::DecimalLiteral(v) => v.ty(),
             Self::Setting(threads::Setting::Threads, _) => Type::Int,
             Self::Setting(threads::Setting::PreserveInsertionOrder, _) => Type::Bool,
             Self::Random(_) => Type::Double,
@@ -994,7 +1040,7 @@ impl Expr {
                 let mut text = String::with_capacity(24);
                 for arg in args {
                     let value = match arg {
-                        Self::Literal(v) => v,
+                        Self::Literal(v) | Self::DecimalLiteral(v) => v,
                         Self::Slot(i) => &row[*i],
                         _ => {
                             if let Some(n) = arg.bigint(row) {
@@ -1058,7 +1104,7 @@ impl Expr {
             Self::Variable(slot) | Self::Parameter(slot) => {
                 Ok(slot.get().expect("parameter bound").1.clone())
             }
-            Self::Literal(v) => Ok(v.clone()),
+            Self::Literal(v) | Self::DecimalLiteral(v) => Ok(v.clone()),
             Self::Setting(setting, snapshot) => {
                 let snapshot = snapshot.get().expect("statement initialized");
                 Ok(match setting {
@@ -1083,12 +1129,12 @@ impl Expr {
             Self::Slash(..) => Err("unbound division".into()),
             Self::Binary(l, op, r) => {
                 let left = match l.as_ref() {
-                    Self::Literal(v) => v,
+                    Self::Literal(v) | Self::DecimalLiteral(v) => v,
                     Self::Slot(i) => &row[*i],
                     _ => &l.eval(row)?,
                 };
                 let right = match r.as_ref() {
-                    Self::Literal(v) => v,
+                    Self::Literal(v) | Self::DecimalLiteral(v) => v,
                     Self::Slot(i) => &row[*i],
                     _ => &r.eval(row)?,
                 };

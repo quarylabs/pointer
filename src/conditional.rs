@@ -21,6 +21,7 @@ impl Expr {
         let child = |x: &Self| x.literal_tree().map(Box::new);
         Some(match self {
             Self::Literal(v) => Self::Literal(v.clone()),
+            Self::DecimalLiteral(v) => Self::DecimalLiteral(v.clone()),
             Self::Cast(x, ty) => Self::Cast(child(x)?, *ty),
             Self::Abs(x) => Self::Abs(child(x)?),
             Self::Neg(x) => Self::Neg(child(x)?),

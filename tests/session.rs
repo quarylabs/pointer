@@ -942,6 +942,112 @@ fn float_operations_keep_single_precision() {
 }
 
 #[test]
+fn float_division_distinguishes_decimal_literals_from_double() {
+    let mut db = Session::default();
+    let out = db
+        .execute_one(
+            "select 2e38::float / 0.1, 2e38::float / 0.1::double, 2e38::float / 1e-1,
+                1::float / -0.3, 0.1 / 3::float, 1.0 / 2.0, 2e38::float / -(0.1)",
+        )
+        .unwrap();
+    let finite = Real(f64::from(2e38_f32) / 0.1);
+    assert_eq!(
+        out.rows,
+        [vec![
+            Float(f32::INFINITY),
+            finite.clone(),
+            finite,
+            Float(1. / -0.3),
+            Float(0.1 / 3.),
+            Real(0.5),
+            Float(f32::NEG_INFINITY),
+        ]]
+    );
+}
+
+#[test]
+fn mixed_float_division_rounds_before_both_operators() {
+    let mut db = Session::default();
+    db.execute("create table t(i int, f float); insert into t values (16777217, 2)")
+        .unwrap();
+    let out = db
+        .execute_one("select i/f, i//f, i::float/i, i::float//i, i/2::double, i//2::double from t")
+        .unwrap();
+    assert_eq!(
+        out.rows,
+        [vec![
+            Float(8388608.),
+            Float(8388608.),
+            Float(1.),
+            Float(1.),
+            Real(8388608.5),
+            Real(8388608.5)
+        ]]
+    );
+    let out = db
+        .execute_one(
+            "select 9007199791611905::bigint/1::float, 9007199791611905::hugeint//1::float,
+                2e38::float//0.1, 2e38::float//0.1::double",
+        )
+        .unwrap();
+    let rounded = 9007199791611905_i64 as f32;
+    assert_eq!(
+        out.rows,
+        [vec![
+            Float(rounded),
+            Float(rounded),
+            Float(f32::INFINITY),
+            Real(f64::from(2e38_f32) / 0.1)
+        ]]
+    );
+}
+
+#[test]
+fn division_defaults_preserve_integer_casts_for_replay() {
+    let mut db = Session::default();
+    db.execute_one("create table t(i double default (2147483647::bigint + 1)/2)")
+        .unwrap();
+    let description = db.execute_one("describe t").unwrap();
+    let Text(sql) = &description.rows[0][4] else {
+        panic!("missing default")
+    };
+    let replay = db.execute_one(&format!("select {sql}")).unwrap();
+    assert_eq!(replay.rows, [vec![Real(1073741824.)]]);
+}
+
+#[test]
+fn float_division_agrees_with_scalar_branch_pruning() {
+    let out = Session::default()
+        .execute_one(
+            "select case when 16777217 / 2::float = 8388608 then (select 42)
+                         else (select 1//0) end,
+                    (select 2e38::float) / 0.1, 127::tinyint // 2, 16777217//(select 2::float)",
+        )
+        .unwrap();
+    assert_eq!(
+        out.rows,
+        [vec![
+            Int(42),
+            Float(f32::INFINITY),
+            TinyInt(63),
+            Float(8388608.)
+        ]]
+    );
+}
+
+#[test]
+fn float_division_keeps_its_type_through_materialization() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(x float); insert into t values (1), (null);
+                create table u as select x / 0.3 as y from t",
+    )
+    .unwrap();
+    let out = db.execute_one("select y from u order by y").unwrap();
+    assert_eq!(out.rows, [vec![Float(1. / 0.3)], vec![Null]]);
+}
+
+#[test]
 fn projected_page_rejects_list_sort_keys() {
     let mut db = Session::default();
     db.execute_one("create table lists as select regexp_extract_all('ab','.') as xs from range(2)")

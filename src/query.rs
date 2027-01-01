@@ -1580,7 +1580,7 @@ impl Parser {
                 } else {
                     match self.expr(0, 0)? {
                         Expr::Column(None, name) => SortColumn::Name(name),
-                        Expr::Literal(value) => SortColumn::Position(
+                        Expr::Literal(value) | Expr::DecimalLiteral(value) => SortColumn::Position(
                             value
                                 .integer()
                                 .and_then(|n| usize::try_from(n).ok())

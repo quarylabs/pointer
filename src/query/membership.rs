@@ -47,7 +47,7 @@ impl ProjectionScope<'_> {
     fn projection_type(&self, expr: &Expr) -> Option<Type> {
         use super::{Item, Term};
         match expr {
-            Expr::Literal(v) => Some(v.ty()),
+            Expr::Literal(v) | Expr::DecimalLiteral(v) => Some(v.ty()),
             Expr::Cast(_, ty) => Some(*ty),
             Expr::Neg(x) if x.literal_expression() => {
                 let ty = self.projection_type(x)?;
@@ -70,6 +70,11 @@ impl ProjectionScope<'_> {
             }
             Expr::Binary(l, op, r) => {
                 let (left, right) = (self.inferred_type(l)?, self.inferred_type(r)?);
+                if l.binds_as_float(left.resolve(), op, right.resolve())
+                    || r.binds_as_float(right.resolve(), op, left.resolve())
+                {
+                    return Some(Type::Float);
+                }
                 let ty = Expr::binary_type(left.resolve(), op, right.resolve());
                 Some(if ty.integer() {
                     left.combine(right).resolve()
@@ -673,7 +678,8 @@ impl Predicate {
                     } else if probe != Value::Null {
                         matched |= probe.compare(&value)?.is_eq();
                         // Constant probes and filters can stop at the first match.
-                        if (filter || matches!(self.probe, Expr::Literal(_)))
+                        if (filter
+                            || matches!(self.probe, Expr::Literal(_) | Expr::DecimalLiteral(_)))
                             && matched
                             && matches!(self.candidates, Candidates::Expressions(_))
                         {

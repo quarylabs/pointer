@@ -7,6 +7,14 @@ fn row(sql: &str) -> Vec<Value> {
 }
 
 #[test]
+fn extract_binds_constant_group_before_evaluation() {
+    assert_eq!(
+        row("select regexp_extract('abcd', '(a)(b)(c)(d)', (0.35::float / 0.1)::int)"),
+        [Value::Text("d".into())]
+    );
+}
+
+#[test]
 fn matches_and_full_match() {
     use Value::{Bool, Null};
     assert_eq!(
