@@ -178,10 +178,16 @@ PERCENT_RANK returns DOUBLE: (rank − 1) / (partition size − 1), or zero
 for a singleton. Use a derived table to rank grouped results. Named windows
 and frames are not supported.
 
-QUALIFY filters ranked rows before outer ordering and LIMIT. It can reference
-input columns, explicit SELECT aliases and inline rankings not in the output.
+LEAD(value[, offset[, default]]) uses the same inline OVER syntax. Without
+ORDER BY it follows input order within each partition. The signed offset
+defaults to one. An out-of-partition target returns the current row's default
+(cast to the value type), or NULL if omitted. NULL offsets and NULL target
+values return NULL. IGNORE NULLS is not supported.
+
+QUALIFY filters window rows before outer ordering and LIMIT. It can reference
+input columns, explicit SELECT aliases and inline window functions not in the output.
 Input names take precedence over bare aliases; use alias.name to disambiguate.
-At least one ranking function must appear in this SELECT or its QUALIFY.
+At least one window function must appear in this SELECT or its QUALIFY.
 
 ```sql
 SELECT i FROM range(10) t(i)

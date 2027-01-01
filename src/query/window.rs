@@ -1,5 +1,5 @@
-use super::{Expr, Parser, Result, SortKey, Token, Type, Value};
-use crate::Row;
+use super::{Expr, Parser, Result, SortKey, Token, Value};
+use crate::{Binding, Row, Type};
 use std::cmp::Ordering;
 
 #[derive(Clone)]
@@ -75,11 +75,11 @@ impl Parser {
     }
 
     pub(crate) fn qualify_window(&mut self) -> Result<Option<usize>> {
-        // Disable capture inside OVER: ranking functions cannot be nested.
+        // Disable capture inside OVER: window functions cannot be nested.
         let Some(mut windows) = self.qualify_windows.take() else {
             return Ok(None);
         };
-        let slot = self.ranking_window()?.map(|window| {
+        let slot = self.window_function()?.map(|window| {
             windows.push(window);
             windows.len() - 1
         });
@@ -165,12 +165,10 @@ impl Qualify {
         columns: &[crate::Type],
         types: &[crate::Type],
     ) -> Result<()> {
+        let mut scope = Vec::new();
         for window in &mut self.windows {
-            for key in &mut window.keys {
-                key.column.bind(names, columns)?;
-            }
+            scope.push(window.bind(names, columns)?);
         }
-        let mut scope = self.windows.iter().map(Window::ty).collect::<Vec<_>>();
         scope.extend_from_slice(columns);
         scope.extend_from_slice(types);
         self.predicate
@@ -182,10 +180,10 @@ impl Qualify {
         input: &[&Row],
         output: &mut Vec<Row>,
         exprs: &[Expr],
-        ranks: &[usize],
+        window_slots: &[usize],
         project: impl Fn(&[Value]) -> Result<Row>,
     ) -> Result<()> {
-        // Predicate slots: unprojected ranks, source columns, then SELECT aliases.
+        // Predicate slots: unprojected windows, source columns, then SELECT aliases.
         let mut scope = Vec::new();
         let mut kept = 0;
         for (i, row) in input.iter().enumerate() {
@@ -196,7 +194,7 @@ impl Qualify {
             scope.extend_from_slice(&output[i]);
             if !self.predicate.matches(&mut |predicate, slots| {
                 for &slot in slots {
-                    if !ranks.contains(&slot) {
+                    if !window_slots.contains(&slot) {
                         scope[offset + slot] = exprs[slot].eval(row)?;
                     }
                 }
@@ -205,7 +203,7 @@ impl Qualify {
                 continue;
             }
             let mut values = project(row)?;
-            for &slot in ranks {
+            for &slot in window_slots {
                 values[slot] = output[i][slot].clone();
             }
             output[kept] = values;
@@ -222,23 +220,48 @@ enum Function {
     Rank,
     DenseRank,
     PercentRank,
+    Lead(Box<Lead>),
+}
+
+#[derive(Clone)]
+struct Lead {
+    value: Expr,
+    offset: Expr,
+    default: Expr,
 }
 
 #[derive(Clone)]
 pub(crate) struct Window {
     function: Function,
-    pub(super) keys: Vec<SortKey<Expr>>,
+    keys: Vec<SortKey<Expr>>,
     partition_len: usize,
 }
 
 impl Parser {
-    pub(super) fn ranking_window(&mut self) -> Result<Option<Window>> {
+    pub(super) fn window_function(&mut self) -> Result<Option<Window>> {
         let function = if self.function("row_number") {
             Function::RowNumber
         } else if self.function("rank") {
             Function::Rank
         } else if self.function("dense_rank") {
             Function::DenseRank
+        } else if self.function("lead") {
+            let value = self.expr(0, 0)?;
+            let offset = if self.eat(Token::Comma) {
+                self.expr(0, 0)?
+            } else {
+                Expr::Literal(Value::Int(1))
+            };
+            let default = if self.eat(Token::Comma) {
+                self.expr(0, 0)?
+            } else {
+                Expr::Literal(Value::Null)
+            };
+            Function::Lead(Box::new(Lead {
+                value,
+                offset,
+                default,
+            }))
         } else if self.function("percent_rank") {
             Function::PercentRank
         } else {
@@ -287,6 +310,21 @@ enum WindowKey {
 }
 
 impl WindowKey {
+    fn evaluate(expr: &Expr, rows: &[&Row]) -> Result<Self> {
+        if let Expr::Slot(i) = expr {
+            // The scan owns these values for the lifetime of the window.
+            return Ok(Self::Slot(*i));
+        }
+        let mut values = Vec::new();
+        values
+            .try_reserve_exact(rows.len())
+            .map_err(|_| "not enough memory for window keys")?;
+        for row in rows {
+            values.push(expr.eval(row)?);
+        }
+        Ok(Self::Computed(values))
+    }
+
     fn at<'a>(&'a self, rows: &[&'a Row], i: usize) -> &'a Value {
         match self {
             Self::Slot(slot) => &rows[i][*slot],
@@ -296,11 +334,37 @@ impl WindowKey {
 }
 
 impl Window {
-    pub(super) fn ty(&self) -> Type {
-        match self.function {
-            Function::PercentRank => Type::Double,
-            _ => Type::Int,
+    pub(super) fn bind(&mut self, names: &[Binding], columns: &[Type]) -> Result<Type> {
+        for key in &mut self.keys {
+            key.column.bind(names, columns)?;
         }
+        if let Function::Lead(lead) = &mut self.function {
+            lead.value.bind(names, columns)?;
+            lead.offset.bind(names, columns)?;
+            lead.default.bind(names, columns)?;
+            return Ok(lead.value.ty(columns));
+        }
+        Ok(if matches!(self.function, Function::PercentRank) {
+            Type::Double
+        } else {
+            Type::Int
+        })
+    }
+
+    pub(super) fn is_lead(&self) -> bool {
+        matches!(self.function, Function::Lead(_))
+    }
+
+    pub(super) fn simple_lead(&self) -> Option<(&str, i64)> {
+        if self.keys.is_empty()
+            && let Function::Lead(lead) = &self.function
+            && let Expr::Column(None, column) = &lead.value
+            && let Expr::Literal(offset) = &lead.offset
+            && matches!(lead.default, Expr::Literal(Value::Null))
+        {
+            return Some((column, offset.integer()?.try_into().ok()?));
+        }
+        None
     }
 
     pub(super) fn apply(
@@ -314,19 +378,7 @@ impl Window {
         let mut keys = Vec::new();
         for key in self.keys {
             let ty = key.column.ty(columns);
-            let values = if let Expr::Slot(i) = &key.column {
-                // The scan already owns these values for the lifetime of the window.
-                WindowKey::Slot(*i)
-            } else {
-                let mut values = Vec::new();
-                values
-                    .try_reserve_exact(rows.len())
-                    .map_err(|_| "not enough memory for window keys")?;
-                for row in rows {
-                    values.push(key.column.eval(row)?);
-                }
-                WindowKey::Computed(values)
-            };
+            let values = WindowKey::evaluate(&key.column, rows)?;
             let mut sample = None;
             for i in 0..rows.len() {
                 let value = values.at(rows, i);
@@ -346,13 +398,39 @@ impl Window {
                 .find(|ord| !ord.is_eq())
                 .unwrap_or(Ordering::Equal)
         };
-        // Stable ties use input order for ROW_NUMBER, never for peer equality.
+        // Input order breaks ties for ROW_NUMBER and LEAD, not peer equality.
         let mut indices = Vec::new();
         indices
             .try_reserve_exact(rows.len())
             .map_err(|_| "not enough memory for window order")?;
         indices.extend(0..rows.len());
         indices.sort_unstable_by(|&a, &b| compare(a, b, keys.len()).then_with(|| a.cmp(&b)));
+        if let Function::Lead(lead) = self.function {
+            let ty = lead.value.ty(columns);
+            let values = WindowKey::evaluate(&lead.value, rows)?;
+            for partition in indices.chunk_by(|&a, &b| compare(a, b, self.partition_len).is_eq()) {
+                for (pos, &index) in partition.iter().enumerate() {
+                    let offset = lead.offset.eval(rows[index])?.cast(Type::BigInt)?;
+                    let default = match lead.default.eval(rows[index])? {
+                        value
+                            if ty == Type::Bool
+                                && (value.ty().integer()
+                                    || matches!(value.ty(), Type::Float | Type::Double)) =>
+                        {
+                            Value::Bool(value.real()? != 0.0)
+                        }
+                        value => super::membership::coerce(value, ty)?,
+                    };
+                    output[index][slot] = match offset {
+                        Value::BigInt(n) => shifted(pos, n)
+                            .and_then(|target| partition.get(target))
+                            .map_or(default, |&target| values.at(rows, target).clone()),
+                        _ => Value::Null,
+                    };
+                }
+            }
+            return Ok(());
+        }
         for partition in indices.chunk_by(|&a, &b| compare(a, b, self.partition_len).is_eq()) {
             let mut peer_start = 0;
             let mut dense = 1;
@@ -365,6 +443,7 @@ impl Window {
                     Function::RowNumber => pos + 1,
                     Function::Rank => peer_start + 1,
                     Function::DenseRank => dense,
+                    Function::Lead(_) => unreachable!(),
                     Function::PercentRank => {
                         output[index][slot] = Value::Real(if partition.len() == 1 {
                             0.0
@@ -380,4 +459,8 @@ impl Window {
         }
         Ok(())
     }
+}
+
+pub(super) fn shifted(position: usize, offset: i64) -> Option<usize> {
+    usize::try_from(position as i128 + i128::from(offset)).ok()
 }
