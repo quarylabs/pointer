@@ -111,7 +111,12 @@ and optional ESCAPE. Patterns match the entire value: `_` consumes one
 Unicode scalar, `%` any sequence. ESCAPE takes one byte or an empty string
 to disable escaping (the default). ILIKE uses simple lowercase, not collation.
 Each comma-separated source can chain CROSS JOIN or INNER, LEFT, RIGHT,
-FULL, SEMI and ANTI JOIN with ON or USING (key, ...). Nested loops test candidate pairs before
+FULL, SEMI and ANTI JOIN with ON or USING (key, ...).
+ASOF [INNER] JOIN and ASOF LEFT [OUTER] JOIN require one ON
+inequality between left and right expressions. Among rows satisfying the
+whole condition, left > or >= right picks the greatest right key, while
+< or <= picks the least. Ties keep the first eligible input row.
+The same candidate product cap applies. Nested loops test candidate pairs before
 outer join NULL padding and WHERE filtering. SEMI and ANTI return only left
 columns. NATURAL joins use all shared visible column names as USING keys
 and require at least one shared name. USING matches all listed keys by equality and emits each key once

@@ -688,12 +688,149 @@ enum Condition {
 #[derive(Clone, Copy, PartialEq)]
 enum Join {
     Cross,
+    AsofInner,
+    AsofLeft,
     Inner,
     Left,
     Right,
     Full,
     Semi,
     Anti,
+}
+
+struct AsofKey<'a> {
+    left: &'a Expr,
+    right: &'a Expr,
+    op: Token,
+    prefer: std::cmp::Ordering,
+    before: Vec<&'a Expr>,
+    after: Vec<&'a Expr>,
+}
+
+impl<'a> AsofKey<'a> {
+    fn bind(predicate: &'a Expr, width: usize) -> Result<Self> {
+        fn flatten<'a>(expr: &'a Expr, terms: &mut Vec<&'a Expr>) {
+            if let Expr::And(l, r) = expr {
+                flatten(l, terms);
+                flatten(r, terms);
+            } else {
+                terms.push(expr);
+            }
+        }
+        let mut terms = vec![];
+        flatten(predicate, &mut terms);
+        let mut key = None;
+        for (i, &term) in terms.iter().enumerate() {
+            if let Some(parts) = Self::ordering(term, width) {
+                if key.is_some() {
+                    return Err("multiple ASOF inequalities".into());
+                }
+                key = Some((i, parts));
+            }
+        }
+        let (i, (left, op, right)) = key.ok_or("missing ASOF inequality")?;
+        let after = terms.split_off(i + 1);
+        terms.pop();
+        let prefer = if matches!(op, Token::Gt | Token::GtEq) {
+            std::cmp::Ordering::Greater
+        } else {
+            std::cmp::Ordering::Less
+        };
+        Ok(Self {
+            left,
+            right,
+            op,
+            prefer,
+            before: terms,
+            after,
+        })
+    }
+
+    fn ordering(expr: &'a Expr, width: usize) -> Option<(&'a Expr, Token, &'a Expr)> {
+        let Expr::Binary(l, op, r) = expr else {
+            return None;
+        };
+        let reversed = match op {
+            Token::Gt => Token::Lt,
+            Token::GtEq => Token::LtEq,
+            Token::Lt => Token::Gt,
+            Token::LtEq => Token::GtEq,
+            _ => return None,
+        };
+        // Track both inputs in one pass; a constant alone cannot order matches.
+        fn sides(expr: &Expr, width: usize) -> (bool, bool) {
+            let left = std::cell::Cell::new(false);
+            let right = std::cell::Cell::new(false);
+            expr.all_nodes(&|node| {
+                if let Expr::Slot(slot) = node {
+                    if *slot < width {
+                        left.set(true);
+                    } else {
+                        right.set(true);
+                    }
+                }
+                !(left.get() && right.get())
+            });
+            (left.get(), right.get())
+        }
+        match (sides(l, width), sides(r, width)) {
+            ((true, false), (false, true)) => Some((l, op.clone(), r)),
+            ((false, true), (true, false)) => Some((r, reversed, l)),
+            _ => None,
+        }
+    }
+
+    fn matches(terms: &[&Expr], row: &[Value]) -> Result<bool> {
+        for term in terms {
+            if !term.matches_filter(row, false)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn nearest<'r>(
+        &self,
+        left: &mut super::Row,
+        right: &'r [super::Row],
+        keys: &mut [Option<Value>],
+    ) -> Result<Option<&'r super::Row>> {
+        fn cached<'a>(
+            slot: &'a mut Option<Value>,
+            expr: &Expr,
+            row: &[Value],
+        ) -> Result<&'a Value> {
+            Ok(match slot {
+                Some(value) => value,
+                None => slot.insert(expr.eval(row)?),
+            })
+        }
+
+        let width = left.len();
+        let mut probe = None;
+        let mut best: Option<(&Value, &super::Row)> = None;
+        for (row, slot) in right.iter().zip(keys) {
+            left.extend_from_slice(row);
+            // Cache by input row, but only once earlier conjuncts have passed.
+            if Self::matches(&self.before, left)? {
+                let bound = cached(&mut probe, self.left, left)?;
+                let candidate = cached(slot, self.right, left)?;
+                if bound.binary(&self.op, candidate)? == Value::Bool(true)
+                    && Self::matches(&self.after, left)?
+                {
+                    let better = match best {
+                        None => true,
+                        Some((current, _)) => candidate.compare(current)? == self.prefer,
+                    };
+                    if better {
+                        best = Some((candidate, row));
+                    }
+                }
+            }
+            left.truncate(width);
+        }
+        Ok(best.map(|(_, row)| row))
+    }
 }
 
 fn copy_scan(rows: &[super::Row]) -> std::result::Result<Vec<super::Row>, TryReserveError> {
@@ -811,6 +948,27 @@ impl Input<'_> {
         }
         if self.rows.len().saturating_mul(right.rows.len()) > MAX_PRODUCT_ROWS {
             return Err("cross product limit".into());
+        }
+        if matches!(kind, Join::AsofInner | Join::AsofLeft) {
+            let predicate = predicates.first().ok_or("ASOF requires ON")?;
+            let key = AsofKey::bind(predicate, left_width)?;
+            if self.rows.is_empty() {
+                return Ok(());
+            }
+            let mut keys = vec![None; right.rows.len()];
+            let mut rows = vec![];
+            for mut left in std::mem::take(&mut self.rows).into_owned() {
+                if let Some(r) = key.nearest(&mut left, &right.rows, &mut keys)? {
+                    left.extend_from_slice(r);
+                } else if kind == Join::AsofLeft {
+                    left.resize(left_width + right_width, Value::Null);
+                } else {
+                    continue;
+                }
+                rows.push(left);
+            }
+            self.rows = Cow::Owned(rows);
+            return Ok(());
         }
         let mut rows = vec![];
         let mut matched_right = vec![false; right.rows.len()];
@@ -1715,7 +1873,7 @@ impl Parser {
     fn join_condition(&mut self, kind: Join) -> Result<Condition> {
         Ok(if kind == Join::Cross {
             Condition::Cross
-        } else if self.keyword("using") {
+        } else if !matches!(kind, Join::AsofInner | Join::AsofLeft) && self.keyword("using") {
             self.expect(Token::LParen)?;
             let mut keys = vec![];
             let mut seen = HashSet::new();
@@ -1736,6 +1894,17 @@ impl Parser {
         })
     }
     fn join_kind(&mut self) -> Result<Option<Join>> {
+        if self.keyword("asof") {
+            let kind = if self.keyword("left") {
+                self.keyword("outer");
+                Join::AsofLeft
+            } else {
+                self.keyword("inner");
+                Join::AsofInner
+            };
+            self.require("join")?;
+            return Ok(Some(kind));
+        }
         if self.keyword("join") {
             return Ok(Some(Join::Inner));
         }
