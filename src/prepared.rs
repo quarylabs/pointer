@@ -1,4 +1,5 @@
-use super::variables::Lookups;
+use super::query::{Query, Statement};
+use super::variables::{Action as SqlAction, Lookups};
 use super::{Command, Expr, Output, Parser, Result, Session, Token, Type, Value};
 use std::{
     collections::HashMap,
@@ -15,7 +16,7 @@ pub(super) struct Parameters {
 }
 
 pub(super) enum Action {
-    Prepare(String, Template),
+    Prepare(String, Template, Option<Box<Query>>),
     Execute(
         String,
         Vec<(Option<String>, Expr)>,
@@ -58,6 +59,19 @@ impl Template {
             parser.bind_error.map_or(command, Command::BindError),
             parser.parameters.unwrap(),
         ))
+    }
+}
+
+// Leave runtime slots unbound until EXECUTE initializes them.
+fn static_query(command: Command, params: Parameters) -> Option<Box<Query>> {
+    if let Command::Sql(action, None, _, lookups) = command
+        && params.slots.is_empty()
+        && lookups.is_empty()
+        && let SqlAction::Statement(Statement::Read(query)) = *action
+    {
+        Some(Box::new(query))
+    } else {
+        None
     }
 }
 
@@ -117,12 +131,13 @@ impl Parser {
                 tokens: self.tokens.by_ref().take(len).collect(),
                 integer_division: None,
             };
-            if let (Command::BindError(message), _) =
-                template.instantiate(None, self.random.clone())?
-            {
+            // Binding VALUES can reserve random streams. Only EXECUTE owns session draws.
+            let (command, params) = template.instantiate(None, Default::default())?;
+            if let Command::BindError(message) = command {
                 self.bind_error = Some(message);
             }
-            return Ok(Some(Action::Prepare(name, template)));
+            let query = static_query(command, params);
+            return Ok(Some(Action::Prepare(name, template, query)));
         }
         if self.keyword("deallocate") {
             self.keyword("prepare");
@@ -161,14 +176,21 @@ impl Parser {
 impl Session {
     pub(super) fn run_prepared(&mut self, action: Action) -> Result<Output> {
         match action {
-            Action::Prepare(name, mut template) => {
+            Action::Prepare(name, mut template, mut query) => {
                 // Rebuilding the AST must not reinterpret operators under EXECUTE's settings.
                 template.integer_division = Some(matches!(
                     self.division_mode(),
                     super::variables::DivisionMode::Integer
                 ));
                 if template.tokens.contains(&Token::Div) {
-                    template.instantiate(None, self.random.clone())?;
+                    let (command, params) = template.instantiate(None, Default::default())?;
+                    if let Command::BindError(message) = command {
+                        return Err(message.into());
+                    }
+                    query = static_query(command, params);
+                }
+                if let Some(query) = query {
+                    self.with_catalog(true, |catalog, _| catalog.bind_query(*query))?;
                 }
                 self.prepared.insert(name, template);
             }

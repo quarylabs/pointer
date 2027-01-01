@@ -1,6 +1,108 @@
 use pointer::{Session, Value::*};
 
 #[test]
+fn prepare_binds_reads_before_replacing_a_statement() {
+    let mut db = Session::default();
+    db.execute(
+        "begin; create table t(i int, s varchar);
+         prepare p as select sum(i) from t;
+         insert into t values (7, 'seven'); commit",
+    )
+    .unwrap();
+    for query in [
+        "select sum('bad')",
+        "select sum(missing / 2) from t",
+        "select sum(s) from t",
+        "from t select sum(missing)",
+        "select missing from (values (1)) t(i)",
+        "select sum(i) from absent",
+        "select sum(i) from (select missing from t) d(i)",
+    ] {
+        let error = db.execute_one(query).unwrap_err();
+        assert_eq!(
+            db.execute_one(&format!("prepare p as {query}"))
+                .unwrap_err()
+                .to_string(),
+            error.to_string(),
+            "{query}"
+        );
+    }
+    assert_eq!(
+        db.execute_one("execute p").unwrap().rows,
+        [vec![HugeInt(7)]]
+    );
+    db.execute_one("drop table t").unwrap();
+    assert!(db.execute_one("execute p").is_err());
+}
+
+#[test]
+fn prepared_aggregate_uses_the_captured_division_mode() {
+    let mut db = Session::default();
+    db.execute(
+        "prepare setting_only as select current_setting('integer_division');
+         prepare mixed as select current_setting('integer_division'), 3/2;
+         set integer_division=true",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("execute setting_only").unwrap().rows,
+        [vec![Bool(true)]]
+    );
+    assert_eq!(
+        db.execute_one("execute mixed").unwrap().rows,
+        [vec![Bool(true), Real(1.5)]]
+    );
+    db.execute("prepare p as select sum(3/2); reset integer_division")
+        .unwrap();
+    assert_eq!(
+        db.execute_one("execute p").unwrap().rows,
+        [vec![HugeInt(1)]]
+    );
+}
+
+#[test]
+fn prepare_does_not_reserve_session_random_streams() {
+    let mut db = Session::default();
+    let result = db
+        .execute(
+            "select setseed(0.42); prepare p as values (random());
+             select random(); execute p",
+        )
+        .unwrap();
+    assert_eq!(result[2].rows, [vec![Real(0.747204143391125)]]);
+    assert_eq!(result[3].rows, [vec![Real(0.44176862017860546)]]);
+}
+
+#[test]
+fn prepare_defers_values_and_runtime_types() {
+    let mut db = Session::default();
+    for query in [
+        "select sum('bad'::int)",
+        "select sum(i) from (values ('bad'::int)) t(i)",
+        "select sum(i) from range('bad'::int) t(i)",
+        "select 1 limit 'bad'::int",
+    ] {
+        db.execute_one(&format!("prepare p as {query}")).unwrap();
+        assert!(db.execute_one("execute p").is_err(), "{query}");
+    }
+    db.execute(
+        "prepare p as select sum(?);
+         prepare q as select sum(getvariable('v'));
+         set variable v = 3",
+    )
+    .unwrap();
+    assert!(db.execute_one("execute p('bad')").is_err());
+    assert_eq!(
+        db.execute_one("execute p(2)").unwrap().rows,
+        [vec![HugeInt(2)]]
+    );
+    assert_eq!(
+        db.execute_one("execute q").unwrap().rows,
+        [vec![HugeInt(3)]]
+    );
+}
+
+#[test]
 fn insert_values_wrappers_are_not_target_columns() {
     let mut db = Session::default();
     db.execute(
@@ -156,6 +258,12 @@ fn settings_are_fresh_for_both_arguments_and_body() {
         .unwrap();
     assert_eq!(out[2].rows, [vec![Int(1), Int(1)]]);
     assert_eq!(out[4].rows, [vec![Int(2), Int(2)]]);
+    db.execute("prepare q as select sum(-current_setting('threads')); set threads=1")
+        .unwrap();
+    assert_eq!(
+        db.execute_one("execute q").unwrap().rows,
+        [vec![HugeInt(-1)]]
+    );
 }
 
 #[test]
