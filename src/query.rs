@@ -205,6 +205,7 @@ pub(super) enum Statement {
 enum Destination<'a> {
     Read,
     Insert,
+    DirectInsert(&'a Table, Option<&'a [usize]>),
     Exists {
         keys: Vec<&'a SortKey>,
         needs_order: bool,
@@ -2217,7 +2218,13 @@ impl Catalog {
                 {
                     return Ok(output);
                 }
-                let data = self.scoped_query(q, self, Destination::Insert, None)?.data;
+                let target = self
+                    .tables
+                    .get(&name)
+                    .ok_or_else(|| format!("unknown table {name}"))?;
+                let slots = target.insert_slots(columns)?;
+                let destination = Destination::DirectInsert(&target.table, slots.as_deref());
+                let data = self.scoped_query(q, self, destination, None)?.data;
                 let table = self
                     .tables
                     .get_mut(&name)
@@ -2228,7 +2235,7 @@ impl Catalog {
                     output,
                 } = table.prepare_insert(
                     alias.as_deref().unwrap_or(&name),
-                    columns,
+                    slots,
                     data,
                     conflict,
                     returning,
@@ -2276,6 +2283,11 @@ impl Catalog {
             return scope.scoped_query(q, catalog, destination, outer_aliases);
         }
         if !q.ctes.is_empty() {
+            // WITH binds VALUES as a query before converting rows for INSERT.
+            let destination = match destination {
+                Destination::DirectInsert(..) => Destination::Insert,
+                other => other,
+            };
             return self.with_scope(&mut q, catalog)?.scoped_query(
                 q,
                 catalog,
@@ -2283,7 +2295,14 @@ impl Catalog {
                 outer_aliases,
             );
         }
-        let inserting = matches!(destination, Destination::Insert);
+        let inserting = matches!(
+            destination,
+            Destination::Insert | Destination::DirectInsert(..)
+        );
+        let insert = match destination {
+            Destination::DirectInsert(table, slots) => Some((table, slots)),
+            _ => None,
+        };
         let (required, needs_order) = match destination {
             Destination::Exists {
                 mut keys,
@@ -2442,7 +2461,12 @@ impl Catalog {
                             keys: keys.clone(),
                             needs_order,
                         },
-                        None => Destination::Read,
+                        None => match insert {
+                            Some((table, slots)) if !union => {
+                                Destination::DirectInsert(table, slots)
+                            }
+                            _ => Destination::Read,
+                        },
                     };
                     self.scoped_query(*query, catalog, inner, Some(&mut grouped_aliases))?
                 }
@@ -2491,7 +2515,20 @@ impl Catalog {
                         names: (0..width).map(|i| format!("col{i}")).collect(),
                         rows: vec![],
                     };
-                    if !self.schema_only && (!standalone || limit != Some(0)) {
+                    // Direct INSERT VALUES binds names and types before ORDER BY and LIMIT.
+                    let direct = insert.filter(|_| !union);
+                    if let Some((target, slots)) = direct {
+                        if slots.map_or(target.types.len(), <[usize]>::len) != width {
+                            return Err("wrong insert width".into());
+                        }
+                        for (i, ty) in types.iter_mut().enumerate() {
+                            let slot = slots.map_or(i, |slots| slots[i]);
+                            *ty = target.types[slot];
+                            data.names[i].clone_from(&target.data.names[slot]);
+                        }
+                    }
+                    if !self.schema_only && (limit != Some(0) || !(standalone || direct.is_some()))
+                    {
                         for row in rows {
                             data.rows
                                 .push(row.iter().map(|x| x.eval(&[])).collect::<Result<_>>()?);
@@ -2499,7 +2536,18 @@ impl Catalog {
                     }
                     // Cast to the final width before sorting. Ordinary UNION combines
                     // branch types first; IN resolves each branch independently.
-                    if !union || q.membership {
+                    if direct.is_some() {
+                        for row in &mut data.rows {
+                            for (value, &ty) in row.iter_mut().zip(&types) {
+                                if value.ty() != ty {
+                                    *value = membership::coerce(
+                                        std::mem::replace(value, Value::Null),
+                                        ty,
+                                    )?;
+                                }
+                            }
+                        }
+                    } else if !union || q.membership {
                         coerce_input_rows(&types, &mut data.rows, q.membership, &numeric_strings)?;
                     }
                     Table { types, data }
