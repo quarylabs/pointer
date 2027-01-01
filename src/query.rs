@@ -226,6 +226,7 @@ struct SelectProjection<'a> {
     hidden_group: &'a mut Option<String>,
     sort_exprs: &'a mut Vec<Expr>,
     mode: Projection<'a>,
+    projected: HashMap<usize, Vec<membership::Input>>,
     deferred: Vec<membership::Input>,
 }
 
@@ -338,6 +339,25 @@ enum SortColumn {
 }
 
 impl SortKey {
+    fn orders_item(
+        &self,
+        sort_exprs: &[Expr],
+        alias: Option<&str>,
+        slot: Option<usize>,
+    ) -> Option<bool> {
+        match &self.column {
+            SortColumn::All => Some(true),
+            SortColumn::Expression(i) => {
+                Some(alias.is_some_and(|a| sort_exprs[*i].references_alias(a)))
+            }
+            SortColumn::Position(n) => Some(*n == slot? + 1),
+            SortColumn::Name(name) => Some(match alias {
+                Some(a) => a.eq_ignore_ascii_case(name),
+                None => *name == format!("expr{}", slot?),
+            }),
+        }
+    }
+
     fn resolve(
         &self,
         branches: &[Vec<String>],
@@ -2280,6 +2300,7 @@ impl Catalog {
             _ => (None, false),
         };
         let mut deferred = HashMap::<usize, Vec<_>>::new();
+        let mut projected = HashMap::<usize, Vec<_>>::new();
         for mut input in std::mem::take(&mut q.inputs) {
             if let (Some(keys), Some(index), [Term::Select { items, .. }]) =
                 (&required, input.projected, q.terms.as_slice())
@@ -2289,23 +2310,26 @@ impl Catalog {
                         .iter()
                         .any(|key| matches!(key.column, SortColumn::Expression(_)));
                 } else {
-                    let alias = items[index].alias();
-                    // A preceding wildcard can shift the output ordinal.
+                    // Finish independent subqueries before allocating the outer scan.
+                    // Only defer decisions that need an expanded wildcard width.
                     let shifted = items[..index]
                         .iter()
                         .any(|item| matches!(item, Item::Star | Item::QualifiedStar(_)));
-                    let ordered = keys.iter().any(|key| match &key.column {
-                        SortColumn::All => true,
-                        // Only explicit aliases can be referenced inside a scalar key.
-                        SortColumn::Expression(i) => {
-                            alias.is_some_and(|a| q.sort_exprs[*i].references_alias(a))
+                    let alias = items[index].alias();
+                    let mut depends_on_slot = false;
+                    let ordered = keys.iter().any(|key| {
+                        match key.orders_item(&q.sort_exprs, alias, (!shifted).then_some(index)) {
+                            Some(ordered) => ordered,
+                            None => {
+                                depends_on_slot = true;
+                                false
+                            }
                         }
-                        SortColumn::Position(n) => *n == index + 1 || (shifted && *n > index),
-                        SortColumn::Name(name) => alias.map_or_else(
-                            || shifted || *name == format!("expr{index}"),
-                            |a| a.eq_ignore_ascii_case(name),
-                        ),
                     });
+                    if !ordered && depends_on_slot {
+                        projected.entry(index).or_default().push(input);
+                        continue;
+                    }
                     input.unused |= !ordered;
                 }
             }
@@ -2512,6 +2536,7 @@ impl Catalog {
                             order: if union { &[] } else { &q.order },
                             hidden_group: &mut hidden_group,
                             mode: projection,
+                            projected: std::mem::take(&mut projected),
                             sort_exprs: &mut q.sort_exprs,
                             deferred: deferred.remove(&index).unwrap_or_default(),
                         },
@@ -2763,6 +2788,7 @@ impl Catalog {
         SelectProjection {
             catalog,
             mode: projection,
+            mut projected,
             sort_exprs,
             deferred,
             order,
@@ -2839,7 +2865,19 @@ impl Catalog {
         let mut aggregates = vec![];
         let mut windows = vec![];
         let mut aliases = vec![];
-        for item in items {
+        for (index, item) in items.into_iter().enumerate() {
+            if let Projection::Exists { order: keys, .. } = projection
+                && let Some(inputs) = projected.remove(&index)
+            {
+                let ordered = keys.iter().any(|key| {
+                    key.orders_item(sort_exprs, item.alias(), Some(exprs.len())) == Some(true)
+                });
+                for mut input in inputs {
+                    input.unused |= !ordered;
+                    input.resolve_fallback(&names, &columns)?;
+                    input.materialize(self, catalog)?;
+                }
+            }
             if (qualify.is_some() || !sort_exprs.is_empty())
                 && let Item::Window(_, Some(alias)) | Item::Expression(_, Some(alias)) = &item
             {

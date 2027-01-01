@@ -322,6 +322,33 @@ fn exists_prunes_only_unreferenced_scalar_inputs() {
 }
 
 #[test]
+fn exists_orders_by_expanded_wildcard_positions() {
+    let mut db = Session::default();
+    let sql = "select exists(select *, (select i from range(2) s(i))
+               from (values (1,2)) t(a,b) order by 2 offset 0)";
+    for query in [
+        sql.to_owned(),
+        sql.replace("by 2", "by b"),
+        sql.replace("*,", "t.*, t.*,").replace("by 2", "by 4"),
+    ] {
+        assert_eq!(db.execute_one(&query).unwrap().rows, [vec![Bool(true)]]);
+    }
+    for key in ["3", "all"] {
+        let query = sql.replace("by 2", &format!("by {key}"));
+        assert!(
+            db.execute_one(&query)
+                .unwrap_err()
+                .contains("More than one row")
+        );
+    }
+    assert_eq!(
+        db.execute_one(&sql.replace("select i from", "select missing from"))
+            .unwrap_err(),
+        "unknown column missing"
+    );
+}
+
+#[test]
 fn exists_aggregate_order_ordinals() {
     let mut db = Session::default();
     for key in ["1", "2", "2 desc", "1, 2", "all"] {
