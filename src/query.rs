@@ -3325,6 +3325,14 @@ impl Catalog {
             Cow::Owned(rows) => rows.into_iter().try_for_each(|row| visit(&row))?,
         }
         for (i, agg, _) in aggregates {
+            if let AggregateKind::Reduce(Reduction::GeoMean { counts }) = &agg.kind {
+                for (group, row) in out.rows.iter_mut().enumerate() {
+                    if let Value::Real(sum) = row[i] {
+                        row[i] = Value::Real((sum / counts[group] as f64).exp());
+                    }
+                }
+                continue;
+            }
             if let AggregateKind::Reduce(Reduction::StddevSamp(samples)) = &agg.kind {
                 for (row, sample) in out.rows.iter_mut().zip(samples) {
                     row[i] = sample.stddev();

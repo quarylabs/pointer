@@ -46,6 +46,9 @@ pub(crate) enum Reduction {
         counts: Vec<usize>,
         integer: bool,
     },
+    GeoMean {
+        counts: Vec<usize>,
+    },
     WeightedAvg {
         weight: Box<Expr>,
         denominator: Option<Box<(Expr, Expr)>>,
@@ -240,6 +243,8 @@ impl Parser {
                 counts: vec![],
                 integer: false,
             }
+        } else if self.function("geomean") || self.function("geometric_mean") {
+            Reduction::GeoMean { counts: vec![] }
         } else if self.function("stddev_samp") {
             Reduction::StddevSamp(vec![])
         } else if self.function("first") || self.function("arbitrary") {
@@ -303,7 +308,7 @@ impl Parser {
 impl Reduction {
     pub(super) fn bind_type(&mut self, input: Type) -> Result<Type> {
         match self {
-            Self::WeightedAvg { .. } | Self::StddevSamp(_) => {
+            Self::WeightedAvg { .. } | Self::StddevSamp(_) | Self::GeoMean { .. } => {
                 check_numeric(input)?;
                 Ok(Type::Double)
             }
@@ -379,6 +384,19 @@ impl Reduction {
                 }
             }
             _ if value == Value::Null => (),
+            Self::GeoMean { counts } => {
+                // DuckDB expands GEOMEAN to exp(avg(ln(x))), including IEEE zero and NaN.
+                let log = value.real()?.ln();
+                if group >= counts.len() {
+                    counts.resize(group + 1, 0);
+                }
+                counts[group] += 1;
+                match state {
+                    Value::Null => *state = Value::Real(log),
+                    Value::Real(sum) => *sum += log,
+                    _ => unreachable!(),
+                }
+            }
             Self::StddevSamp(samples) => {
                 if group >= samples.len() {
                     samples.resize_with(group + 1, Sample::default);
