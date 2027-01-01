@@ -1,6 +1,7 @@
 mod conflict;
 use super::constraint::{Constraint, Definition};
-use super::{Catalog, Expr, Output, Parser, Result, Table, Token, Type, Value};
+use super::{Catalog, Expr, Output, Parser, Query, Result, Table, Term, Token, Type, Value};
+use crate::variables::Writer;
 pub(crate) use conflict::ConflictClause;
 
 use std::sync::{Arc, OnceLock};
@@ -13,11 +14,10 @@ pub(crate) struct StoredTable {
     versions: OnceLock<Vec<(u64, u64)>>,
     next_id: u64,
     pub(super) table: Table,
-    pub(super) defaults: Vec<Value>,
+    pub(super) defaults: Vec<ColumnDefault>,
     pub(super) constraints: Vec<Constraint>,
     pub(super) display_name: String,
     pub(super) column_names: Vec<String>,
-    pub(super) default_sql: Vec<Option<String>>,
 }
 
 pub(crate) enum Returning {
@@ -118,7 +118,7 @@ impl Projection {
 pub(crate) enum Mutation {
     AddPrimary(Definition),
     Update {
-        assignments: Vec<(String, Expr)>,
+        assignments: Vec<(String, Option<Expr>)>,
         alias: Option<String>,
         sources: Vec<super::FromItem>,
         filter: Option<Expr>,
@@ -138,17 +138,27 @@ pub(crate) enum Mutation {
     Add {
         column: String,
         ty: Type,
-        default: Option<Expr>,
+        default: Option<DefaultExpr>,
         if_missing: bool,
     },
     DropColumn(String),
     ChangeType(String, Type, Option<Expr>),
-    Default(String, Option<Expr>),
+    Default(String, Option<DefaultExpr>),
 }
 
 impl Parser {
-    pub(super) fn column_default(&mut self) -> Result<Option<Expr>> {
-        self.keyword("default").then(|| self.expr(0, 0)).transpose()
+    pub(super) fn column_default(&mut self) -> Result<Option<DefaultExpr>> {
+        if !self.keyword("default") {
+            return Ok(None);
+        }
+        let variables = self.lookups.variable_count();
+        self.in_column_default = true;
+        let expr = self.expr(0, 0)?;
+        self.in_column_default = false;
+        Ok(Some(DefaultExpr {
+            uses_variables: self.lookups.variable_count() != variables,
+            expr,
+        }))
     }
 
     pub(super) fn alter(&mut self) -> Result<Mutation> {
@@ -205,28 +215,97 @@ impl Parser {
     }
 }
 
-pub(super) fn default_value(expr: Option<Expr>, ty: Type) -> Result<(Value, Option<String>)> {
-    match expr {
-        Some(mut x) => {
-            // Binding can fold away casts needed to replay the default.
-            let sql = x.default_sql()?;
-            x.bind(&[], &[])?;
-            let value = x.eval(&[])?;
-            // Validate now, but preserve the constant if the column later changes type.
-            value.clone().cast(ty)?;
-            Ok((value, Some(sql)))
+pub(crate) struct DefaultExpr {
+    expr: Expr,
+    uses_variables: bool,
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub(super) enum ColumnDefault {
+    Absent,
+    Constant(Value, String),
+    Variable(String),
+}
+
+impl ColumnDefault {
+    pub(super) fn sql(&self) -> Option<String> {
+        match self {
+            Self::Absent => None,
+            Self::Constant(_, sql) | Self::Variable(sql) => Some(sql.clone()),
         }
-        None => Ok((Value::Null, None)),
     }
+
+    fn resolve(&self, context: Writer<'_>) -> Result<Value> {
+        self.expression(context)?.eval_constant()
+    }
+
+    fn expression(&self, context: Writer<'_>) -> Result<Expr> {
+        match self {
+            Self::Absent => Ok(Expr::Literal(Value::Null)),
+            Self::Constant(value, _) => Ok(Expr::Literal(value.clone())),
+            Self::Variable(sql) => {
+                // Binding consumes the AST and fills one-shot variable slots.
+                // Rebuild only the stored expression, never a statement or a value as SQL.
+                let mut parser = context.default_parser(sql)?;
+                let expr = parser.expr(0, 0)?;
+                parser.expect(Token::EOF)?;
+                parser.lookups.resolve(context.variables)?;
+                Ok(expr)
+            }
+        }
+    }
+}
+
+pub(super) fn default_value(default: Option<DefaultExpr>, ty: Type) -> Result<ColumnDefault> {
+    let Some(DefaultExpr {
+        mut expr,
+        uses_variables,
+    }) = default
+    else {
+        return Ok(ColumnDefault::Absent);
+    };
+    // Binding can fold away casts needed to replay the default.
+    let sql = expr.default_sql()?;
+    if uses_variables {
+        // The writer's variables determine conditional result types.
+        return Ok(ColumnDefault::Variable(sql));
+    }
+    if !expr.all_nodes(&|e| !matches!(e, Expr::Variable(..) | Expr::Setting(..))) {
+        // Settings have fixed types, but only the writer knows their values.
+        expr.bind(&[], &[])?;
+        let numeric = |arg: &Expr| {
+            !matches!(arg.ty(&[]), Type::Bool | Type::TextList | Type::Text)
+                || matches!(arg, Expr::Literal(Value::Text(_)))
+        };
+        if !expr.all_nodes(&|node| match node {
+            Expr::Neg(x) | Expr::Abs(x) | Expr::Floor(x) => numeric(x),
+            Expr::Binary(
+                l,
+                Token::Plus
+                | Token::Minus
+                | Token::Mul
+                | Token::Div
+                | Token::DuckIntDiv
+                | Token::Mod,
+                r,
+            ) => numeric(l) && numeric(r),
+            _ => true,
+        }) {
+            return Err("expected number".into());
+        }
+        return Ok(ColumnDefault::Variable(sql));
+    }
+    let value = expr.eval_constant()?;
+    value.clone().cast(ty)?;
+    Ok(ColumnDefault::Constant(value, sql))
 }
 
 impl StoredTable {
     pub(super) fn new(
         display_name: String,
         mut table: Table,
-        defaults: Vec<(Value, Option<String>)>,
+        defaults: Vec<ColumnDefault>,
     ) -> Self {
-        let (defaults, default_sql) = defaults.into_iter().unzip();
         // Bindings use folded names; inspection preserves the spelling in the DDL.
         let column_names = table.data.names.clone();
         for name in &mut table.data.names {
@@ -236,7 +315,6 @@ impl StoredTable {
         Self {
             display_name,
             column_names,
-            default_sql,
             table,
             defaults,
             constraints: vec![],
@@ -406,28 +484,83 @@ impl StoredTable {
         !self.table.data.rows.is_empty() && self.constraints.is_empty()
     }
 
+    pub(super) fn insert_slots(&self, columns: Option<Vec<String>>) -> Result<Option<Vec<usize>>> {
+        let Some(columns) = columns else {
+            return Ok(None);
+        };
+        let mut slots = Vec::with_capacity(columns.len());
+        for column in columns {
+            let slot = self.slot(&column)?;
+            if slots.contains(&slot) {
+                return Err(format!("duplicate column {column}"));
+            }
+            slots.push(slot);
+        }
+        Ok(Some(slots))
+    }
+
+    pub(super) fn bind_insert_values(
+        &self,
+        query: &mut Query,
+        slots: Option<&[usize]>,
+        context: Writer,
+    ) -> Result<()> {
+        if !query.ctes.is_empty() {
+            return Ok(());
+        }
+        let [Term::Values(rows)] = query.terms.as_mut_slice() else {
+            return Ok(());
+        };
+        let width = slots.map_or(self.table.types.len(), <[usize]>::len);
+        let mut resolved = vec![None; width];
+        for row in rows {
+            if row.len() != width {
+                return Err("wrong insert width".into());
+            }
+            for (i, cell) in row.iter_mut().enumerate() {
+                let slot = slots.map_or(i, |indices| indices[i]);
+                let expr = match cell.take() {
+                    Some(expr) => expr,
+                    None => {
+                        let value = match &mut resolved[i] {
+                            Some(value) => value,
+                            empty => empty.insert(self.defaults[slot].resolve(context)?),
+                        };
+                        Expr::Literal(value.clone())
+                    }
+                };
+                // Direct VALUES sorts in the target type before LIMIT selects rows.
+                *cell = Some(if query.order.is_empty() {
+                    expr
+                } else {
+                    Expr::Cast(Box::new(expr), self.table.types[slot])
+                });
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn prepare_insert(
         &self,
+        context: Writer,
         name: &str,
-        columns: Option<Vec<String>>,
+        slots: Option<Vec<usize>>,
         mut data: Output,
         conflict: Option<Box<ConflictClause>>,
         returning: Vec<Returning>,
     ) -> Result<PreparedInsert> {
-        if let Some(columns) = columns {
-            if columns.len() != data.names.len() {
+        if let Some(slots) = slots {
+            if slots.len() != data.names.len() {
                 return Err("wrong insert width".into());
             }
-            let mut slots = vec![];
-            for column in columns {
-                let slot = self.slot(&column)?;
-                if slots.contains(&slot) {
-                    return Err(format!("duplicate column {column}"));
+            let mut defaults = vec![Value::Null; self.defaults.len()];
+            for (i, default) in self.defaults.iter().enumerate() {
+                if !data.rows.is_empty() && !slots.contains(&i) {
+                    defaults[i] = default.resolve(context)?;
                 }
-                slots.push(slot);
             }
             for row in &mut data.rows {
-                let values = std::mem::replace(row, self.defaults.clone());
+                let values = std::mem::replace(row, defaults.clone());
                 for (&slot, value) in slots.iter().zip(values) {
                     row[slot] = value;
                 }
@@ -439,7 +572,7 @@ impl StoredTable {
         if let Some(clause) = conflict {
             if !clause.ignore_all_keys() {
                 let projection = Projection::bind(self, name, returning)?;
-                return self.upsert(name, *clause, data.rows, projection);
+                return self.upsert(context, name, *clause, data.rows, projection);
             }
             super::constraint::skip_conflicts(
                 &self.constraints,
@@ -597,7 +730,39 @@ impl StoredTable {
         Ok(indices)
     }
 
-    fn prepare_edit(&self, name: &str, change: Mutation, tail: &[crate::Row]) -> Result<Edit> {
+    fn bind_assignments(
+        &self,
+        default_expr: impl Fn(&ColumnDefault) -> Result<Expr>,
+        assignments: Vec<(String, Option<Expr>)>,
+        bindings: &[crate::Binding],
+        columns: &[Type],
+    ) -> Result<Vec<(usize, Expr)>> {
+        let mut updates = vec![];
+        for (col, expr) in assignments {
+            let slot = self.slot(&col)?;
+            if updates.iter().any(|(i, _)| *i == slot) {
+                return Err(format!("duplicate assignment to {col}"));
+            }
+            let expr = if let Some(mut expr) = expr {
+                expr.bind(bindings, columns)?;
+                expr
+            } else {
+                let mut expr = default_expr(&self.defaults[slot])?;
+                expr.bind(&[], &[])?;
+                expr
+            };
+            updates.push((slot, expr));
+        }
+        Ok(updates)
+    }
+
+    fn prepare_edit(
+        &self,
+        context: Writer,
+        name: &str,
+        change: Mutation,
+        tail: &[crate::Row],
+    ) -> Result<Edit> {
         Ok(match change {
             Mutation::Delete { alias, filter, .. } => {
                 Edit::Delete(self.matching_rows(alias.as_deref().unwrap_or(name), filter, tail)?)
@@ -610,16 +775,12 @@ impl StoredTable {
             } => {
                 let name = alias.as_deref().unwrap_or(name);
                 let bindings = self.bindings(name);
-                let mut updates = vec![];
-                for (col, mut expr) in assignments {
-                    let slot = self.slot(&col)?;
-                    if updates.iter().any(|(i, _)| *i == slot) {
-                        return Err(format!("duplicate assignment to {col}"));
-                    }
-                    expr.bind(&bindings, &self.table.types)?;
-                    updates.push((slot, expr));
-                }
-
+                let updates = self.bind_assignments(
+                    |default| default.expression(context),
+                    assignments,
+                    &bindings,
+                    &self.table.types,
+                )?;
                 let indices = self.matching_rows(name, filter, tail)?;
                 let rows = &self.table.data.rows;
                 let mut values = vec![];
@@ -671,7 +832,6 @@ impl StoredTable {
                 self.table.types.remove(i);
                 self.defaults.remove(i);
                 self.column_names.remove(i);
-                self.default_sql.remove(i);
                 for row in &mut self.table.data.rows {
                     row.remove(i);
                 }
@@ -725,9 +885,14 @@ impl PendingAppend {
             }
     }
 
-    pub(super) fn stage(&mut self, catalog: &Catalog, change: Mutation) -> Result<Output> {
+    pub(super) fn stage(
+        &mut self,
+        catalog: &Catalog,
+        change: Mutation,
+        context: Writer<'_>,
+    ) -> Result<Output> {
         let table = &catalog.tables[&self.name];
-        let edit = table.prepare_edit(&self.name, change, &self.rows)?;
+        let edit = table.prepare_edit(context, &self.name, change, &self.rows)?;
         let mut projection = Projection::bind(table, &self.name, vec![])?;
         match &edit {
             Edit::Delete(indices) | Edit::Update { indices, .. } => {
@@ -750,7 +915,12 @@ impl PendingAppend {
 }
 
 impl Catalog {
-    pub(super) fn mutate(&mut self, name: String, mut change: Mutation) -> Result<Output> {
+    pub(super) fn mutate(
+        &mut self,
+        name: String,
+        mut change: Mutation,
+        context: Writer<'_>,
+    ) -> Result<Output> {
         let missing = || format!("unknown table {name}");
         if let Mutation::DropTable { if_exists } = change {
             if self.tables.remove(&name).is_none() && !if_exists {
@@ -786,7 +956,7 @@ impl Catalog {
         let batch = stored.batch.clone();
         let base_len = stored.table.data.rows.len();
         stored.expand(0)?;
-        Self::mutate_rows(stored, name, change, source).inspect_err(|_| {
+        Self::mutate_rows(stored, name, change, source, context).inspect_err(|_| {
             // Edit validation rolls back row changes. Restore the storage layout too.
             if batch.is_some() {
                 stored.table.data.rows.truncate(base_len);
@@ -800,6 +970,7 @@ impl Catalog {
         name: String,
         change: Mutation,
         source: Option<super::Input<'_>>,
+        context: Writer<'_>,
     ) -> Result<Output> {
         match change {
             Mutation::AddPrimary(def) => stored.add_constraint(def)?,
@@ -834,15 +1005,12 @@ impl Catalog {
                 let target = alias.as_deref().unwrap_or(&name);
                 let mut projection = Projection::bind(stored, target, returning)?;
                 let (bindings, columns) = stored.mutation_bindings(target, source.as_ref());
-                let mut updates = vec![];
-                for (col, mut expr) in assignments {
-                    let slot = stored.slot(&col)?;
-                    if updates.iter().any(|(i, _)| *i == slot) {
-                        return Err(format!("duplicate assignment to {col}"));
-                    }
-                    expr.bind(&bindings, &columns)?;
-                    updates.push((slot, expr));
-                }
+                let updates = stored.bind_assignments(
+                    |default| default.expression(context),
+                    assignments,
+                    &bindings,
+                    &columns,
+                )?;
                 let (indices, mut values, matched) = if let Some(input) = source {
                     if let Some(expr) = &mut filter {
                         expr.bind(&bindings, &columns)?;
@@ -922,8 +1090,8 @@ impl Catalog {
                     }
                     return Err(format!("duplicate column {column}"));
                 }
-                let (default, sql) = default_value(default, ty)?;
-                let value = default.clone().cast(ty)?;
+                let default = default_value(default, ty)?;
+                let value = default.resolve(context)?.cast(ty)?;
                 for row in &mut stored.table.data.rows {
                     row.push(value.clone());
                 }
@@ -931,7 +1099,6 @@ impl Catalog {
                 stored.table.types.push(ty);
                 stored.defaults.push(default);
                 stored.column_names.push(display_name);
-                stored.default_sql.push(sql);
             }
             Mutation::DropColumn(column) => {
                 let i = stored.slot(&column)?;
@@ -946,22 +1113,22 @@ impl Catalog {
                 stored.table.types.remove(i);
                 stored.defaults.remove(i);
                 stored.column_names.remove(i);
-                stored.default_sql.remove(i);
                 for row in &mut stored.table.data.rows {
                     row.remove(i);
                 }
             }
             Mutation::Default(column, expr) => {
                 let i = stored.slot(&column)?;
-                (stored.defaults[i], stored.default_sql[i]) =
-                    default_value(expr, stored.table.types[i])?;
+                stored.defaults[i] = default_value(expr, stored.table.types[i])?;
             }
             Mutation::ChangeType(column, ty, using) => {
                 let i = stored.slot(&column)?;
                 if stored.constraints.iter().any(|key| key.indexes(i)) {
                     return Err("cannot change type of a key column".into());
                 }
-                stored.defaults[i].clone().cast(ty)?;
+                if let ColumnDefault::Constant(value, _) = &stored.defaults[i] {
+                    value.clone().cast(ty)?;
+                }
                 let mut expr = using.unwrap_or(Expr::Slot(i));
                 expr.bind(&stored.bindings(&name), &stored.table.types)?;
                 let rows = &mut stored.table.data.rows;

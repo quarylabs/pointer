@@ -39,7 +39,7 @@ pub struct Session {
     random: random::Connection,
     default_null_order: query::NullOrder,
     temporary_owner: bool,
-    variables: HashMap<String, (Type, Value)>,
+    variables: variables::Variables,
     prepared: HashMap<String, prepared::Template>,
     committed: Arc<Mutex<Catalog>>,
     transaction: Option<Transaction>,
@@ -81,6 +81,7 @@ struct Parser {
     expanded_tokens: usize,
     outer_depth: u8,
     current_null_order: Option<Arc<OnceLock<query::NullOrder>>>,
+    in_column_default: bool,
     lookups: variables::Lookups,
     prepared_division: Option<bool>,
     qualify_windows: Option<Vec<query::Window>>,
@@ -89,6 +90,14 @@ struct Parser {
     tokens: std::vec::IntoIter<Token>,
 }
 impl Parser {
+    fn from_sql(sql: &str) -> Result<Self> {
+        let tokens = query::execution_tokens(sql)?;
+        Ok(Self {
+            tokens: tokens.into_iter(),
+            ..Default::default()
+        })
+    }
+
     fn peek(&self) -> &Token {
         self.tokens.as_slice().first().unwrap_or(&Token::EOF)
     }
@@ -143,6 +152,9 @@ impl Parser {
         if depth + self.outer_depth > 64 {
             return Err("expression depth limit".into());
         }
+        if self.keyword("default") {
+            return Err("expression cannot contain DEFAULT clause".into());
+        }
         let mut left = if let Some(slot) = self.qualify_window()? {
             Expr::Slot(slot)
         } else if self.keyword("not") {
@@ -194,7 +206,7 @@ impl Parser {
             }
             self.qualify_windows = windows;
             self.expect(Token::RParen)?;
-            self.lookup(name, false)
+            self.lookup(name, false)?
         } else if let Some(expr) = self.like_function(depth)? {
             expr
         } else if let Some(call) = self.regexp(depth)? {
@@ -215,7 +227,11 @@ impl Parser {
             };
             self.expect(Token::RParen)?;
             if name.eq_ignore_ascii_case("integer_division") {
-                Expr::Variable(self.lookups.division_slot())
+                Expr::Variable(
+                    self.lookups.division_slot(),
+                    self.in_column_default
+                        .then(|| "current_setting('integer_division')".into()),
+                )
             } else {
                 let setting = threads::Setting::parse(&name)?;
                 Expr::Setting(setting, self.settings.get_or_insert_default().clone())
@@ -431,7 +447,7 @@ enum Expr {
     NullIf(Box<Expr>, Box<Expr>),
     Like(like::Like, Vec<Expr>),
     Parameter(prepared::Slot),
-    Variable(prepared::Slot),
+    Variable(prepared::Slot, Option<Box<str>>),
     Setting(threads::Setting, Settings),
     Column(Option<String>, String),
     Slot(usize),
@@ -541,7 +557,7 @@ impl Expr {
             }
             Self::Concat(args) | Self::Like(_, args) => args.iter().all(|arg| arg.all_nodes(check)),
             Self::Regex(call) => call.args.iter().all(|arg| arg.all_nodes(check)),
-            Self::Variable(_) | Self::Parameter(_) | Self::Literal(_) | Self::Setting(..) => true,
+            Self::Variable(..) | Self::Parameter(_) | Self::Literal(_) | Self::Setting(..) => true,
             Self::Column(..) | Self::Slot(_) | Self::Random(_) | Self::Scalar(_) => true,
             Self::SetSeed(_, seed) => seed.all_nodes(check),
             Self::Floor(x)
@@ -847,7 +863,9 @@ impl Expr {
             Self::Coalesce(_, ty) | Self::Extremum(_, _, ty) => *ty,
             Self::NullIf(x, _) => x.ty(columns),
             Self::Slot(i) => columns[*i],
-            Self::Variable(slot) | Self::Parameter(slot) => slot.get().expect("parameter bound").0,
+            Self::Variable(slot, _) | Self::Parameter(slot) => {
+                slot.get().expect("parameter bound").0
+            }
             Self::Literal(v) => v.ty(),
             Self::Setting(threads::Setting::Threads, _) => Type::Int,
             Self::Setting(threads::Setting::PreserveInsertionOrder, _) => Type::Bool,
@@ -1055,7 +1073,7 @@ impl Expr {
                 .clone()),
             Self::Like(op, args) => op.eval(args, row),
             Self::IsNull(x, negated) => Ok(Value::Bool((x.eval(row)? == Value::Null) != *negated)),
-            Self::Variable(slot) | Self::Parameter(slot) => {
+            Self::Variable(slot, _) | Self::Parameter(slot) => {
                 Ok(slot.get().expect("parameter bound").1.clone())
             }
             Self::Literal(v) => Ok(v.clone()),
@@ -1149,12 +1167,8 @@ impl Session {
         self.run(statements.remove(0))
     }
     fn parse(&self, sql: &str) -> Result<Vec<Command>> {
-        let tokens = query::execution_tokens(sql)?;
-        let mut parser = Parser {
-            random: self.random.clone(),
-            tokens: tokens.into_iter(),
-            ..Default::default()
-        };
+        let mut parser = Parser::from_sql(sql)?;
+        parser.random = self.random.clone();
         let mut results = vec![];
         while parser.peek() != &Token::EOF {
             if parser.eat(Token::SemiColon) {

@@ -1,6 +1,6 @@
 use super::{
     Catalog, MAX_PRODUCT_ROWS, Parser, Query, Relation, Result, StoredTable, Table, Term, Token,
-    Type, Value,
+    Type, mutation::ColumnDefault,
 };
 use std::{collections::HashSet, sync::Arc};
 
@@ -131,7 +131,7 @@ impl Catalog {
     }
 
     fn bind_cte(&mut self, name: String, table: Table) {
-        let defaults = vec![(Value::Null, None); table.types.len()];
+        let defaults = vec![ColumnDefault::Absent; table.types.len()];
         self.tables.insert(
             name.clone(),
             Arc::new(StoredTable::new(name, table, defaults)),

@@ -63,10 +63,13 @@ impl Template {
 
 impl Parser {
     pub(super) fn placeholder(&mut self, key: &str) -> Result<Expr> {
+        if self.in_column_default {
+            return Err("DEFAULT values cannot contain parameters".into());
+        }
         let suffix = &key[1..];
         let named = suffix.starts_with(|c: char| c.is_alphabetic() || c == '_');
         if named && self.parameters.is_none() {
-            return Ok(self.lookup(Expr::Literal(Value::Text(suffix.to_owned())), true));
+            return self.lookup(Expr::Literal(Value::Text(suffix.to_owned())), true);
         }
         let params = self
             .parameters

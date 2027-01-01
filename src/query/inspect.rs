@@ -120,9 +120,7 @@ impl Catalog {
                 Value::Text(ty.sql_name()?),
                 Value::Text(if nullable { "YES" } else { "NO" }.into()),
                 key.map_or(Value::Null, |k| Value::Text(k.into())),
-                stored.default_sql[i]
-                    .clone()
-                    .map_or(Value::Null, Value::Text),
+                stored.defaults[i].sql().map_or(Value::Null, Value::Text),
                 Value::Null,
             ]);
         }
@@ -170,6 +168,13 @@ impl Expr {
             Self::NullIf(x, y) => format!("NULLIF({}, {})", x.default_sql()?, y.default_sql()?),
             Self::Literal(Value::Text(s)) => format!("'{}'", s.replace('\'', "''")),
             Self::Literal(Value::Bool(b)) => b.to_string().to_ascii_uppercase(),
+            // Display prints "inf", which reparses as a column name.
+            Self::Literal(Value::Real(n)) if n.is_infinite() => if n.is_sign_negative() {
+                "-1e999"
+            } else {
+                "1e999"
+            }
+            .into(),
             Self::Literal(v) => v.to_string(),
             Self::Like(op, args) => {
                 let input = args[0].default_sql()?;
@@ -191,7 +196,7 @@ impl Expr {
             }
             Self::Neg(x) => {
                 let operand = x.default_sql()?;
-                if operand.starts_with('-') {
+                if matches!(x.as_ref(), Self::Literal(_)) || operand.starts_with('-') {
                     format!("-({operand})")
                 } else {
                     format!("-{operand}")
@@ -247,14 +252,12 @@ impl Expr {
             Self::Setting(crate::threads::Setting::PreserveInsertionOrder, _) => {
                 "current_setting('preserve_insertion_order')".into()
             }
-            Self::Variable(slot) => {
-                let (_, value) = slot.get().ok_or("invalid column default")?;
-                match value {
-                    Value::Float(_) => format!("CAST({value} AS FLOAT)"),
-                    _ => Self::Literal(value.clone()).default_sql()?,
-                }
-            }
-            Self::Column(..) | Self::Slot(_) | Self::Parameter(_) | Self::Scalar(_) => {
+            Self::Variable(_, Some(sql)) => sql.to_string(),
+            Self::Variable(_, None)
+            | Self::Column(..)
+            | Self::Slot(_)
+            | Self::Parameter(_)
+            | Self::Scalar(_) => {
                 return Err("invalid column default".into());
             }
         })
@@ -264,7 +267,12 @@ impl Expr {
 #[test]
 fn only_variable_slots_render_as_defaults() {
     let slot = std::sync::Arc::new(std::sync::OnceLock::from((Type::Int, Value::Int(7))));
-    assert_eq!(Expr::Variable(slot.clone()).default_sql().unwrap(), "7");
+    assert_eq!(
+        Expr::Variable(slot.clone(), Some("getvariable('n')".into()))
+            .default_sql()
+            .unwrap(),
+        "getvariable('n')"
+    );
     assert!(Expr::Parameter(slot).default_sql().is_err());
 }
 

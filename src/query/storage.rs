@@ -18,7 +18,7 @@ struct Schema {
     display_name: String,
     names: Vec<String>,
     types: Vec<Type>,
-    defaults: Vec<(Value, Option<String>)>,
+    defaults: Vec<super::mutation::ColumnDefault>,
     constraints: Vec<super::constraint::Definition>,
     count: usize,
 }
@@ -243,12 +243,7 @@ impl Catalog {
                     .collect(),
                 names: stored.column_names.clone(),
                 types: stored.table.types.clone(),
-                defaults: stored
-                    .defaults
-                    .iter()
-                    .cloned()
-                    .zip(stored.default_sql.iter().cloned())
-                    .collect(),
+                defaults: stored.defaults.clone(),
                 count: rows.len(),
             };
             rmp_serde::encode::write(&mut writer, &schema).map_err(storage_error)?;

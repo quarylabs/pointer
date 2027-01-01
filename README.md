@@ -208,9 +208,13 @@ source, e.g. SELECT column_name FROM (DESCRIBE items). Only named tables in
 the default schema are supported, not DESCRIBE SELECT or file paths.
 
 ALTER TABLE can rename tables or columns, add or drop columns, change a
-column type (optionally USING an expression), and set or drop constant
+column type (optionally USING an expression), and set or drop column
 defaults. Added columns backfill existing rows. INSERT with a column list
-uses defaults for omitted columns, otherwise NULL. UPDATE and DELETE accept
+uses defaults for omitted columns. A standalone DEFAULT in an INSERT VALUES
+row or UPDATE assignment uses the destination column’s current default,
+or NULL if none is set. Explicit NULL stays NULL. Defaults containing
+`getvariable` read the writing session at each use, including after restart.
+Parameters such as `$x` are not allowed in defaults. UPDATE and DELETE accept
 optional WHERE filters. Assignments read the original row, and failed casts
 do not leave partial changes. DROP TABLE [IF EXISTS] name [CASCADE] removes
 the table and its constraints. CASCADE has the same effect as plain DROP

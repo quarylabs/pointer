@@ -5,6 +5,8 @@ use super::{
 };
 use std::sync::{Arc, OnceLock};
 
+pub(super) type Variables = std::collections::HashMap<String, (Type, Value)>;
+
 pub(super) enum Action {
     Statement(Statement),
     PreserveInsertionOrder(bool, Option<Expr>),
@@ -24,6 +26,10 @@ pub(super) struct Lookups {
 }
 
 impl Lookups {
+    pub(super) fn variable_count(&self) -> usize {
+        self.variables.len()
+    }
+
     pub(super) fn bind_division(&self, mode: impl FnOnce() -> DivisionMode) {
         if let Some(slot) = &self.division {
             slot.get_or_init(|| {
@@ -82,14 +88,19 @@ struct Lookup {
 }
 
 impl Parser {
-    pub(super) fn lookup(&mut self, name: Expr, required: bool) -> Expr {
+    pub(super) fn lookup(&mut self, name: Expr, required: bool) -> Result<Expr> {
         let value = Arc::new(OnceLock::new());
+        let sql = if self.in_column_default {
+            Some(format!("getvariable({})", name.default_sql()?).into_boxed_str())
+        } else {
+            None
+        };
         self.lookups.variables.push(Lookup {
             name,
             required,
             value: value.clone(),
         });
-        Expr::Variable(value)
+        Ok(Expr::Variable(value, sql))
     }
 
     fn parameter(&mut self) -> Option<String> {
@@ -232,17 +243,30 @@ impl Parser {
     }
 }
 
-impl Session {
-    pub(super) fn division_mode(&self) -> DivisionMode {
-        self.integer_division
-            .unwrap_or_else(|| *self.global_integer_division.lock().unwrap())
-    }
+#[derive(Clone, Copy)]
+pub(super) struct Writer<'a> {
+    pub(super) variables: &'a Variables,
+    division: &'a super::prepared::Slot,
+    settings: &'a super::Settings,
+}
 
-    pub(super) fn resolve_variables(&self, lookups: Lookups) -> Result<()> {
-        lookups.bind_division(|| self.division_mode());
-        for mut lookup in lookups.variables {
+impl Writer<'_> {
+    pub(super) fn default_parser(self, sql: &str) -> Result<Parser> {
+        let mut parser = Parser::from_sql(sql)?;
+        // CREATE already rendered integer division as //. Only current_setting
+        // reads the writing statement's division snapshot.
+        parser.prepared_division = Some(false);
+        parser.settings = Some(self.settings.clone());
+        parser.lookups.division = Some(self.division.clone());
+        Ok(parser)
+    }
+}
+
+impl Lookups {
+    pub(super) fn resolve(self, variables: &Variables) -> Result<()> {
+        for mut lookup in self.variables {
             let value = match lookup.name.eval_constant()? {
-                Value::Text(name) => match self.variables.get(&name.to_ascii_lowercase()) {
+                Value::Text(name) => match variables.get(&name.to_ascii_lowercase()) {
                     Some(value) => value.clone(),
                     None if lookup.required => {
                         return Err(format!("Values were not provided for parameter {name}"));
@@ -256,8 +280,26 @@ impl Session {
         }
         Ok(())
     }
+}
 
-    pub(super) fn execute_action(&mut self, action: Action, lookups: Lookups) -> Result<Output> {
+impl Session {
+    pub(super) fn division_mode(&self) -> DivisionMode {
+        self.integer_division
+            .unwrap_or_else(|| *self.global_integer_division.lock().unwrap())
+    }
+
+    pub(super) fn resolve_variables(&self, lookups: Lookups) -> Result<()> {
+        lookups.bind_division(|| self.division_mode());
+        lookups.resolve(&self.variables)
+    }
+
+    pub(super) fn execute_action(
+        &mut self,
+        action: Action,
+        mut lookups: Lookups,
+        settings: Option<super::Settings>,
+    ) -> Result<Output> {
+        let division = lookups.division_slot();
         self.resolve_variables(lookups)?;
         match action {
             Action::PreserveInsertionOrder(session, value) => {
@@ -282,10 +324,20 @@ impl Session {
             }
             Action::NullOrder(order) => self.default_null_order = order,
             Action::Statement(stmt) => {
-                return self
-                    .with_catalog(matches!(stmt, Statement::Read(_)), |catalog, pending| {
-                        catalog.run(stmt, pending)
-                    });
+                let read_only = matches!(stmt, Statement::Read(_));
+                let settings = settings.unwrap_or_default();
+                if !read_only {
+                    // Omitted columns can read settings absent from the statement text.
+                    self.init_settings(&settings);
+                }
+                return self.with_catalog(read_only, |catalog, pending, variables| {
+                    let writer = Writer {
+                        variables,
+                        division: &division,
+                        settings: &settings,
+                    };
+                    catalog.run(stmt, pending, writer)
+                });
             }
             Action::Reset(name) => {
                 self.variables.remove(&name);
@@ -295,7 +347,7 @@ impl Session {
                 self.variables.insert(name, (expr.ty(&[]), value));
             }
             Action::SetQuery(name, query) => {
-                let mut table = self.with_catalog(true, |catalog, _| catalog.query(query))?;
+                let mut table = self.with_catalog(true, |catalog, _, _| catalog.query(query))?;
                 let mut output = table.data;
                 if table.types.len() != 1 || output.rows.len() > 1 {
                     return Err("SET VARIABLE requires a single value".into());

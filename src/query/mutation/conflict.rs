@@ -49,12 +49,7 @@ impl Parser {
             loop {
                 let column = self.ident()?;
                 self.expect(Token::Eq)?;
-                let value = if self.keyword("default") {
-                    None
-                } else {
-                    Some(self.expr(0, 0)?)
-                };
-                assignments.push((column, value));
+                assignments.push((column, self.expr_or_default()?));
                 if !self.eat(Token::Comma) {
                     break;
                 }
@@ -71,6 +66,7 @@ impl Parser {
 impl StoredTable {
     pub(super) fn upsert(
         &self,
+        context: crate::variables::Writer,
         name: &str,
         clause: ConflictClause,
         rows: Vec<Row>,
@@ -98,19 +94,15 @@ impl StoredTable {
                 b.offset(width)
             }));
             let columns = self.table.types.repeat(2);
-            let bind = |expr: &mut Expr| expr.bind(&bindings, &columns);
-            for (col, expr) in update.assignments {
-                let slot = self.slot(&col)?;
-                if assignments.iter().any(|(i, _)| *i == slot) {
-                    return Err(format!("duplicate assignment to {col}"));
-                }
-                let mut expr = expr.unwrap_or_else(|| Expr::Literal(self.defaults[slot].clone()));
-                bind(&mut expr)?;
-                assignments.push((slot, expr));
-            }
+            assignments = self.bind_assignments(
+                |default| default.resolve(context).map(Expr::Literal),
+                update.assignments,
+                &bindings,
+                &columns,
+            )?;
             filter = update.filter;
             if let Some(expr) = &mut filter {
-                bind(expr)?;
+                expr.bind(&bindings, &columns)?;
             }
         }
 

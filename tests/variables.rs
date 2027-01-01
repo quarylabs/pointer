@@ -1,6 +1,6 @@
 use pointer::{
     Session,
-    Value::{Bool, Int, Null, Text},
+    Value::{BigInt, Bool, Int, Null, Text},
 };
 
 #[test]
@@ -141,13 +141,20 @@ fn variable_patterns_work_in_like_operators_and_functions() {
 #[test]
 fn describe_preserves_float_variable_defaults() {
     let mut db = Session::default();
-    db.execute("set variable n=0.1::float; create table t(x double default $n)")
+    db.execute_one("set variable n=0.1::float").unwrap();
+    assert!(
+        db.execute_one("create table bad(x double default $n)")
+            .is_err()
+    );
+    db.execute("create table t(x double default getvariable('n')); insert into t values(default)")
         .unwrap();
+    assert!(
+        db.execute_one("alter table t alter x set default $n")
+            .is_err()
+    );
     let desc = db.execute_one("describe t").unwrap();
-    assert_eq!(desc.rows[0][4], Text("CAST(0.1 AS FLOAT)".into()));
-    let result = db
-        .execute_one("select cast(0.1 as float)::double = $n::double")
-        .unwrap();
+    assert_eq!(desc.rows[0][4], Text("getvariable('n')".into()));
+    let result = db.execute_one("select x = $n::double from t").unwrap();
     assert_eq!(result.rows, [[Bool(true)]]);
 }
 
@@ -321,4 +328,274 @@ fn named_parameters_default_to_session_values_at_execution() {
         .unwrap();
     assert!(db.execute_one("execute p").is_err());
     assert!(db.execute_one("execute q").is_err());
+}
+
+#[test]
+fn defaults_use_the_writer_not_the_creator() {
+    let mut db = Session::default().load_temporary().unwrap();
+    db.execute(
+        "set variable x = 10;
+        create table t(i int, a int default getvariable('X'), b int default getvariable('x') + 1);
+        set variable x = 20;
+        insert into t(i) values (1);
+        begin; insert into t values (2, default, default);
+        set variable x = 30; update t set a=default where i=1; commit",
+    )
+    .unwrap();
+    let mut other = db.connect();
+    other
+        .execute(
+            "insert into t(i) values (3); set variable x=40;
+        insert into t(i) select 4",
+        )
+        .unwrap();
+    drop(other);
+    db.execute(
+        "insert into t values(5, null, default);
+        reset variable x; insert into t(i) values (6); set variable x=50",
+    )
+    .unwrap();
+    let mut db = db.restart().unwrap();
+    db.execute(
+        "insert into t(i) values (7); set variable x=60;
+        insert into t values(8, default, default)",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("from t order by i").unwrap().rows,
+        [
+            [Int(1), Int(30), Int(21)],
+            [Int(2), Int(20), Int(21)],
+            [Int(3), Null, Null],
+            [Int(4), Int(40), Int(41)],
+            [Int(5), Null, Int(31)],
+            [Int(6), Null, Null],
+            [Int(7), Null, Null],
+            [Int(8), Int(60), Int(61)]
+        ]
+    );
+}
+
+#[test]
+fn altered_defaults_backfill_once_and_rebind_on_conflict_and_execute() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(i int primary key, v int);
+        insert into t values(1,0); set variable x=3;
+        alter table t alter v set default getvariable('x');
+        alter table t add column b int default getvariable('x');
+        prepare p as insert into t(i) values (2);
+        set variable x=4; execute p;
+        set variable x=5; insert into t values(1,0,0) on conflict(i) do update set v=default;
+        alter table t alter v drop default;
+        insert into t(i) values (3)",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("from t order by i").unwrap().rows,
+        [
+            [Int(1), Int(5), Int(3)],
+            [Int(2), Int(4), Int(4)],
+            [Int(3), Null, Int(5)]
+        ]
+    );
+}
+
+#[test]
+fn variable_default_casts_are_checked_on_use_without_partial_writes() {
+    let mut db = Session::default();
+    db.execute(
+        "set variable x='bad'; create table t(i int default getvariable('x'));
+        insert into t values (1)",
+    )
+    .unwrap();
+    assert!(db.execute_one("insert into t values(2),(default)").is_err());
+    assert!(db.execute_one("update t set i=default").is_err());
+    db.execute("set variable x='42'; insert into t values(default)")
+        .unwrap();
+    assert_eq!(
+        db.execute_one("from t order by i").unwrap().rows,
+        [[Int(1)], [Int(42)]]
+    );
+}
+
+#[test]
+fn default_conditional_binds_with_the_writer_type() {
+    let mut db = Session::default();
+    db.execute(
+        "set variable n='abc';
+        create table t(i int default coalesce(getvariable('n'), 0));
+        set variable n=4;
+        insert into t values(default);
+        reset variable n;
+        insert into t values(default)",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("from t order by i").unwrap().rows,
+        [[Int(0)], [Int(4)]]
+    );
+}
+
+#[test]
+fn empty_writes_do_not_evaluate_default_casts() {
+    let mut db = Session::default();
+    db.execute(
+        "set variable n=1;
+        create table t(id int primary key, v int default cast(getvariable('n') as int));
+        insert into t values (1, 1);
+        set variable n='bad';
+        update t set v=default where id=2;
+        insert into t(id) select 2 where false",
+    )
+    .unwrap();
+    assert!(db.execute_one("update t set v=default where id=1").is_err());
+    assert!(
+        db.execute_one("insert into t values(2,2) on conflict(id) do update set v=default")
+            .is_err()
+    );
+    assert_eq!(db.execute_one("from t").unwrap().rows, [[Int(1), Int(1)]]);
+}
+
+#[test]
+fn replayed_negation_preserves_wide_operand() {
+    let mut db = Session::default();
+    db.execute(
+        "set variable n=1;
+        create table t(v bigint default -(2147483648)-getvariable('n'));
+        insert into t values(default)",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("from t").unwrap().rows,
+        [[BigInt(-2147483649)]]
+    );
+}
+
+#[test]
+fn infinite_defaults_never_read_the_inf_column() {
+    use pointer::Value::Real;
+    let mut db = Session::default();
+    db.execute(
+        "create table t(inf double,
+        v double default coalesce(getvariable('x'),1e999),
+        w double default coalesce(getvariable('x'),-1e999));
+        insert into t values(3,1,2);
+        update t set v=default,w=default;
+        insert into t(inf) values(4)",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select v,w from t").unwrap().rows,
+        vec![vec![Real(f64::INFINITY), Real(f64::NEG_INFINITY)]; 2]
+    );
+}
+
+#[test]
+fn stored_division_uses_create_mode_but_settings_use_the_writer() {
+    use pointer::Value::Real;
+    let mut db = Session::default();
+    db.execute(
+        "set variable x=5;
+        set integer_division=true;
+        create table t(i double default getvariable('x')/2,
+                       mode boolean default current_setting('integer_division'));
+        set integer_division=false;
+        insert into t values(default,default);
+        alter table t alter i set default getvariable('x')/2;
+        set integer_division=true;
+        insert into t values(default,default)",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select * from t order by i").unwrap().rows,
+        vec![vec![Real(2.0), Bool(false)], vec![Real(2.5), Bool(true)]]
+    );
+}
+
+#[test]
+fn division_and_implicit_defaults_share_the_statement_snapshot() {
+    use pointer::Value::Real;
+    let mut db = Session::default();
+    db.execute_one(
+        "create table t(q double, mode boolean default current_setting('integer_division'))",
+    )
+    .unwrap();
+    let mut other = db.connect();
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            for _ in 0..500 {
+                other
+                    .execute("set global integer_division=true; reset global integer_division")
+                    .unwrap();
+            }
+        });
+        for _ in 0..100 {
+            let result = db
+                .execute_one("insert into t(q) values (3/2) returning q, mode")
+                .unwrap();
+            assert!(
+                matches!(
+                    result.rows[0].as_slice(),
+                    [Real(1.0), Bool(true)] | [Real(1.5), Bool(false)]
+                ),
+                "{:?}",
+                result.rows
+            );
+        }
+    });
+}
+
+#[test]
+fn implicit_defaults_use_the_writing_connections_settings() {
+    let mut db = Session::default();
+    db.execute(
+        "set threads=1; set session preserve_insertion_order=false;
+        create table t(i int default current_setting('threads'),
+                       p boolean default current_setting('preserve_insertion_order'))",
+    )
+    .unwrap();
+    let mut other = db.connect();
+    other
+        .execute(
+            "set threads=2; set session preserve_insertion_order=true;
+        insert into t values(default,default)",
+        )
+        .unwrap();
+    assert_eq!(
+        db.execute_one("select * from t").unwrap().rows,
+        [[Int(2), Bool(true)]]
+    );
+    db.execute_one("update t set p=default").unwrap();
+    assert_eq!(
+        db.execute_one("select * from t").unwrap().rows,
+        [[Int(2), Bool(false)]]
+    );
+}
+
+#[test]
+fn setting_defaults_bind_at_ddl_but_cast_at_write() {
+    let mut db = Session::default();
+    db.execute("create table t(i int default 7)").unwrap();
+    for expr in [
+        "current_setting('threads') like '1'",
+        "coalesce(current_setting('threads'), cast(1 as varchar))",
+        "current_setting('preserve_insertion_order') + 1",
+        "abs(current_setting('integer_division'))",
+    ] {
+        for sql in [
+            format!("create table bad(i int default ({expr}))"),
+            format!("alter table t alter i set default ({expr})"),
+        ] {
+            assert!(db.execute_one(&sql).is_err(), "{sql}");
+        }
+    }
+    assert_eq!(
+        db.execute_one("insert into t values(default) returning i")
+            .unwrap()
+            .rows,
+        [[Int(7)]]
+    );
+    db.execute("set threads=2; create table u(i tinyint default (current_setting('threads') + 126)); set threads=1; insert into u values(default); set threads=2").unwrap();
+    assert!(db.execute_one("insert into u values(default)").is_err());
 }

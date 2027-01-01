@@ -187,7 +187,7 @@ pub(super) enum Statement {
         CreateMode,
         Vec<String>,
         Vec<Type>,
-        Vec<Option<Expr>>,
+        Vec<Option<mutation::DefaultExpr>>,
         Vec<constraint::Definition>,
     ),
     CreateAs(String, Query, CreateMode),
@@ -423,7 +423,7 @@ pub(super) enum Term {
     Grouped(Box<Query>),
     ShowTables,
     Describe(String),
-    Values(Vec<Vec<Expr>>),
+    Values(Vec<Vec<Option<Expr>>>),
     Select {
         distinct: bool,
         items: Vec<Item>,
@@ -930,7 +930,7 @@ impl Source {
                     .columns
                     .iter()
                     .position(|n| n.eq_ignore_ascii_case(name))?;
-                rows[0].get(slot)?
+                rows[0].get(slot)?.as_ref()?
             }
             _ => return None,
         };
@@ -1311,7 +1311,7 @@ impl Parser {
             loop {
                 let column = self.ident()?;
                 self.expect(Token::Eq)?;
-                assignments.push((column, self.expr(0, 0)?));
+                assignments.push((column, self.expr_or_default()?));
                 if !self.eat(Token::Comma) {
                     break;
                 }
@@ -1692,13 +1692,22 @@ impl Parser {
         }
         Err("expected nonnegative integer".into())
     }
+    // None is the DEFAULT keyword; explicit NULL is a literal expression.
+    fn expr_or_default(&mut self) -> Result<Option<Expr>> {
+        if self.keyword("default") {
+            Ok(None)
+        } else {
+            self.expr(0, 0).map(Some)
+        }
+    }
+
     fn values(&mut self) -> Result<Term> {
         let mut rows = vec![];
         loop {
             self.expect(Token::LParen)?;
             let mut row = vec![];
             loop {
-                row.push(self.expr(0, 0)?);
+                row.push(self.expr_or_default()?);
                 if !self.eat(Token::Comma) {
                     break;
                 }
@@ -2099,6 +2108,7 @@ impl Catalog {
         &mut self,
         mut stmt: Statement,
         mut pending: Option<&mut Option<PendingAppend>>,
+        writer: crate::variables::Writer<'_>,
     ) -> Result<Output> {
         if let Some(slot) = &mut pending
             && let Some(mut batch) = slot.take()
@@ -2107,7 +2117,7 @@ impl Catalog {
                 Statement::Mutate(name, change, inputs)
                     if inputs.is_empty() && batch.accepts(&name, &change) =>
                 {
-                    let output = batch.stage(self, change)?;
+                    let output = batch.stage(self, change, writer)?;
                     **slot = Some(batch);
                     return Ok(output);
                 }
@@ -2172,7 +2182,7 @@ impl Catalog {
                 let count = i64::try_from(table.data.rows.len())
                     .map_err(|_| "created row count out of range")?;
                 result.rows.push(vec![Value::BigInt(count)]);
-                let defaults = vec![(Value::Null, None); table.types.len()];
+                let defaults = vec![mutation::ColumnDefault::Absent; table.types.len()];
                 self.tables.insert(
                     name,
                     Arc::new(StoredTable::new(display_name, table, defaults)),
@@ -2206,9 +2216,9 @@ impl Catalog {
                 for input in inputs {
                     input.materialize(self, self)?;
                 }
-                return self.mutate(name, change);
+                return self.mutate(name, change, writer);
             }
-            Statement::Insert(name, columns, q, alias, conflict, returning) => {
+            Statement::Insert(name, columns, mut q, alias, conflict, returning) => {
                 if q.ctes.is_empty()
                     && columns.is_none()
                     && conflict.is_none()
@@ -2217,6 +2227,12 @@ impl Catalog {
                 {
                     return Ok(output);
                 }
+                let target = self
+                    .tables
+                    .get(&name)
+                    .ok_or_else(|| format!("unknown table {name}"))?;
+                let slots = target.insert_slots(columns)?;
+                target.bind_insert_values(&mut q, slots.as_deref(), writer)?;
                 let data = self.scoped_query(q, self, Destination::Insert, None)?.data;
                 let table = self
                     .tables
@@ -2227,8 +2243,9 @@ impl Catalog {
                     updates,
                     output,
                 } = table.prepare_insert(
+                    writer,
                     alias.as_deref().unwrap_or(&name),
-                    columns,
+                    slots,
                     data,
                     conflict,
                     returning,
@@ -2462,6 +2479,9 @@ impl Catalog {
                             return Err("inconsistent VALUES width".into());
                         }
                         for (i, expr) in row.iter_mut().enumerate() {
+                            let expr = expr
+                                .as_mut()
+                                .ok_or("DEFAULT requires direct INSERT VALUES")?;
                             expr.bind(&[], &[])?;
                             let inferred = super::InferredType::of(expr, &[]);
                             let next = inferred.resolve();
@@ -2493,8 +2513,12 @@ impl Catalog {
                     };
                     if !self.schema_only && (!standalone || limit != Some(0)) {
                         for row in rows {
-                            data.rows
-                                .push(row.iter().map(|x| x.eval(&[])).collect::<Result<_>>()?);
+                            data.rows.push(
+                                row.iter()
+                                    .flatten()
+                                    .map(|x| x.eval(&[]))
+                                    .collect::<Result<_>>()?,
+                            );
                         }
                     }
                     // Cast to the final width before sorting. Ordinary UNION combines

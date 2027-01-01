@@ -152,6 +152,8 @@ impl Session {
                     )),
                     ..Default::default()
                 };
+                // A stored default may read current_setting even if the SQL doesn't.
+                parser.lookups.division_slot();
                 let command = parser.sql_command().inspect_err(|_| self.abort())?;
                 if let Command::Sql(_, _, _, lookups) = &command {
                     // A concurrent SET GLOBAL cannot split / and current_setting.
@@ -206,11 +208,11 @@ impl Session {
                 if let Some(value) = current_null_order {
                     value.get_or_init(|| self.default_null_order);
                 }
-                if let Some(value) = settings {
-                    self.init_settings(&value);
+                if let Some(value) = &settings {
+                    self.init_settings(value);
                 }
                 return self
-                    .execute_action(*action, lookups)
+                    .execute_action(*action, lookups, settings)
                     .inspect_err(|_| self.abort());
             }
         }
@@ -220,20 +222,24 @@ impl Session {
     pub(super) fn with_catalog<T>(
         &mut self,
         read_only: bool,
-        run: impl FnOnce(&mut Catalog, Option<&mut Option<super::query::PendingAppend>>) -> Result<T>,
+        run: impl FnOnce(
+            &mut Catalog,
+            Option<&mut Option<super::query::PendingAppend>>,
+            &super::variables::Variables,
+        ) -> Result<T>,
     ) -> Result<T> {
         let Some(tx) = &mut self.transaction else {
             if read_only && Arc::strong_count(&self.committed) > 1 {
                 // Keep a consistent view without locking out other connections during evaluation.
                 let mut snapshot = self.committed.lock().unwrap().clone();
-                return run(&mut snapshot, None);
+                return run(&mut snapshot, None, &self.variables);
             }
-            return run(&mut self.committed.lock().unwrap(), None);
+            return run(&mut self.committed.lock().unwrap(), None, &self.variables);
         };
         if read_only && let Some(batch) = tx.pending.take() {
             batch.flush(&mut tx.working)?;
         }
-        run(&mut tx.working, Some(&mut tx.pending))
+        run(&mut tx.working, Some(&mut tx.pending), &self.variables)
     }
 }
 

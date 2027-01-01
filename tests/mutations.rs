@@ -195,3 +195,168 @@ fn sum_and_remainder_handle_nulls_and_signs() {
         [vec![Int(1), HugeInt(6), Real(6.)], vec![Int(2), Null, Null]]
     );
 }
+
+#[test]
+fn defaults_bind_across_buffered_transaction_rows() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(id int, v int default 7);
+         insert into t values (1,1);
+         begin;
+         insert into t values (2,2);
+         update t set v=default;
+         commit",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select * from t order by id").unwrap().rows,
+        [vec![Int(1), Int(7)], vec![Int(2), Int(7)]]
+    );
+}
+
+#[test]
+fn defaults_reach_conflict_and_update_from_returning() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(id int primary key, v int default 7);
+         insert into t values (1,1),(2,2)",
+    )
+    .unwrap();
+    for (sql, id) in [
+        (
+            "insert into t(v,id) values (default,1) on conflict(id) do update set v=excluded.v returning *",
+            1,
+        ),
+        (
+            "update t set v=default from (values (2)) s(k) where t.id=s.k returning t.id,t.v",
+            2,
+        ),
+    ] {
+        assert_eq!(db.execute_one(sql).unwrap().rows, [vec![Int(id), Int(7)]]);
+    }
+}
+
+#[test]
+fn explicit_defaults_follow_insert_targets_and_catalog_changes() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(id int, a int default 2+3, b varchar default 'b', c int);
+         insert into t(b,id,a) values (DeFaUlT,1,null), (null,2,default);
+         alter table t alter a set default 9;
+         insert into t values (3,default,default,default);
+         alter table t alter a drop default;
+         update t set a=default, c=a, b=default where id=2",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select * from t order by id").unwrap().rows,
+        [
+            vec![Int(1), Null, Text("b".into()), Null],
+            vec![Int(2), Null, Text("b".into()), Int(5)],
+            vec![Int(3), Int(9), Text("b".into()), Null],
+        ]
+    );
+}
+
+#[test]
+fn default_is_not_a_column_reference_or_a_general_expression() {
+    let mut db = Session::default();
+    db.execute(
+        r#"create table t("default" int default 8, b int default 4);
+           insert into t values (1,2);
+           update t set "default"=default, b="default""#,
+    )
+    .unwrap();
+    for sql in [
+        "values (default)",
+        "insert into t select default, 2",
+        "insert into t select * from (values (default, 2)) v",
+        "insert into t values (default, 1) union all values (3, 4)",
+        "insert into t values (default + 1, 2)",
+        "insert into t(b,b) values (default, default)",
+        "insert into t(missing) values (default)",
+        "insert into t values (default, default, default)",
+        "update t set b=1+default",
+        "update t set b=default, b=2 where false",
+        "update t set missing=default where false",
+    ] {
+        assert!(db.execute_one(sql).is_err(), "{sql}");
+    }
+    assert_eq!(
+        db.execute_one("select * from t").unwrap().rows,
+        [vec![Int(8), Int(1)]]
+    );
+}
+
+#[test]
+fn scoped_insert_uses_target_defaults_only_for_omitted_columns() {
+    let mut db = Session::default();
+    db.execute(
+        "set variable x=1;
+         create table dst(i int, v int default getvariable('x'));
+         set variable x=9;
+         insert into dst(i) with dst(i) as (select 42) select * from dst",
+    )
+    .unwrap();
+    assert!(
+        db.execute_one("insert into dst with src as (select 1) values(42,default)")
+            .is_err()
+    );
+    assert_eq!(
+        db.execute_one("select * from dst").unwrap().rows,
+        [[Int(42), Int(9)]]
+    );
+}
+
+#[test]
+fn defaults_do_not_publish_partial_writes_on_cast_errors() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(a int default 7, b int, s varchar);
+         insert into t values (1,2,'3'), (4,5,'bad')",
+    )
+    .unwrap();
+    for sql in [
+        "insert into t(a,b) values (default,6), (default,'bad')",
+        "update t set a=default, b=s",
+    ] {
+        assert!(db.execute_one(sql).is_err(), "{sql}");
+        assert_eq!(
+            db.execute_one("select a,b from t order by a").unwrap().rows,
+            [vec![Int(1), Int(2)], vec![Int(4), Int(5)]]
+        );
+    }
+}
+
+#[test]
+fn default_and_explicit_values_sort_in_the_target_type() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(v varchar default 10, i int default '10');
+         insert into t(v) values (default),(2) order by 1 limit 1;
+         insert into t(i) values (default),('2') order by 1 limit 1",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select * from t order by i").unwrap().rows,
+        [
+            vec![Text("10".into()), Int(2)],
+            vec![Text("10".into()), Int(10)]
+        ]
+    );
+}
+
+#[test]
+fn null_default_and_explicit_null_use_the_same_insert_sort_type() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(v varchar);
+         insert into t values (default),(10),(2) order by 1 limit 1;
+         insert into t values (null),(10),(2) order by 1 limit 1",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select * from t").unwrap().rows,
+        [vec![Text("10".into())], vec![Text("10".into())]]
+    );
+}
