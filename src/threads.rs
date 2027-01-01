@@ -29,6 +29,7 @@ pub(super) fn boolean(value: Expr) -> Result<bool> {
     };
     match value {
         Value::Bool(b) => Ok(b),
+        Value::Bit(_) => Ok(value.cast(super::Type::Bool)? == Value::Bool(true)),
         Value::TinyInt(n) => Ok(n != 0),
         Value::SmallInt(n) => Ok(n != 0),
         Value::Int(n) => Ok(n != 0),

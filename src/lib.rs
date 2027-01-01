@@ -19,7 +19,7 @@ use std::{
 };
 use transaction::{Command, Transaction};
 use value::Type;
-pub use value::Value;
+pub use value::{BitString, Value};
 
 type Settings = Arc<OnceLock<threads::Snapshot>>;
 type Result<T> = std::result::Result<T, String>;
@@ -1025,7 +1025,10 @@ impl Expr {
             Self::NullIf(x, y) => {
                 let value = x.eval(row)?;
                 let other = y.eval(row)?;
-                if value != Value::Null && other != Value::Null && value.compare(&other)?.is_eq() {
+                if value != Value::Null
+                    && other != Value::Null
+                    && value.compare_predicate(&other)?.is_eq()
+                {
                     Ok(Value::Null)
                 } else {
                     Ok(value)

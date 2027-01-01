@@ -1,4 +1,6 @@
+mod bit;
 use super::{Result, Token};
+pub use bit::BitString;
 use std::fmt;
 #[derive(
     Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
@@ -17,6 +19,7 @@ pub(crate) enum Type {
     Double,
     Text,
     TextList,
+    Bit,
 }
 impl Type {
     pub fn integer(self) -> bool {
@@ -49,6 +52,7 @@ impl Type {
             "bool" | "boolean" => Ok(Self::Bool),
             "real" | "float" => Ok(Self::Float),
             "double" => Ok(Self::Double),
+            "bit" | "bitstring" => Ok(Self::Bit),
             "varchar" | "text" | "string" => Ok(Self::Text),
             _ => Err(format!("unsupported type {s}")),
         }
@@ -67,6 +71,7 @@ pub enum Value {
     Real(f64),
     Text(String),
     TextList(Vec<Option<String>>),
+    Bit(BitString),
 }
 
 fn write_float(f: &mut fmt::Formatter, value: impl fmt::Debug) -> fmt::Result {
@@ -90,6 +95,7 @@ impl fmt::Display for Value {
             Self::HugeInt(n) => write!(f, "{n}"),
             Self::Float(n) => write_float(f, n),
             Self::Real(n) => write_float(f, n),
+            Self::Bit(bits) => bits.fmt(f),
             Self::Text(s) => write!(f, "{s}"),
             Self::TextList(items) => {
                 write!(f, "[")?;
@@ -127,6 +133,7 @@ impl Value {
             Self::HugeInt(_) => Type::HugeInt,
             Self::Float(_) => Type::Float,
             Self::Real(_) => Type::Double,
+            Self::Bit(_) => Type::Bit,
             Self::Text(_) => Type::Text,
             Self::TextList(_) => Type::TextList,
         }
@@ -201,6 +208,12 @@ impl Value {
         }
         if t == Type::Text {
             return Ok(Self::Text(self.to_string()));
+        }
+        if t == Type::Bit {
+            return BitString::from_value(self).map(Self::Bit);
+        }
+        if let Self::Bit(bits) = self {
+            return bits.cast(t);
         }
         // Rounding through f64 can move a wide integer onto an f32 midpoint.
         if t == Type::Float
@@ -295,6 +308,7 @@ impl Value {
             return Ok(a.cmp(&b));
         }
         match (self, other) {
+            (Self::Bit(a), Self::Bit(b)) => Ok(a.cmp(b)),
             (Self::Text(a), Self::Text(b)) => Ok(a.cmp(b)),
             (Self::Bool(a), Self::Bool(b)) => Ok(a.cmp(b)),
             _ => {
@@ -305,13 +319,22 @@ impl Value {
             }
         }
     }
+    // Coercion is pairwise for predicates. Sorting needs a single
+    // comparison domain for the entire column.
+    pub(crate) fn compare_predicate(&self, other: &Self) -> Result<std::cmp::Ordering> {
+        match (self, other) {
+            (Self::Bit(a), Self::Text(_)) => Ok(a.cmp(&BitString::from_value(other.clone())?)),
+            (Self::Text(_), Self::Bit(b)) => Ok(BitString::from_value(self.clone())?.cmp(b)),
+            _ => self.compare(other),
+        }
+    }
     pub(crate) fn binary(&self, op: &Token, r: &Self) -> Result<Self> {
         use Token::*;
         if matches!(self, Self::Null) || matches!(r, Self::Null) {
             return Ok(Self::Null);
         }
         if matches!(op, Eq | Neq | Gt | Lt | GtEq | LtEq) {
-            let ord = self.compare(r)?;
+            let ord = self.compare_predicate(r)?;
             return Ok(Self::Bool(match op {
                 Eq => ord.is_eq(),
                 Neq => ord.is_ne(),

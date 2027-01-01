@@ -21,7 +21,7 @@ The sqlparser DuckDB tokenizer feeds a subset parser with precedence climbing.
 Column names bind to row slots before projection. The catalog, typed values,
 casts and row executor are Rust. Tables support TINYINT (i8), SMALLINT (i16),
 INT (i32), BIGINT (i64), HUGEINT (i128), FLOAT, DOUBLE,
-VARCHAR, BOOLEAN and NULL; inserts cast all rows before appending. Queries support
+VARCHAR, BIT (alias BITSTRING), BOOLEAN and NULL; inserts cast all rows before appending. Queries support
 arithmetic, / vs //, % (zero divisor raises an integer error or yields floating-point NaN),
 abs, comparisons, IS [NOT] NULL/UNKNOWN/TRUE/FALSE, IS [NOT] DISTINCT FROM, simple WHERE, aliases,
 comma products, VALUES, derived queries and UNION ALL. ORDER BY accepts
@@ -45,6 +45,14 @@ After sorting the combined result, OFFSET skips rows and LIMIT caps the
 remaining rows. Both accept nonnegative integers, alone or in either order.
 Instead of LIMIT, use `FETCH FIRST [count] ROWS ONLY` (NEXT and ROW also
 work). The count defaults to one. OFFSET accepts an optional ROW or ROWS.
+
+BIT keeps leading zeroes and sorts by binary digits, not numeric value.
+Text casts accept binary digits or an `x` prefix followed by hex digits;
+empty text becomes one zero bit. Numeric casts use the full bit pattern
+(eight bits for BOOLEAN). Casting back zero-extends shorter inputs and
+rejects wider inputs, even with leading zeroes. For example, `'11111111'::BIT::INT`
+is 255 but `(-1)::BIT::INT` is -1. BIT functions and bitwise operators
+are not included.
 
 WITH definitions are local to their query and can reference earlier definitions.
 They support column aliases, nested scopes, CREATE TABLE AS WITH and INSERT INTO
