@@ -17,13 +17,14 @@ struct Arm {
 impl Expr {
     // Bind a copy of the whole constant tree: arithmetic can narrow, and
     // binding the original would erase casts needed by DESCRIBE.
-    fn literal_tree(&self) -> Option<Self> {
+    pub(super) fn literal_tree(&self) -> Option<Self> {
         let child = |x: &Self| x.literal_tree().map(Box::new);
         Some(match self {
             Self::Literal(v) => Self::Literal(v.clone()),
             Self::Cast(x, ty) => Self::Cast(child(x)?, *ty),
             Self::Abs(x) => Self::Abs(child(x)?),
             Self::Neg(x) => Self::Neg(child(x)?),
+            Self::BitNot(x) => Self::BitNot(child(x)?),
             Self::Not(x) => Self::Not(child(x)?),
             Self::IsNull(x, n) => Self::IsNull(child(x)?, *n),
             Self::IsTruth(x, t, n) => Self::IsTruth(child(x)?, *t, *n),

@@ -305,6 +305,14 @@ impl Value {
             }
         }
     }
+    pub(crate) fn bit_not(&self) -> Result<Self> {
+        if *self == Self::Null {
+            return Ok(Self::Null);
+        }
+        self.integer()
+            .and_then(|n| Self::from_integer(!n, self.ty()))
+            .ok_or_else(|| "bitwise operations require integers".into())
+    }
     pub(crate) fn binary(&self, op: &Token, r: &Self) -> Result<Self> {
         use Token::*;
         if matches!(self, Self::Null) || matches!(r, Self::Null) {
@@ -321,6 +329,20 @@ impl Value {
                 LtEq => ord.is_le(),
                 _ => unreachable!(),
             }));
+        }
+        if is_bitwise(op) {
+            let (Some(a), Some(b)) = (self.integer(), r.integer()) else {
+                return Err("bitwise operations require integers".into());
+            };
+            let ty = self.ty().max(r.ty());
+            let n = match op {
+                Ampersand => a & b,
+                Pipe => a | b,
+                Sharp => a ^ b,
+                ShiftLeft | ShiftRight => shift(a, b, ty, *op == ShiftLeft)?,
+                _ => unreachable!(),
+            };
+            return Self::from_integer(n, ty).ok_or_else(|| "integer overflow".into());
         }
         if let (Some(a), Some(b)) = (self.integer(), r.integer())
             && *op != Div
@@ -372,6 +394,44 @@ impl Value {
             _ => unreachable!(),
         }))
     }
+}
+
+pub(crate) fn is_bitwise(op: &Token) -> bool {
+    matches!(
+        op,
+        Token::ShiftLeft | Token::ShiftRight | Token::Ampersand | Token::Pipe | Token::Sharp
+    )
+}
+
+fn shift(a: i128, b: i128, ty: Type, left: bool) -> Result<i128> {
+    let bits = match ty {
+        Type::TinyInt => 8,
+        Type::SmallInt => 16,
+        Type::Int => 32,
+        Type::BigInt => 64,
+        Type::HugeInt => 128,
+        _ => unreachable!(),
+    };
+    if !left {
+        return Ok(if (0..bits).contains(&b) { a >> b } else { 0 });
+    }
+    if a < 0 {
+        return Err(format!("Cannot left-shift negative number {a}"));
+    }
+    if b < 0 {
+        return Err(format!("Cannot left-shift by negative number {b}"));
+    }
+    if a == 0 {
+        return Ok(0);
+    }
+    if b >= bits {
+        return Err(format!("Left-shift value {b} is out of range"));
+    }
+    // Check before shifting: checked_shl only validates the count, not lost bits.
+    if a >> (bits - 1 - b) != 0 {
+        return Err(format!("Overflow in left shift ({a} << {b})"));
+    }
+    Ok(a << b)
 }
 
 fn numeric_space(c: char) -> bool {

@@ -59,6 +59,7 @@ impl ProjectionScope<'_> {
                 Some(wider.unwrap_or(ty))
             }
             Expr::Abs(x) | Expr::Neg(x) | Expr::NullIf(x, _) => self.projection_type(x),
+            Expr::BitNot(x) => self.projection_type(x).map(Expr::bit_not_type),
             Expr::Case(case) => {
                 let mut results = case.results();
                 let first = self.inferred_type(results.next()?)?;
@@ -71,11 +72,13 @@ impl ProjectionScope<'_> {
             Expr::Binary(l, op, r) => {
                 let (left, right) = (self.inferred_type(l)?, self.inferred_type(r)?);
                 let ty = Expr::binary_type(left.resolve(), op, right.resolve());
-                Some(if ty.integer() {
-                    left.combine(right).resolve()
-                } else {
-                    ty
-                })
+                Some(
+                    if ty.integer() && left.resolve().integer() && right.resolve().integer() {
+                        left.combine(right).resolve()
+                    } else {
+                        ty
+                    },
+                )
             }
             Expr::Scalar(cell) => {
                 let nested = self

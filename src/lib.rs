@@ -147,6 +147,9 @@ impl Parser {
             Expr::Slot(slot)
         } else if self.keyword("not") {
             Expr::Not(Box::new(self.expr(2, depth + 1)?))
+        } else if self.eat(Token::Tilde) {
+            // Prefix ~ includes arithmetic, but stops before infix bitwise operators.
+            Expr::BitNot(Box::new(self.expr(6, depth + 1)?))
         } else if self.function("exists") {
             self.scalar_input(depth, true)?
         } else if self.peek() == &Token::LParen && self.starts_query(1) {
@@ -165,7 +168,7 @@ impl Parser {
                 self.tokens.next();
                 Expr::Literal(value)
             } else {
-                Expr::Neg(Box::new(self.expr(7, depth + 1)?))
+                Expr::Neg(Box::new(self.expr(8, depth + 1)?))
             }
         } else if self.keyword("case") {
             self.case_expr(depth + 1)?
@@ -226,6 +229,13 @@ impl Parser {
             let y = self.expr(0, depth + 1)?;
             self.expect(Token::RParen)?;
             Expr::Floor(Box::new(Expr::Binary(Box::new(x), Token::Div, Box::new(y))))
+        } else if self.function("xor") {
+            let left = self.expr(0, depth + 1)?;
+            self.expect(Token::Comma)?;
+            let right = self.expr(0, depth + 1)?;
+            self.expect(Token::RParen)?;
+            // Use sqlparser's XOR token internally; DuckDB has no infix #.
+            Expr::Binary(Box::new(left), Token::Sharp, Box::new(right))
         } else if self.function("random") {
             self.expect(Token::RParen)?;
             Expr::Random(Arc::new(random::Stream::new(self.random.clone())))
@@ -336,8 +346,9 @@ impl Parser {
             } else {
                 let prec = match self.peek() {
                     Token::Eq | Token::Neq | Token::Lt | Token::Gt | Token::LtEq | Token::GtEq => 3,
-                    Token::Plus | Token::Minus => 5,
-                    Token::Mul | Token::Div | Token::DuckIntDiv | Token::Mod => 6,
+                    Token::ShiftLeft | Token::ShiftRight | Token::Ampersand | Token::Pipe => 5,
+                    Token::Plus | Token::Minus => 6,
+                    Token::Mul | Token::Div | Token::DuckIntDiv | Token::Mod => 7,
                     _ => break,
                 };
                 if prec < min {
@@ -441,6 +452,7 @@ enum Expr {
 
     Literal(Value),
     Neg(Box<Expr>),
+    BitNot(Box<Expr>),
     Regex(Box<regexp::Call>),
     Abs(Box<Expr>),
     Extremum(scalar_extrema::Kind, Vec<Expr>, Type),
@@ -549,6 +561,7 @@ impl Expr {
             | Self::IsNull(x, _)
             | Self::IsTruth(x, ..)
             | Self::Neg(x)
+            | Self::BitNot(x)
             | Self::Abs(x)
             | Self::Cast(x, _) => x.all_nodes(check),
             Self::In(p) => p.all_nodes(check),
@@ -693,6 +706,13 @@ impl Expr {
                     *self = Self::Literal(value);
                 }
             }
+            Self::BitNot(x) => {
+                x.bind_scope(names, aliases, offset, input_width, columns)?;
+                let ty = x.ty(columns);
+                if !ty.integer() && ty != Type::Null {
+                    return Err("bitwise operations require integers".into());
+                }
+            }
             Self::Not(x)
             | Self::IsNull(x, _)
             | Self::IsTruth(x, ..)
@@ -706,11 +726,21 @@ impl Expr {
             Self::Binary(l, op, r) => {
                 l.bind_scope(names, aliases, offset, input_width, columns)?;
                 r.bind_scope(names, aliases, offset, input_width, columns)?;
+                let bitwise = value::is_bitwise(op);
+                if bitwise
+                    && [l.ty(columns), r.ty(columns)]
+                        .iter()
+                        .any(|t| !t.integer() && *t != Type::Null)
+                {
+                    return Err("bitwise operations require integers".into());
+                }
                 // A fitting integer literal takes the other operand's narrow width.
-                if matches!(
-                    op,
-                    Token::Plus | Token::Minus | Token::Mul | Token::Mod | Token::DuckIntDiv
-                ) {
+                if bitwise
+                    || matches!(
+                        op,
+                        Token::Plus | Token::Minus | Token::Mul | Token::Mod | Token::DuckIntDiv
+                    )
+                {
                     l.bind_integer_literal(r, columns);
                     r.bind_integer_literal(l, columns);
                 } else if matches!(
@@ -873,7 +903,14 @@ impl Expr {
             Self::Regex(call) => call.ty(),
             Self::Floor(x) => x.ty(columns),
             Self::Neg(x) | Self::Abs(x) => x.ty(columns),
+            Self::BitNot(x) => Self::bit_not_type(x.ty(columns)),
             Self::Binary(l, op, r) => Self::binary_type(l.ty(columns), op, r.ty(columns)),
+        }
+    }
+    fn bit_not_type(ty: Type) -> Type {
+        match ty {
+            Type::Null => Type::BigInt,
+            ty => ty,
         }
     }
     fn binary_type(left: Type, op: &Token, right: Type) -> Type {
@@ -882,6 +919,7 @@ impl Expr {
                 Type::Bool
             }
             _ => match (left, right) {
+                (Type::Null, Type::Null) if value::is_bitwise(op) => Type::BigInt,
                 (Type::Float, Type::Float) => Type::Float,
                 (Type::Float, t) | (t, Type::Float) if *op == Token::Mod && t.integer() => {
                     Type::Float
@@ -1069,6 +1107,7 @@ impl Expr {
                 })
             }
             Self::Neg(x) => x.eval(row)?.unary(false),
+            Self::BitNot(x) => x.eval(row)?.bit_not(),
             Self::Regex(call) => call.eval(row),
             Self::Extremum(kind, args, ty) => kind.eval(args, *ty, row),
             Self::Floor(x) => match x.eval(row)? {
