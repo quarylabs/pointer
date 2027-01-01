@@ -1111,6 +1111,9 @@ impl Table {
 impl Parser {
     fn aggregate(&mut self) -> Result<Option<Aggregate>> {
         use AggregateKind::*;
+        if self.macro_definition().is_some() {
+            return Ok(None);
+        }
         let kind = if self.function("count") {
             Count
         } else if self.function("min") {

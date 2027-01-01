@@ -3,6 +3,7 @@ use super::{Catalog, Output, Parser, Result, Session};
 use std::sync::Arc;
 
 pub(super) enum Command {
+    CreateMacro(String, Arc<super::macros::Definition>),
     BindDivision(Vec<super::Token>),
     BindError(&'static str),
     Prepared(super::prepared::Action),
@@ -20,6 +21,9 @@ pub(super) enum Command {
 
 impl Parser {
     pub(super) fn command(&mut self) -> Result<Command> {
+        if self.at_keyword(0, "create") && self.at_keyword(1, "macro") {
+            return self.create_macro();
+        }
         if self.keyword("checkpoint") {
             return Ok(Command::Checkpoint);
         }
@@ -40,8 +44,7 @@ impl Parser {
                 .iter()
                 .take_while(|t| **t != super::Token::SemiColon)
                 .count();
-            let deferred = tokens[..len]
-                .contains(&super::Token::Div)
+            let deferred = super::macros::needs_division_binding(&tokens[..len], &self.macros)
                 .then(|| tokens[..len].to_vec());
             let command = self.sql_command()?;
             return Ok(deferred.map_or(command, Command::BindDivision));
@@ -71,6 +74,11 @@ impl Transaction {
     fn publish(self, committed: &mut Catalog) -> Result<()> {
         // Stage all changes before publishing any, including both sides of a rename.
         let mut next = committed.clone();
+        for (name, definition) in self.working.macros.iter() {
+            if !self.base.macros.contains_key(name) {
+                next.insert_macro(name.clone(), definition.clone())?;
+            }
+        }
         for (name, base) in &self.base.tables {
             let local = self.working.tables.get(name);
             if local.is_some_and(|t| t.unchanged_from(base)) {
@@ -129,6 +137,12 @@ impl Session {
         }
     }
 
+    pub(super) fn macro_snapshot(&self) -> super::macros::Definitions {
+        match &self.transaction {
+            Some(tx) if !tx.aborted => tx.working.macros.clone(),
+            _ => self.committed.lock().unwrap().macros.clone(),
+        }
+    }
     pub(super) fn commands(&mut self, sql: &str) -> Result<Vec<Command>> {
         self.parse(sql).inspect_err(|_| self.abort())
     }
@@ -141,10 +155,28 @@ impl Session {
 
     pub(super) fn run(&mut self, command: Command) -> Result<Output> {
         match command {
+            Command::CreateMacro(name, definition) => {
+                if self.transaction.as_ref().is_some_and(|tx| tx.aborted) {
+                    return Err("transaction is aborted".into());
+                }
+                // DuckDB fixes the body's slash operator at CREATE, not at each call.
+                definition.division.get_or_init(|| {
+                    (
+                        super::Type::Bool,
+                        super::Value::Bool(matches!(
+                            self.division_mode(),
+                            super::variables::DivisionMode::Integer
+                        )),
+                    )
+                });
+                self.with_catalog(false, |catalog, _| catalog.insert_macro(name, definition))
+                    .inspect_err(|_| self.abort())?;
+            }
             Command::BindDivision(tokens) => {
                 let mode = self.division_mode();
                 let mut parser = Parser {
                     random: self.random.clone(),
+                    macros: self.macro_snapshot(),
                     tokens: tokens.into_iter(),
                     prepared_division: Some(matches!(
                         mode,

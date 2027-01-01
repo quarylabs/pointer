@@ -1,6 +1,7 @@
 mod conditional;
 use conditional::Case;
 mod like;
+mod macros;
 mod numeric;
 mod prepared;
 mod query;
@@ -65,6 +66,7 @@ impl Session {
 
 #[derive(Clone, Default)]
 struct Catalog {
+    macros: macros::Definitions,
     csv: Option<Arc<CsvReader>>,
     checkpoint: Option<Arc<Mutex<std::fs::File>>>,
     schema_only: bool,
@@ -74,6 +76,8 @@ struct Catalog {
 
 #[derive(Default)]
 struct Parser {
+    macros: macros::Definitions,
+    expansion: macros::Expansion,
     random: random::Connection,
     bind_error: Option<&'static str>,
     inputs: Vec<membership::Input>,
@@ -143,7 +147,9 @@ impl Parser {
         if depth + self.outer_depth > 64 {
             return Err("expression depth limit".into());
         }
-        let mut left = if let Some(slot) = self.qualify_window()? {
+        let mut left = if let Some(call) = self.macro_call(depth)? {
+            call
+        } else if let Some(slot) = self.qualify_window()? {
             Expr::Slot(slot)
         } else if self.keyword("not") {
             Expr::Not(Box::new(self.expr(2, depth + 1)?))
@@ -260,7 +266,9 @@ impl Parser {
                 Some(Token::DollarQuotedString(s)) => Expr::Literal(Value::Text(s.value)),
                 Some(Token::Word(w)) => {
                     let name = w.value.to_ascii_lowercase();
-                    if self.eat(Token::Period) {
+                    if let Some(argument) = self.macro_argument(&name, depth)? {
+                        argument
+                    } else if self.eat(Token::Period) {
                         Expr::Column(Some(name), self.ident()?)
                     } else {
                         Expr::Column(None, name)
@@ -345,16 +353,27 @@ impl Parser {
                 }
                 let op = self.tokens.next().unwrap();
                 let right = self.expr(prec + 1, depth + 1)?;
-                left = match (op, self.prepared_division) {
-                    (Token::Div, None) => Expr::Slash(
+                left = match (op, self.prepared_division, self.expansion.division()) {
+                    (Token::Div, _, Some(slot)) => match slot.get() {
+                        Some((_, Value::Bool(integer))) => {
+                            let op = if *integer {
+                                Token::DuckIntDiv
+                            } else {
+                                Token::Div
+                            };
+                            Expr::Binary(Box::new(left), op, Box::new(right))
+                        }
+                        _ => Expr::Slash(Box::new(left), slot.clone(), Box::new(right)),
+                    },
+                    (Token::Div, None, None) => Expr::Slash(
                         Box::new(left),
                         self.lookups.division_slot(),
                         Box::new(right),
                     ),
-                    (Token::Div, Some(true)) => {
+                    (Token::Div, Some(true), None) => {
                         Expr::Binary(Box::new(left), Token::DuckIntDiv, Box::new(right))
                     }
-                    (op, _) => Expr::Binary(Box::new(left), op, Box::new(right)),
+                    (op, _, _) => Expr::Binary(Box::new(left), op, Box::new(right)),
                 };
             }
             chain += 1;
@@ -1151,17 +1170,42 @@ impl Session {
     fn parse(&self, sql: &str) -> Result<Vec<Command>> {
         let tokens = query::execution_tokens(sql)?;
         let mut parser = Parser {
+            macros: self.macro_snapshot(),
             random: self.random.clone(),
             tokens: tokens.into_iter(),
             ..Default::default()
         };
         let mut results = vec![];
+        let mut before_transaction = self
+            .transaction
+            .as_ref()
+            .map(|_| self.committed.lock().unwrap().macros.clone());
         while parser.peek() != &Token::EOF {
             if parser.eat(Token::SemiColon) {
                 continue;
             }
             parser.expanded_tokens = 0;
             let stmt = parser.command()?;
+            match &stmt {
+                Command::Begin => before_transaction = Some(parser.macros.clone()),
+                Command::Rollback => {
+                    if let Some(definitions) = before_transaction.take() {
+                        parser.macros = definitions;
+                    }
+                }
+                Command::Commit => {
+                    if let Some(committed) = before_transaction.take()
+                        && !Arc::ptr_eq(&committed, &parser.macros)
+                    {
+                        Arc::make_mut(&mut parser.macros).extend(
+                            committed
+                                .iter()
+                                .map(|(name, definition)| (name.clone(), definition.clone())),
+                        );
+                    }
+                }
+                _ => {}
+            }
             if !parser.inputs.is_empty() {
                 return Err("subqueries require a query or mutation".into());
             }

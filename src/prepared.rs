@@ -28,6 +28,7 @@ pub(super) enum Action {
 pub(super) struct Template {
     tokens: Vec<Token>,
     integer_division: Option<bool>,
+    bind_division: bool,
 }
 
 impl Parameters {
@@ -43,9 +44,11 @@ impl Template {
         &self,
         settings: Option<super::Settings>,
         random: super::random::Connection,
+        macros: super::macros::Definitions,
     ) -> Result<(Command, Parameters)> {
         let mut parser = Parser {
             random,
+            macros,
             tokens: self.tokens.clone().into_iter(),
             prepared_division: self.integer_division,
             settings,
@@ -113,12 +116,14 @@ impl Parser {
                 .iter()
                 .take_while(|t| **t != Token::SemiColon)
                 .count();
+            let tokens = self.tokens.by_ref().take(len).collect::<Vec<_>>();
             let template = Template {
-                tokens: self.tokens.by_ref().take(len).collect(),
+                bind_division: super::macros::needs_division_binding(&tokens, &self.macros),
+                tokens,
                 integer_division: None,
             };
             if let (Command::BindError(message), _) =
-                template.instantiate(None, self.random.clone())?
+                template.instantiate(None, self.random.clone(), self.macros.clone())?
             {
                 self.bind_error = Some(message);
             }
@@ -167,8 +172,8 @@ impl Session {
                     self.division_mode(),
                     super::variables::DivisionMode::Integer
                 ));
-                if template.tokens.contains(&Token::Div) {
-                    template.instantiate(None, self.random.clone())?;
+                if template.bind_division {
+                    template.instantiate(None, self.random.clone(), self.macro_snapshot())?;
                 }
                 self.prepared.insert(name, template);
             }
@@ -180,8 +185,11 @@ impl Session {
                     .prepared
                     .get(&name)
                     .ok_or("unknown prepared statement")?;
-                let (command, mut params) =
-                    template.instantiate(settings.clone(), self.random.clone())?;
+                let (command, mut params) = template.instantiate(
+                    settings.clone(),
+                    self.random.clone(),
+                    self.macro_snapshot(),
+                )?;
                 if !params.named() && args.len() != params.slots.len() {
                     return Err("parameter count mismatch".into());
                 }
