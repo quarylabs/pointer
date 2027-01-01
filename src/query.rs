@@ -11,7 +11,7 @@ mod storage;
 mod window;
 use super::{Catalog, Expr, Output, Parser, Result, Token, Type, Value};
 use mutation::Mutation;
-pub(super) use mutation::{PendingAppend, StoredTable};
+pub(super) use mutation::{PendingAppend, PendingUpdates, StoredTable};
 use reduction::Reduction;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, TryReserveError, hash_map::Entry};
@@ -181,6 +181,8 @@ pub(super) enum CreateMode {
 }
 
 pub(super) enum Statement {
+    CreateIndex(String, String, String, bool),
+    DropIndex(String, bool),
     Threads(Option<Expr>),
     Create(
         String,
@@ -1207,6 +1209,9 @@ impl Parser {
     }
     pub(super) fn statement(&mut self) -> Result<Statement> {
         if self.keyword("create") {
+            if self.keyword("index") {
+                return self.create_index();
+            }
             let replace = self.keyword("or");
             if replace {
                 self.require("replace")?;
@@ -1361,6 +1366,13 @@ impl Parser {
             self.require("table")?;
             Ok(Statement::Mutate(self.ident()?, self.alter()?, vec![]))
         } else if self.keyword("drop") {
+            if self.keyword("index") {
+                let optional = self.keyword("if");
+                if optional {
+                    self.require("exists")?;
+                }
+                return Ok(Statement::DropIndex(self.ident()?, optional));
+            }
             self.require("table")?;
             let if_exists = self.keyword("if");
             if if_exists {
@@ -2123,14 +2135,20 @@ impl Catalog {
         {
             let rows = &table.table.data.rows;
             // Copy-on-write clones the rows, not their spare capacity.
-            *spare = Some(if Arc::strong_count(table) == 1 {
-                rows.capacity() - rows.len()
-            } else {
-                0
-            });
+            *spare = Some(
+                if Arc::strong_count(table) == 1 && Arc::strong_count(&table.table) == 1 {
+                    rows.capacity() - rows.len()
+                } else {
+                    0
+                },
+            );
         }
         match stmt {
             Statement::Threads(value) => self.threads.set(value)?,
+            Statement::CreateIndex(name, table, column, optional) => {
+                self.add_index(name, table, column, optional)?
+            }
+            Statement::DropIndex(name, optional) => self.drop_index(name, optional)?,
             Statement::Read(q) => return Ok(self.query(q)?.data),
             Statement::CreateAs(display_name, q, mode) => {
                 let mut result = Output {
@@ -2173,6 +2191,7 @@ impl Catalog {
                     .map_err(|_| "created row count out of range")?;
                 result.rows.push(vec![Value::BigInt(count)]);
                 let defaults = vec![(Value::Null, None); table.types.len()];
+                self.pending_updates.remove(&name);
                 self.tables.insert(
                     name,
                     Arc::new(StoredTable::new(display_name, table, defaults)),
@@ -2200,6 +2219,7 @@ impl Catalog {
                 for def in constraints {
                     stored.add_constraint(def)?;
                 }
+                self.pending_updates.remove(&name);
                 self.tables.insert(name, Arc::new(stored));
             }
             Statement::Mutate(name, change, inputs) => {
@@ -2251,7 +2271,7 @@ impl Catalog {
                     let table = Arc::make_mut(table);
                     table.append(rows)?;
                     if !updates.is_empty() {
-                        table.apply_upsert_updates(updates);
+                        table.apply_upsert_updates(updates, self.pending_updates.get_mut(&name));
                     }
                 }
                 return Ok(output);
@@ -2663,12 +2683,16 @@ impl Catalog {
         deferred: Vec<membership::Input>,
     ) -> Result<Input<'_>> {
         let qualifier = source.qualifier().map(str::to_owned);
+        let mut stored = None;
         let table = match source.relation {
-            Relation::Table(n) => self
-                .tables
-                .get(&n)
-                .ok_or_else(|| format!("unknown table {n}"))?
-                .scan_table(self.schema_only)?,
+            Relation::Table(n) => {
+                let entry = self
+                    .tables
+                    .get(&n)
+                    .ok_or_else(|| format!("unknown table {n}"))?;
+                stored = Some(entry);
+                entry.scan_table(self.schema_only)?
+            }
             Relation::Derived(q) => {
                 let mut table = self.scoped_query(q, catalog, destination, None)?;
                 table.promote_wide_doubles()?;
@@ -2726,7 +2750,15 @@ impl Catalog {
             Cow::Borrowed(table) => {
                 let data = table.data.rows.as_slice();
                 let mut rows = Cow::Borrowed(data);
-                if let Some((slot, key)) = filter.as_ref().and_then(Expr::integer_equality)
+                if let Some(indices) = stored.and_then(|entry| {
+                    filter
+                        .as_ref()
+                        .and_then(|predicate| entry.scan_candidates(predicate))
+                }) {
+                    if indices.len() != data.len() {
+                        rows = Cow::Owned(indices.into_iter().map(|i| data[i].clone()).collect());
+                    }
+                } else if let Some((slot, key)) = filter.as_ref().and_then(Expr::integer_equality)
                     && table.types[slot].integer()
                 {
                     // A fully matching column can still use borrowed reductions.

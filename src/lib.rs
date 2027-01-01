@@ -65,6 +65,7 @@ impl Session {
 
 #[derive(Clone, Default)]
 struct Catalog {
+    pending_updates: HashMap<String, query::PendingUpdates>,
     csv: Option<Arc<CsvReader>>,
     checkpoint: Option<Arc<Mutex<std::fs::File>>>,
     schema_only: bool,

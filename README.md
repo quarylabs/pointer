@@ -85,6 +85,20 @@ also supported. Conditional branches bind before evaluation; only the selected
 result is evaluated. Numeric results widen to a common type. WHERE and WHEN
 accept numeric predicates (zero is false); JOIN ON requires booleans.
 
+`CREATE INDEX [IF NOT EXISTS] name ON table_name(column_name)` builds a
+nonunique in-memory hash index. Names on the same column share postings.
+Single-table equality filters against constant expressions can use it in
+SELECT, UPDATE and DELETE. SELECT can also probe the leftmost equality in
+an AND filter, then recheck the whole predicate. Other predicates scan. Duplicate keys retain row order, NULLs are omitted
+and signed zeros share one key. Inserts extend the index; deletes, key updates
+and concurrent write merges rebuild postings from live rows. Index DDL follows
+table snapshots. In-place updates of a column block index creation until the
+transaction ends; inserts, deletes and indexed-key updates can commit across
+index creation. Use `DROP INDEX [IF EXISTS] name` to remove all dependent indexes
+before renaming a table or column, dropping a column, changing its type or
+adding a primary key. Unique, expression and composite indexes are not
+supported.
+
 range(end), range(start, end) and range(start, end, step) exclude the end.
 The generate_series table function takes the same integer arguments but includes
 the end when reached exactly. NULL bounds or steps produce no rows.

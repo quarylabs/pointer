@@ -3,16 +3,49 @@ use super::constraint::{Constraint, Definition};
 use super::{Catalog, Expr, Output, Parser, Result, Table, Token, Type, Value};
 pub(crate) use conflict::ConflictClause;
 
-use std::sync::{Arc, OnceLock};
+mod index;
+use std::sync::{Arc, OnceLock, Weak};
+
+// Only the transaction's working catalog holds weak references. Dropping it
+// on commit, rollback or disconnect releases every outstanding column update.
+#[derive(Clone)]
+pub(crate) struct PendingUpdates {
+    first_private_id: u64,
+    columns: Vec<Weak<()>>,
+}
+
+impl PendingUpdates {
+    fn changed(old: &Value, new: &Value) -> bool {
+        match (old, new) {
+            (Value::Float(a), Value::Float(b)) => a != b && !(a.is_nan() && b.is_nan()),
+            (Value::Real(a), Value::Real(b)) => a != b && !(a.is_nan() && b.is_nan()),
+            _ => old != new,
+        }
+    }
+
+    fn record(&mut self, table: &StoredTable, slot: usize) {
+        let column = &table.column_updates[slot];
+        if !self
+            .columns
+            .iter()
+            .any(|entry| std::ptr::eq(entry.as_ptr(), Arc::as_ptr(column)))
+        {
+            self.columns.push(Arc::downgrade(column));
+        }
+    }
+}
 
 #[derive(Clone)]
 pub(crate) struct StoredTable {
+    indexes: Vec<index::Index>,
+    index_schema: Arc<()>,
+    column_updates: Vec<Arc<()>>,
     schema: Arc<()>,
     pub(super) batch: Option<Arc<super::compact::Batch>>,
     // Kept in row order. IDs survive deletes; revisions catch even same-value writes.
-    versions: OnceLock<Vec<(u64, u64)>>,
+    versions: Arc<OnceLock<Vec<(u64, u64)>>>,
     next_id: u64,
-    pub(super) table: Table,
+    pub(super) table: Arc<Table>,
     pub(super) defaults: Vec<Value>,
     pub(super) constraints: Vec<Constraint>,
     pub(super) display_name: String,
@@ -237,14 +270,29 @@ impl StoredTable {
             display_name,
             column_names,
             default_sql,
-            table,
+            index_schema: Arc::new(()),
+            column_updates: table.types.iter().map(|_| Arc::new(())).collect(),
+            table: Arc::new(table),
             defaults,
             constraints: vec![],
             schema: Arc::new(()),
+            versions: Default::default(),
+            indexes: Default::default(),
             batch: None,
-            versions: OnceLock::new(),
             next_id,
         }
+    }
+
+    pub(crate) fn pending_updates(&self) -> PendingUpdates {
+        PendingUpdates {
+            first_private_id: self.next_id,
+            columns: vec![],
+        }
+    }
+
+    fn indexed(&self, slot: usize) -> bool {
+        self.indexes.iter().any(|i| i.slot == slot)
+            || self.constraints.iter().any(|key| key.indexes(slot))
     }
 
     pub(super) fn dense(&self) -> bool {
@@ -252,6 +300,8 @@ impl StoredTable {
     }
 
     pub(super) fn install_batch(&mut self, batch: Arc<super::compact::Batch>) {
+        // An older snapshot can still initialize its dense IDs at the old length.
+        self.versions = Default::default();
         self.next_id += batch.len as u64;
         self.batch = Some(batch);
     }
@@ -265,7 +315,7 @@ impl StoredTable {
     fn reserve_append(&mut self, additional: usize) -> Result<()> {
         // Doubling a large table can exceed the address budget even when
         // the incoming batch fits. Keep amortized growth for small inserts.
-        let stored = &mut self.table.data.rows;
+        let stored = &mut Arc::make_mut(&mut self.table).data.rows;
         if !stored.is_empty() {
             if additional.saturating_mul(size_of::<crate::Row>()) >= 1024 * 1024 {
                 stored.try_reserve_exact(additional)
@@ -276,7 +326,7 @@ impl StoredTable {
             }
             .map_err(|_| "not enough memory for appended rows")?;
         }
-        if let Some(versions) = self.versions.get_mut() {
+        if let Some(versions) = Arc::make_mut(&mut self.versions).get_mut() {
             versions
                 .try_reserve(additional)
                 .map_err(|_| "not enough memory for row versions")?;
@@ -286,9 +336,12 @@ impl StoredTable {
 
     pub(super) fn append(&mut self, rows: Vec<crate::Row>) -> Result<()> {
         self.reserve_append(rows.len())?;
-        let stored = &mut self.table.data.rows;
+        let stored = &mut Arc::make_mut(&mut self.table).data.rows;
         let end = self.next_id + rows.len() as u64;
-        if let Some(versions) = self.versions.get_mut() {
+        for index in &mut self.indexes {
+            index.extend(&rows, self.next_id..end);
+        }
+        if let Some(versions) = Arc::make_mut(&mut self.versions).get_mut() {
             versions.extend((self.next_id..end).map(|id| (id, 0)));
         }
         self.next_id = end;
@@ -304,6 +357,7 @@ impl StoredTable {
     pub(crate) fn unchanged_from(&self, base: &Self) -> bool {
         std::ptr::eq(self, base)
             || (Arc::ptr_eq(&self.schema, &base.schema)
+                && Arc::ptr_eq(&self.index_schema, &base.index_schema)
                 && self.next_id == base.next_id
                 && self.table.data.rows.len() == base.table.data.rows.len()
                 && (self.versions.get().is_none() && base.versions.get().is_none()
@@ -316,6 +370,14 @@ impl StoredTable {
             return Err("transaction conflict: schema changed".into());
         }
         self.expand(0)?;
+        if !Arc::ptr_eq(&local.index_schema, &base.index_schema) {
+            if !Arc::ptr_eq(&self.index_schema, &base.index_schema) {
+                return Err("transaction conflict: indexes changed".into());
+            }
+            self.index_schema = local.index_schema.clone();
+            self.indexes = local.indexes.clone();
+        }
+        self.versions();
         let mut deleted = vec![];
         for &(id, revision) in base.versions() {
             let edit = local.versions().binary_search_by_key(&id, |v| v.0).ok();
@@ -329,13 +391,17 @@ impl StoredTable {
                 .filter(|&i| self.versions()[i].1 == revision)
                 .ok_or("transaction conflict: row changed")?;
             if let Some(i) = edit {
-                self.table.data.rows[index] = local.table.data.rows[i].clone();
-                self.versions.get_mut().unwrap()[index] = local.versions()[i];
+                Arc::make_mut(&mut self.table).data.rows[index] = local.table.data.rows[i].clone();
+                Arc::make_mut(&mut self.versions).get_mut().unwrap()[index] = local.versions()[i];
             } else {
                 deleted.push(index);
             }
         }
-        self.delete(deleted)?;
+        if deleted.is_empty() {
+            self.rebuild_indexes();
+        } else {
+            self.delete(deleted)?;
+        }
         // Both writers may have allocated the same private IDs.
         let first = local.versions().partition_point(|v| v.0 < base.next_id);
         let rows = if local.batch.is_some() {
@@ -365,7 +431,7 @@ impl StoredTable {
             }
         };
         let mut keep = retain();
-        if let Some(versions) = self.versions.get_mut() {
+        if let Some(versions) = Arc::make_mut(&mut self.versions).get_mut() {
             versions.retain(|_| keep());
         } else {
             // Until the first edit, original positions are IDs. Only allocate
@@ -375,10 +441,11 @@ impl StoredTable {
                 .try_reserve_exact(self.table.data.rows.len() - indices.len())
                 .map_err(|_| "not enough memory for row versions")?;
             versions.extend((0..self.next_id).filter(|_| keep()).map(|id| (id, 0)));
-            self.versions = OnceLock::from(versions);
+            self.versions = Arc::new(OnceLock::from(versions));
         }
         let mut keep = retain();
-        self.table.data.rows.retain(|_| keep());
+        Arc::make_mut(&mut self.table).data.rows.retain(|_| keep());
+        self.rebuild_indexes();
         Ok(())
     }
 
@@ -402,8 +469,8 @@ impl StoredTable {
     }
 
     pub(super) fn can_buffer_append(&self) -> bool {
-        // Key checks need the full post-edit row set before the statement returns.
-        !self.table.data.rows.is_empty() && self.constraints.is_empty()
+        // Key checks and index probes need to see the appended rows.
+        !self.table.data.rows.is_empty() && self.constraints.is_empty() && self.indexes.is_empty()
     }
 
     pub(super) fn prepare_insert(
@@ -588,6 +655,9 @@ impl StoredTable {
             return Ok((0..rows.len() + tail.len()).collect());
         };
         filter.bind(&self.bindings(name), &self.table.types)?;
+        if let Some(indices) = self.lookup(filter) {
+            return Ok(indices);
+        }
         let mut indices = vec![];
         for (i, row) in rows.iter().chain(tail).enumerate() {
             if filter.matches_filter(row, true)? {
@@ -655,24 +725,29 @@ impl StoredTable {
                 slots,
                 values,
             } => {
-                if !indices.is_empty() {
-                    self.versions();
+                if indices.is_empty() {
+                    return Ok(());
                 }
+                self.versions();
+                let versions = Arc::make_mut(&mut self.versions).get_mut().unwrap();
+                let rows = &mut Arc::make_mut(&mut self.table).data.rows;
                 let mut values = values.into_iter();
                 for index in indices {
-                    self.versions.get_mut().unwrap()[index].1 += 1;
+                    versions[index].1 += 1;
                     for &slot in &slots {
-                        self.table.data.rows[index][slot] = values.next().unwrap();
+                        rows[index][slot] = values.next().unwrap();
                     }
                 }
             }
             Edit::DropColumn(i) => {
-                self.table.data.names.remove(i);
-                self.table.types.remove(i);
+                let table = Arc::make_mut(&mut self.table);
+                table.data.names.remove(i);
+                table.types.remove(i);
+                self.column_updates.remove(i);
                 self.defaults.remove(i);
                 self.column_names.remove(i);
                 self.default_sql.remove(i);
-                for row in &mut self.table.data.rows {
+                for row in &mut table.data.rows {
                     row.remove(i);
                 }
                 self.schema = Arc::new(());
@@ -725,13 +800,31 @@ impl PendingAppend {
             }
     }
 
-    pub(super) fn stage(&mut self, catalog: &Catalog, change: Mutation) -> Result<Output> {
+    pub(super) fn stage(&mut self, catalog: &mut Catalog, change: Mutation) -> Result<Output> {
         let table = &catalog.tables[&self.name];
         let edit = table.prepare_edit(&self.name, change, &self.rows)?;
         let mut projection = Projection::bind(table, &self.name, vec![])?;
         match &edit {
-            Edit::Delete(indices) | Edit::Update { indices, .. } => {
-                projection.set_count(indices.len())?
+            Edit::Delete(indices) => projection.set_count(indices.len())?,
+            Edit::Update {
+                indices,
+                slots,
+                values,
+            } => {
+                projection.set_count(indices.len())?;
+                if let Some(pending) = catalog.pending_updates.get_mut(&self.name) {
+                    for (offset, &slot) in slots.iter().enumerate() {
+                        if indices.iter().enumerate().any(|(i, &row)| {
+                            row < table.table.data.rows.len()
+                                && PendingUpdates::changed(
+                                    &table.table.data.rows[row][slot],
+                                    &values[i * slots.len() + offset],
+                                )
+                        }) {
+                            pending.record(table, slot);
+                        }
+                    }
+                }
             }
             Edit::DropColumn(_) => {}
         }
@@ -756,7 +849,24 @@ impl Catalog {
             if self.tables.remove(&name).is_none() && !if_exists {
                 return Err(missing());
             }
+            self.pending_updates.remove(&name);
             return Ok(Output::default());
+        }
+        if matches!(
+            change,
+            Mutation::RenameTable(_)
+                | Mutation::RenameColumn(..)
+                | Mutation::DropColumn(_)
+                | Mutation::ChangeType(..)
+                | Mutation::AddPrimary(_)
+        ) && self
+            .tables
+            .get(&name)
+            .is_some_and(|table| !table.indexes.is_empty())
+        {
+            return Err(format!(
+                "Dependency Error: Cannot alter entry \"{name}\" because there are entries that depend on it."
+            ));
         }
         if let Mutation::RenameTable(display_name) = change {
             let new = display_name.to_ascii_lowercase();
@@ -767,6 +877,9 @@ impl Catalog {
             let stored = Arc::make_mut(&mut table);
             stored.display_name = display_name;
             stored.schema = Arc::new(());
+            if let Some(updates) = self.pending_updates.remove(&name) {
+                self.pending_updates.insert(new.clone(), updates);
+            }
             self.tables.insert(new, table);
             return Ok(Output::default());
         }
@@ -786,10 +899,20 @@ impl Catalog {
         let batch = stored.batch.clone();
         let base_len = stored.table.data.rows.len();
         stored.expand(0)?;
-        Self::mutate_rows(stored, name, change, source).inspect_err(|_| {
+        Self::mutate_rows(
+            stored,
+            self.pending_updates.get_mut(&name),
+            name,
+            change,
+            source,
+        )
+        .inspect_err(|_| {
             // Edit validation rolls back row changes. Restore the storage layout too.
             if batch.is_some() {
-                stored.table.data.rows.truncate(base_len);
+                Arc::make_mut(&mut stored.table)
+                    .data
+                    .rows
+                    .truncate(base_len);
                 stored.batch = batch;
             }
         })
@@ -797,6 +920,7 @@ impl Catalog {
 
     fn mutate_rows(
         stored: &mut StoredTable,
+        pending: Option<&mut PendingUpdates>,
         name: String,
         change: Mutation,
         source: Option<super::Input<'_>>,
@@ -865,7 +989,7 @@ impl Catalog {
                     return Ok(projection.result);
                 }
                 stored.versions();
-                let rows = &mut stored.table.data.rows;
+                let rows = &mut Arc::make_mut(&mut stored.table).data.rows;
                 // Swap back on failure before changing any row revisions.
                 let swap = |rows: &mut [crate::Row], values: &mut [Value]| {
                     let mut values = values.iter_mut();
@@ -893,8 +1017,32 @@ impl Catalog {
                         }
                     }
                 }
+                // Indexed updates are delete/insert operations in DuckDB, not
+                // in-place changes that would block construction of an index.
+                if let Some(pending) = pending
+                    && !updates.iter().any(|(slot, _)| stored.indexed(*slot))
+                {
+                    for (offset, (slot, _)) in updates.iter().enumerate() {
+                        if indices.iter().enumerate().any(|(i, &row)| {
+                            stored.versions()[row].0 < pending.first_private_id
+                                && PendingUpdates::changed(
+                                    &stored.table.data.rows[row][*slot],
+                                    &values[i * updates.len() + offset],
+                                )
+                        }) {
+                            pending.record(stored, *slot);
+                        }
+                    }
+                }
+                let versions = Arc::make_mut(&mut stored.versions).get_mut().unwrap();
                 for index in indices {
-                    stored.versions.get_mut().unwrap()[index].1 += 1;
+                    versions[index].1 += 1;
+                }
+                if updates
+                    .iter()
+                    .any(|(slot, _)| stored.indexes.iter().any(|index| index.slot == *slot))
+                {
+                    stored.rebuild_indexes();
                 }
                 return Ok(projection.result);
             }
@@ -906,7 +1054,7 @@ impl Catalog {
                     return Err(format!("duplicate column {new}"));
                 }
                 stored.column_names[i] = display_name;
-                stored.table.data.names[i] = new;
+                Arc::make_mut(&mut stored.table).data.names[i] = new;
             }
             Mutation::Add {
                 column,
@@ -924,11 +1072,13 @@ impl Catalog {
                 }
                 let (default, sql) = default_value(default, ty)?;
                 let value = default.clone().cast(ty)?;
-                for row in &mut stored.table.data.rows {
+                let table = Arc::make_mut(&mut stored.table);
+                for row in &mut table.data.rows {
                     row.push(value.clone());
                 }
-                stored.table.data.names.push(column);
-                stored.table.types.push(ty);
+                table.data.names.push(column);
+                table.types.push(ty);
+                stored.column_updates.push(Arc::new(()));
                 stored.defaults.push(default);
                 stored.column_names.push(display_name);
                 stored.default_sql.push(sql);
@@ -942,12 +1092,14 @@ impl Catalog {
                     return Err("cannot drop a key column".into());
                 }
                 stored.constraints.retain_mut(|key| key.drop_column(i));
-                stored.table.data.names.remove(i);
-                stored.table.types.remove(i);
+                let table = Arc::make_mut(&mut stored.table);
+                table.data.names.remove(i);
+                table.types.remove(i);
+                stored.column_updates.remove(i);
                 stored.defaults.remove(i);
                 stored.column_names.remove(i);
                 stored.default_sql.remove(i);
-                for row in &mut stored.table.data.rows {
+                for row in &mut table.data.rows {
                     row.remove(i);
                 }
             }
@@ -964,7 +1116,8 @@ impl Catalog {
                 stored.defaults[i].clone().cast(ty)?;
                 let mut expr = using.unwrap_or(Expr::Slot(i));
                 expr.bind(&stored.bindings(&name), &stored.table.types)?;
-                let rows = &mut stored.table.data.rows;
+                let table = Arc::make_mut(&mut stored.table);
+                let rows = &mut table.data.rows;
                 let mut values = Vec::new();
                 values
                     .try_reserve_exact(rows.len())
@@ -980,7 +1133,7 @@ impl Catalog {
                 for (row, value) in rows.iter_mut().zip(values) {
                     row[i] = value;
                 }
-                stored.table.types[i] = ty;
+                table.types[i] = ty;
             }
         }
         stored.schema = Arc::new(());

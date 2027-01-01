@@ -222,12 +222,10 @@ impl StoredTable {
     pub(super) fn expand(&mut self, additional: usize) -> Result<()> {
         if let Some(batch) = &self.batch {
             let tail = self.page(self.table.data.rows.len(), batch.len)?;
-            self.table
-                .data
-                .rows
-                .try_reserve_exact(batch.len.saturating_add(additional))
+            let rows = &mut Arc::make_mut(&mut self.table).data.rows;
+            rows.try_reserve_exact(batch.len.saturating_add(additional))
                 .map_err(|_| MEMORY)?;
-            self.table.data.rows.extend(tail.data.rows);
+            rows.extend(tail.data.rows);
             self.batch = None;
         }
         Ok(())

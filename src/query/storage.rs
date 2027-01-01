@@ -20,6 +20,7 @@ struct Schema {
     types: Vec<Type>,
     defaults: Vec<(Value, Option<String>)>,
     constraints: Vec<super::constraint::Definition>,
+    indexes: Vec<(String, String)>,
     count: usize,
 }
 
@@ -236,6 +237,7 @@ impl Catalog {
             let schema = Schema {
                 name: name.clone(),
                 display_name: stored.display_name.clone(),
+                indexes: stored.index_definitions(),
                 constraints: stored
                     .constraints
                     .iter()
@@ -358,6 +360,7 @@ impl Snapshot {
                 types,
                 defaults,
                 constraints,
+                indexes,
                 count,
             }: Schema = rmp_serde::from_read(&mut reader).map_err(storage_error)?;
             let rows = read_rows(&mut reader, count, types.len())?;
@@ -374,7 +377,12 @@ impl Snapshot {
             for constraint in constraints {
                 stored.add_constraint(constraint).map_err(storage_error)?;
             }
-            catalog.tables.insert(name, Arc::new(stored));
+            catalog.tables.insert(name.clone(), Arc::new(stored));
+            for (index, column) in indexes {
+                catalog
+                    .add_index(index, name.clone(), column, false)
+                    .map_err(storage_error)?;
+            }
         }
         catalog.checkpoint = Some(Arc::new(Mutex::new(self.file)));
         catalog.csv = self.csv;
@@ -621,7 +629,7 @@ mod tests {
         {
             let mut catalog = db.committed.lock().unwrap();
             let stored = Arc::make_mut(catalog.tables.get_mut("t").unwrap());
-            stored.table.data.rows[1][0] = Value::Int(1);
+            Arc::make_mut(&mut stored.table).data.rows[1][0] = Value::Int(1);
         }
         let error = db.checkpoint().unwrap().open().err().unwrap();
         assert!(error.contains("unique constraint"), "{error}");
