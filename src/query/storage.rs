@@ -379,6 +379,7 @@ impl Snapshot {
         catalog.checkpoint = Some(Arc::new(Mutex::new(self.file)));
         catalog.csv = self.csv;
         Ok(Session {
+            errors_as_json: false,
             session_order: None,
             temporary_owner: true,
             global_integer_division: Default::default(),

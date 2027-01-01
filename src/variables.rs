@@ -9,6 +9,7 @@ pub(super) enum Action {
     Statement(Statement),
     PreserveInsertionOrder(bool, Option<Expr>),
     NullOrder(NullOrder),
+    ErrorsAsJson(bool),
     IntegerDivision(Scope, Option<Expr>),
     Reset(String),
     Set(String, Expr),
@@ -141,6 +142,9 @@ impl Parser {
         let session = !pragma && !global && self.keyword("session");
         let name = self.ident()?;
         let null_order = matches!(name.as_str(), "default_null_order" | "null_order");
+        if name == "errors_as_json" && global {
+            return Err("global errors_as_json is not supported".into());
+        }
         if null_order && global {
             return Err("global null order is not supported".into());
         }
@@ -148,6 +152,13 @@ impl Parser {
             self.expect(Token::Eq)?;
         }
         let default = reset || (!pragma && self.keyword("default"));
+        if name == "errors_as_json" {
+            let enabled = !default && !self.keyword("false");
+            if enabled {
+                self.require("true")?;
+            }
+            return Ok(Action::ErrorsAsJson(enabled));
+        }
         if name == "integer_division" {
             let scope = if global {
                 Scope::Global
@@ -281,6 +292,7 @@ impl Session {
                 }
             }
             Action::NullOrder(order) => self.default_null_order = order,
+            Action::ErrorsAsJson(enabled) => self.errors_as_json = enabled,
             Action::Statement(stmt) => {
                 return self
                     .with_catalog(matches!(stmt, Statement::Read(_)), |catalog, pending| {

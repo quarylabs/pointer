@@ -120,6 +120,7 @@ impl Session {
             global_integer_division: self.global_integer_division.clone(),
             integer_division: None,
             temporary_owner: false,
+            errors_as_json: false,
             transaction: None,
             session_order: None,
             variables: Default::default(),
@@ -133,7 +134,7 @@ impl Session {
         self.parse(sql).inspect_err(|_| self.abort())
     }
 
-    fn abort(&mut self) {
+    pub(super) fn abort(&mut self) {
         if let Some(tx) = &mut self.transaction {
             tx.aborted = true;
         }
