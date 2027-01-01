@@ -1068,6 +1068,16 @@ fn range(
 }
 
 impl Table {
+    fn check_column_names(&self) -> Result<()> {
+        let mut seen = HashSet::new();
+        for col in &self.data.names {
+            if !seen.insert(col) {
+                return Err(format!("duplicate column {col}"));
+            }
+        }
+        Ok(())
+    }
+
     fn promote_wide_doubles(&mut self) -> Result<()> {
         for (i, &ty) in self.types.iter().enumerate() {
             if ty == Type::Double {
@@ -2123,11 +2133,13 @@ impl Catalog {
         {
             let rows = &table.table.data.rows;
             // Copy-on-write clones the rows, not their spare capacity.
-            *spare = Some(if Arc::strong_count(table) == 1 {
-                rows.capacity() - rows.len()
-            } else {
-                0
-            });
+            *spare = Some(
+                if Arc::strong_count(table) == 1 && table.table.is_unique() {
+                    rows.capacity() - rows.len()
+                } else {
+                    0
+                },
+            );
         }
         match stmt {
             Statement::Threads(value) => self.threads.set(value)?,
@@ -2148,35 +2160,11 @@ impl Catalog {
                     }
                     return Err(format!("table {name} already exists"));
                 }
-                let aliases = q.declared_aliases(self);
-                let mut table = self.query(q)?;
-                let mut seen = HashSet::new();
-                for col in &table.data.names {
-                    if !seen.insert(col) {
-                        return Err(format!("duplicate column {col}"));
-                    }
-                }
-                for ty in &mut table.types {
-                    match ty {
-                        Type::Null => *ty = Type::Int,
-                        Type::Mixed => return Err("unsupported mixed column types".into()),
-                        _ => {}
-                    }
-                }
-                for name in &mut table.data.names {
-                    if let Some(alias) = aliases.get(name) {
-                        name.clone_from(alias);
-                    }
-                }
-                Table::cast_rows(&table.types, &mut table.data.rows)?;
-                let count = i64::try_from(table.data.rows.len())
-                    .map_err(|_| "created row count out of range")?;
+                let stored = self.create_as(display_name, q)?;
+                let count =
+                    i64::try_from(stored.len()).map_err(|_| "created row count out of range")?;
                 result.rows.push(vec![Value::BigInt(count)]);
-                let defaults = vec![(Value::Null, None); table.types.len()];
-                self.tables.insert(
-                    name,
-                    Arc::new(StoredTable::new(display_name, table, defaults)),
-                );
+                self.tables.insert(name, Arc::new(stored));
                 return Ok(result);
             }
             Statement::Create(display_name, mode, names, types, defaults, constraints) => {
@@ -2259,6 +2247,41 @@ impl Catalog {
         }
         Ok(Output::default())
     }
+    fn create_as(&self, display_name: String, mut q: Query) -> Result<StoredTable> {
+        if q.inputs.is_empty()
+            && !q.membership
+            && q.order.is_empty()
+            && q.limit.is_none()
+            && q.offset.is_none()
+            && let Some(Relation::Table(name)) = Query::direct_scan(&mut q.terms)
+            && let Some(source) = self.tables.get(name)
+        {
+            if source.len() > MAX_PRODUCT_ROWS {
+                return Err("cross product limit".into());
+            }
+            source.table.check_column_names()?;
+            return Ok(source.copy_as(display_name));
+        }
+        let aliases = q.declared_aliases(self);
+        let mut table = self.query(q)?;
+        table.check_column_names()?;
+        for ty in &mut table.types {
+            match ty {
+                Type::Null => *ty = Type::Int,
+                Type::Mixed => return Err("unsupported mixed column types".into()),
+                _ => {}
+            }
+        }
+        for name in &mut table.data.names {
+            if let Some(alias) = aliases.get(name) {
+                name.clone_from(alias);
+            }
+        }
+        Table::cast_rows(&table.types, &mut table.data.rows)?;
+        let defaults = vec![(Value::Null, None); table.types.len()];
+        Ok(StoredTable::new(display_name, table, defaults))
+    }
+
     pub(super) fn query(&self, q: Query) -> Result<Table> {
         self.scoped_query(q, self, Destination::Read, None)
     }

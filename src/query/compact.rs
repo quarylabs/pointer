@@ -222,6 +222,7 @@ impl StoredTable {
     pub(super) fn expand(&mut self, additional: usize) -> Result<()> {
         if let Some(batch) = &self.batch {
             let tail = self.page(self.table.data.rows.len(), batch.len)?;
+            self.table.detach(batch.len.saturating_add(additional))?;
             self.table
                 .data
                 .rows

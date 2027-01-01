@@ -3,7 +3,88 @@ use super::constraint::{Constraint, Definition};
 use super::{Catalog, Expr, Output, Parser, Result, Table, Token, Type, Value};
 pub(crate) use conflict::ConflictClause;
 
+use std::collections::TryReserveError;
 use std::sync::{Arc, OnceLock};
+
+// Catalog snapshots and direct CTAS copies can share the materialized data.
+// Even an in-place edit must detach it before changing rows or column bindings.
+#[derive(Clone)]
+pub(super) struct SharedTable(Arc<Table>);
+
+impl SharedTable {
+    pub(super) fn is_unique(&self) -> bool {
+        Arc::strong_count(&self.0) == 1
+    }
+
+    pub(super) fn detach(&mut self, additional: usize) -> Result<()> {
+        if Arc::get_mut(&mut self.0).is_some() {
+            return Ok(());
+        }
+        // Allocate metadata first. Publish only after all nested values and
+        // space for any incoming rows fit, dropping partial data on error.
+        let mut copy = Arc::new(Table {
+            types: self.types.clone(),
+            data: Output {
+                names: self.data.names.clone(),
+                rows: vec![],
+            },
+        });
+        Arc::get_mut(&mut copy).unwrap().data.rows = self
+            .copy_rows(additional)
+            .map_err(|_| "not enough memory to detach shared table")?;
+        self.0 = copy;
+        Ok(())
+    }
+
+    fn copy_rows(
+        &self,
+        additional: usize,
+    ) -> std::result::Result<Vec<crate::Row>, TryReserveError> {
+        fn text(value: &str) -> std::result::Result<String, TryReserveError> {
+            let mut copy = String::new();
+            copy.try_reserve_exact(value.len())?;
+            copy.push_str(value);
+            Ok(copy)
+        }
+
+        let mut rows = Vec::new();
+        rows.try_reserve_exact(self.data.rows.len().saturating_add(additional))?;
+        for row in &self.data.rows {
+            let mut values = Vec::new();
+            values.try_reserve_exact(row.len())?;
+            for value in row {
+                values.push(match value {
+                    Value::Text(s) => Value::Text(text(s)?),
+                    Value::TextList(items) => {
+                        let mut list = Vec::new();
+                        list.try_reserve_exact(items.len())?;
+                        for item in items {
+                            list.push(item.as_deref().map(text).transpose()?);
+                        }
+                        Value::TextList(list)
+                    }
+                    scalar => scalar.clone(),
+                });
+            }
+            rows.push(values);
+        }
+        Ok(rows)
+    }
+}
+
+impl std::ops::Deref for SharedTable {
+    type Target = Table;
+
+    fn deref(&self) -> &Table {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for SharedTable {
+    fn deref_mut(&mut self) -> &mut Table {
+        Arc::get_mut(&mut self.0).expect("detach before mutating a shared table")
+    }
+}
 
 #[derive(Clone)]
 pub(crate) struct StoredTable {
@@ -12,12 +93,67 @@ pub(crate) struct StoredTable {
     // Kept in row order. IDs survive deletes; revisions catch even same-value writes.
     versions: OnceLock<Vec<(u64, u64)>>,
     next_id: u64,
-    pub(super) table: Table,
+    pub(super) table: SharedTable,
     pub(super) defaults: Vec<Value>,
     pub(super) constraints: Vec<Constraint>,
     pub(super) display_name: String,
     pub(super) column_names: Vec<String>,
     pub(super) default_sql: Vec<Option<String>>,
+}
+
+#[test]
+fn direct_ctas_shares_only_data_until_a_write() {
+    let mut db = crate::Session::default();
+    db.execute(
+        "create table src(i int primary key, v varchar default 'source');
+         insert into src values (1,'a'), (2,'b');
+         delete from src where i=1;
+         create table dst as select * from src",
+    )
+    .unwrap();
+    {
+        let catalog = db.committed.lock().unwrap();
+        let src = &catalog.tables["src"];
+        let dst = &catalog.tables["dst"];
+        assert!(Arc::ptr_eq(&src.table.0, &dst.table.0));
+        assert!(!Arc::ptr_eq(&src.schema, &dst.schema));
+        assert_eq!(dst.versions(), [(0, 0)]);
+    }
+    db.execute(
+        "update src set v='changed';
+         insert into dst(i) values (2);
+         alter table dst rename column v to label",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select v from src").unwrap().rows,
+        [vec![Value::Text("changed".into())]]
+    );
+    assert_eq!(
+        db.execute_one("select label from dst").unwrap().rows,
+        [vec![Value::Text("b".into())], vec![Value::Null]]
+    );
+}
+
+#[test]
+fn failed_detach_keeps_the_snapshot_and_can_be_retried() {
+    let mut db = crate::Session::default();
+    db.execute(
+        "create table src as select regexp_extract_all('ab', '.') as v;
+                create table dst as select * from src",
+    )
+    .unwrap();
+    let mut catalog = db.committed.lock().unwrap();
+    let source = catalog.tables["src"].clone();
+    let dst = Arc::make_mut(catalog.tables.get_mut("dst").unwrap());
+    assert!(dst.table.detach(usize::MAX).is_err());
+    assert!(Arc::ptr_eq(&source.table.0, &dst.table.0));
+    assert_eq!(dst.next_id, 1);
+    assert!(dst.versions.get().is_none());
+    dst.append(vec![vec![Value::Null]]).unwrap();
+    assert_eq!(source.table.data.rows.len(), 1);
+    assert_eq!(dst.table.data.rows[0], source.table.data.rows[0]);
+    assert_eq!(dst.versions(), [(0, 0), (1, 0)]);
 }
 
 pub(crate) enum Returning {
@@ -232,6 +368,37 @@ impl StoredTable {
         for name in &mut table.data.names {
             name.make_ascii_lowercase();
         }
+        Self::from_data(
+            display_name,
+            column_names,
+            SharedTable(Arc::new(table)),
+            defaults,
+            default_sql,
+        )
+    }
+
+    pub(super) fn copy_as(&self, display_name: String) -> Self {
+        let width = self.table.types.len();
+        let mut copy = Self::from_data(
+            display_name,
+            self.column_names.clone(),
+            self.table.clone(),
+            vec![Value::Null; width],
+            vec![None; width],
+        );
+        if let Some(batch) = &self.batch {
+            copy.install_batch(batch.clone());
+        }
+        copy
+    }
+
+    fn from_data(
+        display_name: String,
+        column_names: Vec<String>,
+        table: SharedTable,
+        defaults: Vec<Value>,
+        default_sql: Vec<Option<String>>,
+    ) -> Self {
         let next_id = table.data.rows.len() as u64;
         Self {
             display_name,
@@ -263,6 +430,7 @@ impl StoredTable {
     }
 
     fn reserve_append(&mut self, additional: usize) -> Result<()> {
+        self.table.detach(additional)?;
         // Doubling a large table can exceed the address budget even when
         // the incoming batch fits. Keep amortized growth for small inserts.
         let stored = &mut self.table.data.rows;
@@ -315,6 +483,7 @@ impl StoredTable {
         if !Arc::ptr_eq(&self.schema, &base.schema) || !Arc::ptr_eq(&local.schema, &base.schema) {
             return Err("transaction conflict: schema changed".into());
         }
+        self.table.detach(0)?;
         self.expand(0)?;
         let mut deleted = vec![];
         for &(id, revision) in base.versions() {
@@ -355,6 +524,7 @@ impl StoredTable {
         if indices.is_empty() {
             return Ok(());
         }
+        self.table.detach(0)?;
         let retain = || {
             let mut deleted = indices.iter().copied().peekable();
             let mut index = 0;
@@ -865,6 +1035,7 @@ impl Catalog {
                     return Ok(projection.result);
                 }
                 stored.versions();
+                stored.table.detach(0)?;
                 let rows = &mut stored.table.data.rows;
                 // Swap back on failure before changing any row revisions.
                 let swap = |rows: &mut [crate::Row], values: &mut [Value]| {
@@ -905,6 +1076,7 @@ impl Catalog {
                 if new != old && stored.table.data.names.contains(&new) {
                     return Err(format!("duplicate column {new}"));
                 }
+                stored.table.detach(0)?;
                 stored.column_names[i] = display_name;
                 stored.table.data.names[i] = new;
             }
@@ -924,6 +1096,7 @@ impl Catalog {
                 }
                 let (default, sql) = default_value(default, ty)?;
                 let value = default.clone().cast(ty)?;
+                stored.table.detach(0)?;
                 for row in &mut stored.table.data.rows {
                     row.push(value.clone());
                 }
@@ -941,6 +1114,7 @@ impl Catalog {
                 if stored.constraints.iter().any(|key| key.indexes(i)) {
                     return Err("cannot drop a key column".into());
                 }
+                stored.table.detach(0)?;
                 stored.constraints.retain_mut(|key| key.drop_column(i));
                 stored.table.data.names.remove(i);
                 stored.table.types.remove(i);
@@ -964,6 +1138,7 @@ impl Catalog {
                 stored.defaults[i].clone().cast(ty)?;
                 let mut expr = using.unwrap_or(Expr::Slot(i));
                 expr.bind(&stored.bindings(&name), &stored.table.types)?;
+                stored.table.detach(0)?;
                 let rows = &mut stored.table.data.rows;
                 let mut values = Vec::new();
                 values

@@ -170,3 +170,45 @@ fn update_from_counts_matches_before_collapsing_duplicate_targets() {
         [vec![Int(4)], vec![Int(5)]]
     );
 }
+
+#[test]
+fn ctas_respects_star_scan_modifiers() {
+    let mut db = Session::default();
+    db.execute("create table src as select * from range(4)")
+        .unwrap();
+    for (name, clause, expected) in [
+        ("ordered", "order by range desc", vec![3, 2, 1, 0]),
+        ("limited", "limit 2", vec![0, 1]),
+        ("skipped", "offset 3", vec![3]),
+    ] {
+        let output = db
+            .execute_one(&format!(
+                "create table {name} as select * from src {clause}"
+            ))
+            .unwrap();
+        assert_count(&output, expected.len() as i64);
+        let rows = db
+            .execute_one(&format!("select * from {name}"))
+            .unwrap()
+            .rows;
+        assert_eq!(
+            rows,
+            expected
+                .into_iter()
+                .map(|i| vec![BigInt(i)])
+                .collect::<Vec<_>>()
+        );
+    }
+}
+
+#[test]
+fn direct_ctas_rejects_duplicate_folded_names() {
+    let mut db = Session::default();
+    db.execute_one("create table src as select row_number() over () as A, 1 as a")
+        .unwrap();
+    assert_eq!(
+        db.execute_one("create table dst as select * from src")
+            .unwrap_err(),
+        "duplicate column a"
+    );
+}

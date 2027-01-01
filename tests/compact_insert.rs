@@ -143,3 +143,31 @@ fn computed_append_and_page_fit_the_debug_worker_budget() {
         "7\t7\tPASS"
     );
 }
+
+#[test]
+fn direct_copy_counts_and_isolates_compact_rows() {
+    let mut db = Session::default();
+    db.execute(
+        "create table s as select i from range(3) r(i);
+                create table t(i bigint, v varchar);
+                insert into t values (9, 'base');
+                insert into t select i, concat('n', i) from s",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("create table c as select * from t")
+            .unwrap()
+            .rows,
+        [vec![BigInt(4)]]
+    );
+    db.execute("update c set v='edited' where i=2; delete from t where i=9")
+        .unwrap();
+    assert_eq!(
+        db.execute_one("select v from c").unwrap().rows,
+        ["base", "n0", "n1", "edited"].map(|v| vec![Text(v.into())])
+    );
+    assert_eq!(
+        db.execute_one("select v from t").unwrap().rows,
+        ["n0", "n1", "n2"].map(|v| vec![Text(v.into())])
+    );
+}
