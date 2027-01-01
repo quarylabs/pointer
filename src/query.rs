@@ -6,6 +6,7 @@ mod cte;
 mod inspect;
 pub(super) mod membership;
 mod mutation;
+mod pivot;
 mod reduction;
 mod storage;
 mod window;
@@ -420,6 +421,7 @@ impl<C> SortKey<C> {
 }
 #[derive(Clone)]
 pub(super) enum Term {
+    Pivot(Box<pivot::Pivot>),
     Grouped(Box<Query>),
     ShowTables,
     Describe(String),
@@ -612,6 +614,21 @@ impl Aggregate {
             }
             _ => Err("expected number in SUM or PRODUCT".into()),
         }
+    }
+
+    fn finish_average<'a>(&self, cells: impl Iterator<Item = &'a mut Value>) -> bool {
+        let AggregateKind::Reduce(Reduction::Avg { counts, .. }) = &self.kind else {
+            return false;
+        };
+        for (group, cell) in cells.enumerate() {
+            *cell = match *cell {
+                Value::Null => continue,
+                Value::HugeInt(sum) => Value::Real(reduction::integer_average(sum, counts[group])),
+                Value::Real(sum) => Value::Real(sum / counts[group] as f64),
+                _ => unreachable!(),
+            };
+        }
+        true
     }
 
     fn update(
@@ -1424,7 +1441,9 @@ impl Parser {
         let mut anchor_inputs = 0;
         let mut terms = vec![];
         loop {
-            if self.outer_depth > 0 && self.eat(Token::LParen) {
+            if self.keyword("pivot") {
+                terms.push(self.pivot(depth)?);
+            } else if self.outer_depth > 0 && self.eat(Token::LParen) {
                 terms.push(Term::Grouped(Box::new(self.query(depth + 1)?)));
                 self.expect(Token::RParen)?;
             } else if self.keyword("values") {
@@ -2436,6 +2455,7 @@ impl Catalog {
                 types: branch_types,
                 data,
             } = match term {
+                Term::Pivot(pivot) => self.pivot(*pivot)?,
                 Term::Grouped(query) => {
                     let inner = match &required {
                         Some(keys) => Destination::Exists {
@@ -3338,17 +3358,7 @@ impl Catalog {
                 }
                 continue;
             }
-            if let AggregateKind::Reduce(Reduction::Avg { counts, .. }) = &agg.kind {
-                for (group, row) in out.rows.iter_mut().enumerate() {
-                    row[i] = match row[i] {
-                        Value::Null => continue,
-                        Value::HugeInt(sum) => {
-                            Value::Real(reduction::integer_average(sum, counts[group]))
-                        }
-                        Value::Real(sum) => Value::Real(sum / counts[group] as f64),
-                        _ => unreachable!(),
-                    };
-                }
+            if agg.finish_average(out.rows.iter_mut().map(|row| &mut row[i])) {
                 continue;
             }
             if types[i] == Type::Double
