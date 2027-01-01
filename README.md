@@ -131,12 +131,13 @@ limits and diagnostics can differ. No byte-mode \C, named struct extraction,
 or general list operations.
 
 Each SELECT can group by one input column after filtering. COUNT(*), COUNT(),
-COUNT(expr), MIN(expr), MAX(expr), numeric SUM(expr) and PRODUCT(expr) can
-project alongside expressions of the group key. Constants can accompany
-aggregates with or without GROUP BY.
+COUNT(expr), COUNTIF(predicate) (also COUNT_IF), MIN(expr), MAX(expr),
+numeric SUM(expr) and PRODUCT(expr) can project alongside expressions of
+the group key. Constants can accompany aggregates with or without GROUP BY.
 Each of these single-expression aggregates accepts DISTINCT independently, per group
 or across the filtered input without GROUP BY. NULL inputs are ignored;
-with no non-NULL inputs COUNT returns zero and the others return NULL.
+with no non-NULL inputs COUNT and COUNTIF return zero and the others return NULL.
+COUNTIF counts only TRUE and returns HUGEINT.
 
 Grouped and ungrouped queries also support numeric AVG, WEIGHTED_AVG and STDDEV_SAMP (DOUBLE),
 BOOL_AND, BOOL_OR, FIRST, LAST, ANY_VALUE, ARG_MIN, ARG_MAX and STRING_AGG.

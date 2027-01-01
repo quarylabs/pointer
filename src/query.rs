@@ -456,6 +456,7 @@ impl Item {
 enum AggregateKind {
     Reduce(Reduction),
     Count,
+    CountIf,
     Min,
     Max,
     Sum,
@@ -603,6 +604,13 @@ impl Aggregate {
         match &mut self.kind {
             Reduce(kind) => kind.bind_type(input),
             Count => Ok(Type::BigInt),
+            CountIf
+                if matches!(input, Type::Bool | Type::Null)
+                    || matches!(self.arg, Expr::Literal(Value::Text(_))) =>
+            {
+                Ok(Type::HugeInt)
+            }
+            CountIf => Err("expected boolean in COUNTIF".into()),
             Min | Max => Ok(input),
             Sum if input.integer() || matches!(input, Type::Bool | Type::Null) => Ok(Type::HugeInt),
             Sum | Product
@@ -642,6 +650,21 @@ impl Aggregate {
                     _ => unreachable!(),
                 };
                 *state = Value::HugeInt(total);
+            }
+            CountIf => {
+                let Value::HugeInt(n) = state else {
+                    unreachable!()
+                };
+                let b = match value {
+                    Value::Bool(b) => b,
+                    Value::Text(s) => match s.to_ascii_lowercase().as_str() {
+                        "true" | "t" | "yes" | "y" | "on" | "1" => true,
+                        "false" | "f" | "no" | "n" | "off" | "0" => false,
+                        _ => return Err("invalid boolean literal in COUNTIF".into()),
+                    },
+                    _ => return Err("expected boolean in COUNTIF".into()),
+                };
+                *n = n.checked_add(i128::from(b)).ok_or("integer overflow")?;
             }
             Sum | Product => {
                 let value = value.cast(result_type)?;
@@ -1113,6 +1136,8 @@ impl Parser {
         use AggregateKind::*;
         let kind = if self.function("count") {
             Count
+        } else if self.function("countif") || self.function("count_if") {
+            CountIf
         } else if self.function("min") {
             Min
         } else if self.function("max") {
@@ -2943,10 +2968,10 @@ impl Catalog {
                         }
                     }
                     types.push(agg.bind_type(agg.arg.ty(&columns))?);
-                    exprs.push(Expr::Literal(if matches!(agg.kind, AggregateKind::Count) {
-                        Value::BigInt(0)
-                    } else {
-                        Value::Null
+                    exprs.push(Expr::Literal(match agg.kind {
+                        AggregateKind::Count => Value::BigInt(0),
+                        AggregateKind::CountIf => Value::HugeInt(0),
+                        _ => Value::Null,
                     }));
                     // Extrema are duplicate-insensitive, so don't retain their inputs.
                     let seen = (agg.distinct
