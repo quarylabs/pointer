@@ -1163,7 +1163,14 @@ impl Parser {
             _ => Err("expected identifier".into()),
         }
     }
-    fn table_alias(&mut self) -> Result<Option<String>> {
+    fn relation_name(&mut self) -> Result<String> {
+        match self.tokens.next() {
+            Some(Token::Word(w)) => Ok(w.value.to_ascii_lowercase()),
+            Some(Token::SingleQuotedString(name)) => Ok(name.to_ascii_lowercase()),
+            _ => Err("expected identifier".into()),
+        }
+    }
+    fn implicit_table_alias(&mut self) -> Option<String> {
         // DuckDB TableAliasWithoutAs takes Identifier, not the narrower BareColLabel.
         // Pinned PEG keywords outside the unreserved and column-name categories.
         #[rustfmt::skip]
@@ -1182,18 +1189,15 @@ impl Parser {
             "then", "to", "trailing", "true", "union", "unique", "unpack", "unpivot", "using",
             "variadic", "verbose", "when", "where", "window", "with",
         ];
-        if self.keyword("as") {
-            return self.ident().map(Some);
-        }
         let Token::Word(word) = self.peek() else {
-            return Ok(None);
+            return None;
         };
         let name = word.value.to_ascii_lowercase();
         if word.quote_style.is_none() && RESERVED.binary_search(&name.as_str()).is_ok() {
-            return Ok(None);
+            return None;
         }
         self.tokens.next();
-        Ok(Some(name))
+        Some(name)
     }
 
     fn alias(&mut self) -> Result<Option<String>> {
@@ -1303,8 +1307,10 @@ impl Parser {
             let name = self.ident()?;
             let alias = if self.at_keyword(0, "set") {
                 None
+            } else if self.keyword("as") {
+                Some(self.ident()?)
             } else {
-                self.table_alias()?
+                self.implicit_table_alias()
             };
             self.require("set")?;
             let mut assignments = vec![];
@@ -1831,9 +1837,17 @@ impl Parser {
                 ..Query::default()
             })
         } else {
-            Relation::Table(self.ident()?)
+            Relation::Table(self.relation_name()?)
         };
-        let alias = self.table_alias()?;
+        let alias = if self.keyword("as") {
+            let name = self.relation_name()?;
+            if name.is_empty() {
+                return Err("Empty table alias name not supported".into());
+            }
+            Some(name)
+        } else {
+            self.implicit_table_alias()
+        };
         let columns = if alias.is_some() {
             self.column_aliases()?
         } else {
@@ -1849,7 +1863,7 @@ impl Parser {
         let mut columns = vec![];
         if self.eat(Token::LParen) {
             loop {
-                columns.push(self.ident()?);
+                columns.push(self.relation_name()?);
                 if !self.eat(Token::Comma) {
                     break;
                 }
