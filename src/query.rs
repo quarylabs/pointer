@@ -6,6 +6,7 @@ mod cte;
 mod inspect;
 pub(super) mod membership;
 mod mutation;
+mod range_storage;
 mod reduction;
 mod storage;
 mod window;
@@ -997,17 +998,15 @@ impl RangeKind {
     }
 }
 
-fn range(
-    kind: RangeKind,
-    args: Vec<Expr>,
-    threads: &super::threads::Threads,
-    append_spare: Option<usize>,
-) -> Result<Table> {
+fn range_bounds(kind: RangeKind, args: &mut [Expr]) -> Result<(i128, i128, i128)> {
     let mut bounds = vec![];
     let mut empty = false;
-    for mut arg in args {
+    for arg in args {
         arg.bind(&[], &[])?;
-        match arg.eval(&[])? {
+        let value = arg.eval(&[])?;
+        // A small CTAS falls back to the ordinary scan; reuse volatile bounds.
+        *arg = Expr::Literal(value.clone());
+        match value {
             Value::TinyInt(n) => bounds.push(i128::from(n)),
             Value::SmallInt(n) => bounds.push(i128::from(n)),
             Value::Int(n) => bounds.push(i128::from(n)),
@@ -1017,7 +1016,7 @@ fn range(
         }
     }
     if empty {
-        return Ok(Table::range(kind, vec![]));
+        return Ok((0, 1, 0));
     }
     let (start, end, step) = match *bounds.as_slice() {
         [end] => (0, end, 1),
@@ -1035,6 +1034,16 @@ fn range(
         RangeKind::GenerateSeries if distance < 0 => 0,
         RangeKind::GenerateSeries => distance / step.abs() + 1,
     };
+    Ok((start, step, len))
+}
+
+fn range(
+    kind: RangeKind,
+    mut args: Vec<Expr>,
+    threads: &super::threads::Threads,
+    append_spare: Option<usize>,
+) -> Result<Table> {
+    let (start, step, len) = range_bounds(kind, &mut args)?;
     if len > MAX_PRODUCT_ROWS as i128 {
         return Err("range limit".into());
     }
@@ -2132,7 +2141,7 @@ impl Catalog {
         match stmt {
             Statement::Threads(value) => self.threads.set(value)?,
             Statement::Read(q) => return Ok(self.query(q)?.data),
-            Statement::CreateAs(display_name, q, mode) => {
+            Statement::CreateAs(display_name, mut q, mode) => {
                 let mut result = Output {
                     names: vec!["Count".into()],
                     rows: vec![],
@@ -2148,8 +2157,17 @@ impl Catalog {
                     }
                     return Err(format!("table {name} already exists"));
                 }
-                let aliases = q.declared_aliases(self);
-                let mut table = self.query(q)?;
+                let scope = (!q.ctes.is_empty())
+                    .then(|| self.with_scope(&mut q, self))
+                    .transpose()?;
+                let source = scope.as_ref().unwrap_or(self);
+                if let Some(stored) = source.range_ctas(self, &display_name, &mut q)? {
+                    result.rows.push(vec![Value::BigInt(stored.len() as i64)]);
+                    self.tables.insert(name, Arc::new(stored));
+                    return Ok(result);
+                }
+                let aliases = q.declared_aliases(source);
+                let mut table = source.scoped_query(q, self, Destination::Read, None)?;
                 let mut seen = HashSet::new();
                 for col in &table.data.names {
                     if !seen.insert(col) {
@@ -2816,11 +2834,48 @@ impl Catalog {
             }
         }
         let single = sources.len() == 1 && sources[0].joins.is_empty();
+        let range = if !self.schema_only
+            && filter.is_none()
+            && group.is_none()
+            && qualify.is_none()
+            && items.iter().any(|item| matches!(item, Item::Aggregate(..)))
+            && items.iter().all(|item| {
+                matches!(
+                    item,
+                    Item::Aggregate(..) | Item::Expression(Expr::Literal(_), _)
+                )
+            })
+            && single
+            && let Relation::Table(name) = &sources[0].first.relation
+            && let Some(table) = self.tables.get(name)
+            && let Some(range) = table.range_batch()
+        {
+            Some((table, range))
+        } else {
+            None
+        };
         let Input {
             names,
             columns,
             rows,
-        } = if single {
+        } = if let Some((table, _)) = range {
+            let source = &sources[0].first;
+            if source.columns.len() > 1 {
+                return Err("too many column aliases".into());
+            }
+            let name = source.columns.first().unwrap_or(&table.table.data.names[0]);
+            let names = vec![super::Binding::new(
+                source.qualifier().map(str::to_owned),
+                name.clone(),
+                0,
+            )];
+            self.bind_filter(catalog, &mut filter, deferred, &names, &table.table.types)?;
+            Input {
+                names,
+                columns: table.table.types.clone(),
+                rows: Cow::Owned(vec![]),
+            }
+        } else if single {
             // A single derived source can discard values when the outer
             // EXISTS needs only its row count, not any input columns.
             let source = sources.pop().unwrap().first;
@@ -3124,6 +3179,14 @@ impl Catalog {
         let global = group.is_none() && !aggregates.is_empty();
         if let Some(keep) = &required {
             aggregates.retain(|(slot, _, _)| keep[*slot]);
+        }
+        // Compact reductions never evaluate expressions, even when rejected.
+        if let Some((_, range)) = range {
+            out.rows.push(project(&[])?);
+            for (slot, agg, _) in &aggregates {
+                out.rows[0][*slot] = range.reduce(agg)?;
+            }
+            return Ok(Table { types, data: out });
         }
         // Pruned aggregate inputs must not consume seeded streams.
         for (_, agg, _) in &aggregates {
