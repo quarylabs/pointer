@@ -10,6 +10,8 @@ struct Snapshot {
     file: File,
     settings: crate::threads::Snapshot,
     csv: Option<Arc<crate::CsvReader>>,
+    parquet: Option<Arc<crate::ParquetReader>>,
+    parquet_scans: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -281,11 +283,20 @@ impl Session {
 
     /// Discard the current database and create a fresh disposable one.
     pub fn load_temporary(self) -> Result<Self, String> {
-        let csv = self.committed.lock().map_err(storage_error)?.csv.clone();
+        let (csv, parquet, parquet_scans) = {
+            let catalog = self.committed.lock().map_err(storage_error)?;
+            (
+                catalog.csv.clone(),
+                catalog.parquet.clone(),
+                catalog.parquet_scans.clone(),
+            )
+        };
         drop(self);
         let file = tempfile::tempfile().map_err(storage_error)?;
         let fresh = Catalog {
             csv,
+            parquet,
+            parquet_scans,
             checkpoint: Some(Arc::new(Mutex::new(file))),
             ..Catalog::default()
         };
@@ -334,6 +345,8 @@ impl Session {
             file,
             settings,
             csv: catalog.csv,
+            parquet: catalog.parquet,
+            parquet_scans: catalog.parquet_scans,
         })
     }
 }
@@ -378,6 +391,8 @@ impl Snapshot {
         }
         catalog.checkpoint = Some(Arc::new(Mutex::new(self.file)));
         catalog.csv = self.csv;
+        catalog.parquet = self.parquet;
+        catalog.parquet_scans = self.parquet_scans;
         Ok(Session {
             session_order: None,
             temporary_owner: true,

@@ -142,6 +142,7 @@ impl Type {
             Self::Float => "FLOAT",
             Self::Double => "DOUBLE",
             Self::Text => "VARCHAR",
+            Self::Blob => "BLOB",
             Self::TextList => "VARCHAR[]",
             Self::Null | Self::Mixed => return Err("invalid stored type".into()),
         }

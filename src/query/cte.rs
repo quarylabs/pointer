@@ -71,6 +71,7 @@ impl Query {
                             | Relation::Tokenize(_)
                             | Relation::Autocomplete(_)
                             | Relation::Csv(_)
+                            | Relation::Parquet(_)
                             | Relation::DatabaseSize => {}
                         }
                     }

@@ -16,6 +16,7 @@ pub(crate) enum Type {
     Float,
     Double,
     Text,
+    Blob,
     TextList,
 }
 impl Type {
@@ -66,6 +67,7 @@ pub enum Value {
     Float(f32),
     Real(f64),
     Text(String),
+    Blob(Box<[u8]>),
     TextList(Vec<Option<String>>),
 }
 
@@ -90,6 +92,16 @@ impl fmt::Display for Value {
             Self::HugeInt(n) => write!(f, "{n}"),
             Self::Float(n) => write_float(f, n),
             Self::Real(n) => write_float(f, n),
+            Self::Blob(bytes) => {
+                for &b in bytes {
+                    if (32..127).contains(&b) && !matches!(b, b'\\' | b'\'' | b'"') {
+                        write!(f, "{}", char::from(b))?;
+                    } else {
+                        write!(f, "\\x{b:02X}")?;
+                    }
+                }
+                Ok(())
+            }
             Self::Text(s) => write!(f, "{s}"),
             Self::TextList(items) => {
                 write!(f, "[")?;
@@ -127,6 +139,7 @@ impl Value {
             Self::HugeInt(_) => Type::HugeInt,
             Self::Float(_) => Type::Float,
             Self::Real(_) => Type::Double,
+            Self::Blob(_) => Type::Blob,
             Self::Text(_) => Type::Text,
             Self::TextList(_) => Type::TextList,
         }
@@ -295,6 +308,7 @@ impl Value {
             return Ok(a.cmp(&b));
         }
         match (self, other) {
+            (Self::Blob(a), Self::Blob(b)) => Ok(a.cmp(b)),
             (Self::Text(a), Self::Text(b)) => Ok(a.cmp(b)),
             (Self::Bool(a), Self::Bool(b)) => Ok(a.cmp(b)),
             _ => {

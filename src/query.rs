@@ -6,6 +6,7 @@ mod cte;
 mod inspect;
 pub(super) mod membership;
 mod mutation;
+mod parquet;
 mod reduction;
 mod storage;
 mod window;
@@ -30,6 +31,7 @@ pub(super) struct SelectAlias {
 enum GroupKey {
     Null,
     Bool(bool),
+    Blob(Box<[u8]>),
     Text(Box<str>),
     TextList(Box<[Option<String>]>),
     Number(u64),
@@ -45,6 +47,7 @@ impl GroupKey {
         let n = match value {
             Value::Null => return Self::Null,
             Value::Bool(b) => return Self::Bool(*b),
+            Value::Blob(b) => return Self::Blob(b.clone()),
             Value::Text(s) => return Self::Text(s.as_str().into()),
             Value::TextList(v) => return Self::TextList(v.as_slice().into()),
             Value::TinyInt(_)
@@ -967,7 +970,7 @@ impl Source {
             Relation::Tokenize(_) => Some("sql_tokenize"),
             Relation::Autocomplete(_) => Some("sql_auto_complete"),
             Relation::DatabaseSize => Some("pragma_database_size"),
-            Relation::Derived(_) | Relation::Csv(_) => None,
+            Relation::Derived(_) | Relation::Csv(_) | Relation::Parquet(_) => None,
         })
     }
 }
@@ -980,6 +983,7 @@ enum Relation {
     Autocomplete(Box<autocomplete::Arguments>),
     Range(RangeKind, Vec<Expr>, Option<usize>),
     Csv(Box<csv::Scan>),
+    Parquet(String),
 }
 
 #[derive(Clone, Copy)]
@@ -1824,6 +1828,18 @@ impl Parser {
             Relation::Range(kind, args, None)
         } else if self.function("read_csv") || self.function("read_csv_auto") {
             Relation::Csv(Box::new(self.csv_scan()?))
+        } else if self.function("read_parquet") || self.function("parquet_scan") {
+            let Some(Token::SingleQuotedString(path)) = self.tokens.next() else {
+                return Err("expected Parquet fixture literal".into());
+            };
+            self.expect(Token::RParen)?;
+            Relation::Parquet(path)
+        } else if let Token::SingleQuotedString(path) = self.peek()
+            && path.to_ascii_lowercase().ends_with(".parquet")
+        {
+            let path = path.clone();
+            self.tokens.next();
+            Relation::Parquet(path)
         } else if self.keyword("values") {
             Relation::Derived(Query {
                 terms: vec![self.values()?],
@@ -2678,6 +2694,7 @@ impl Catalog {
             Relation::Autocomplete(arg) => Cow::Owned(catalog.autocomplete(*arg)?),
             Relation::DatabaseSize => Cow::Owned(catalog.database_size()?),
             Relation::Csv(scan) => Cow::Owned(scan.read(self)?),
+            Relation::Parquet(path) => Cow::Owned(parquet::read(self, &path)?),
             Relation::Range(kind, args, _) if self.schema_only => {
                 for mut arg in args {
                     arg.bind(&[], &[])?;
