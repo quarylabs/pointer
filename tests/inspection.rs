@@ -6,6 +6,71 @@ fn text(s: &str) -> Value {
 }
 
 #[test]
+fn duckdb_tables_preserves_quotes_and_transaction_visibility() {
+    let mut db = Session::default();
+    let mut reader = db.connect();
+    let names = "select t.table_name from DuckDB_Tables t order by 1";
+    let empty = db.execute_one(names).unwrap();
+    assert_eq!(empty.names, ["table_name"]);
+    assert!(empty.rows.is_empty());
+
+    db.execute(r#"create table "'QuotedName'"(i int)"#).unwrap();
+    let count = "select count(*) from duckdb_tables where table_name = '''QuotedName'''";
+    assert_eq!(
+        db.execute_one(count).unwrap().rows,
+        [vec![Value::BigInt(1)]]
+    );
+    reader.execute_one("begin").unwrap();
+    assert_eq!(
+        reader.execute_one(names).unwrap().rows,
+        [vec![text("'QuotedName'")]]
+    );
+    db.execute(
+        r#"begin; alter table "'QuotedName'" rename to "MiX"".";
+           create table Other(i int)"#,
+    )
+    .unwrap();
+    let renamed = [vec![text("MiX\".")], vec![text("Other")]];
+    assert_eq!(db.execute_one(names).unwrap().rows, renamed);
+    db.execute_one("commit").unwrap();
+    assert_eq!(
+        reader.execute_one(names).unwrap().rows,
+        [vec![text("'QuotedName'")]]
+    );
+    reader.execute("commit; begin; drop table other").unwrap();
+    assert_eq!(
+        reader.execute_one(names).unwrap().rows,
+        [vec![text("MiX\".")]]
+    );
+    reader.execute_one("rollback").unwrap();
+    assert_eq!(reader.execute_one(names).unwrap().rows, renamed);
+}
+
+#[test]
+fn duckdb_tables_excludes_ctes_even_when_they_shadow_tables() {
+    let mut db = Session::default();
+    db.execute_one("create table RealTable(i int)").unwrap();
+    let result = db
+        .execute_one(
+            "with realtable as (select 1 as i), extra as (select * from realtable)
+             select table_name from duckdb_tables, extra",
+        )
+        .unwrap();
+    assert_eq!(result.rows, [vec![text("RealTable")]]);
+}
+
+#[test]
+fn user_table_shadows_duckdb_tables() {
+    let mut db = Session::default();
+    db.execute("create table DuckDB_Tables(i int); insert into duckdb_tables values (42)")
+        .unwrap();
+    assert_eq!(
+        db.execute_one("select i from duckdb_tables").unwrap().rows,
+        [vec![Value::Int(42)]]
+    );
+}
+
+#[test]
 fn described_defaults_preserve_integer_casts_before_folding() {
     let mut db = Session::default();
     db.execute_one("create table a(i bigint default 2147483647::bigint + 1)")

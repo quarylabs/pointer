@@ -2446,7 +2446,7 @@ impl Catalog {
                     };
                     self.scoped_query(*query, catalog, inner, Some(&mut grouped_aliases))?
                 }
-                Term::ShowTables => catalog.show_tables(),
+                Term::ShowTables => catalog.table_names("name"),
                 Term::Describe(name) => catalog.describe(&name)?,
                 Term::Values(mut rows) => {
                     let width = rows[0].len();
@@ -2664,11 +2664,11 @@ impl Catalog {
     ) -> Result<Input<'_>> {
         let qualifier = source.qualifier().map(str::to_owned);
         let table = match source.relation {
-            Relation::Table(n) => self
-                .tables
-                .get(&n)
-                .ok_or_else(|| format!("unknown table {n}"))?
-                .scan_table(self.schema_only)?,
+            Relation::Table(n) => match self.tables.get(&n) {
+                Some(stored) => stored.scan_table(self.schema_only)?,
+                None if n == "duckdb_tables" => Cow::Owned(catalog.table_names("table_name")),
+                None => return Err(format!("unknown table {n}")),
+            },
             Relation::Derived(q) => {
                 let mut table = self.scoped_query(q, catalog, destination, None)?;
                 table.promote_wide_doubles()?;

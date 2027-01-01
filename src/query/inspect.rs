@@ -61,7 +61,7 @@ impl Parser {
 }
 
 impl Catalog {
-    pub(super) fn show_tables(&self) -> Table {
+    pub(super) fn table_names(&self, column: &str) -> Table {
         let mut names: Vec<_> = if self.schema_only {
             vec![]
         } else {
@@ -74,7 +74,7 @@ impl Catalog {
         Table {
             types: vec![Type::Text],
             data: Output {
-                names: vec!["name".into()],
+                names: vec![column.into()],
                 rows: names.into_iter().map(|n| vec![Value::Text(n)]).collect(),
             },
         }
