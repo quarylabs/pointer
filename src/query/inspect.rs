@@ -197,6 +197,9 @@ impl Expr {
                     format!("-{operand}")
                 }
             }
+            Self::Levenshtein(l, r) => {
+                format!("levenshtein({}, {})", l.default_sql()?, r.default_sql()?)
+            }
             Self::Extremum(kind, args, _) => {
                 let args = args
                     .iter()

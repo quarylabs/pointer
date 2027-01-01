@@ -110,7 +110,7 @@ fn needs_division_mode(expr: &Expr) -> Result<bool> {
     match expr {
         Expr::Literal(_) => Ok(false),
         Expr::Cast(x, ..) | Expr::Neg(x) | Expr::Abs(x) => needs_division_mode(x),
-        Expr::Slash(l, _, r) | Expr::Binary(l, _, r) => {
+        Expr::Slash(l, _, r) | Expr::Binary(l, _, r) | Expr::Levenshtein(l, r) => {
             let left = needs_division_mode(l)?;
             let right = needs_division_mode(r)?;
             Ok(left || right || matches!(expr, Expr::Slash(..)))

@@ -119,6 +119,10 @@ in its left position for * and bare references (right value for RIGHT,
 coalesced for FULL). Qualified columns and table.* retain both inputs.
 No lateral references, hash joins or filter pushdown.
 
+levenshtein(a, b) and its alias editdist3 count single Unicode scalar insertions,
+deletions and substitutions between VARCHAR values. They return BIGINT and
+propagate NULL.
+
 String filters support NOT, regexp_matches (search) and regexp_full_match.
 regexp_extract returns one capture (default 0, constant index 0–9);
 regexp_extract_all returns a VARCHAR list, with NULL for unmatched groups.

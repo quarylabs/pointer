@@ -1,5 +1,6 @@
 mod conditional;
 use conditional::Case;
+mod levenshtein;
 mod like;
 mod numeric;
 mod prepared;
@@ -226,6 +227,12 @@ impl Parser {
             let y = self.expr(0, depth + 1)?;
             self.expect(Token::RParen)?;
             Expr::Floor(Box::new(Expr::Binary(Box::new(x), Token::Div, Box::new(y))))
+        } else if self.function("levenshtein") || self.function("editdist3") {
+            let left = self.expr(0, depth + 1)?;
+            self.expect(Token::Comma)?;
+            let right = self.expr(0, depth + 1)?;
+            self.expect(Token::RParen)?;
+            Expr::Levenshtein(Box::new(left), Box::new(right))
         } else if self.function("random") {
             self.expect(Token::RParen)?;
             Expr::Random(Arc::new(random::Stream::new(self.random.clone())))
@@ -442,6 +449,7 @@ enum Expr {
     Literal(Value),
     Neg(Box<Expr>),
     Regex(Box<regexp::Call>),
+    Levenshtein(Box<Expr>, Box<Expr>),
     Abs(Box<Expr>),
     Extremum(scalar_extrema::Kind, Vec<Expr>, Type),
     Floor(Box<Expr>),
@@ -558,6 +566,7 @@ impl Expr {
             | Self::Distinct(l, r, _)
             | Self::And(l, r)
             | Self::Or(l, r)
+            | Self::Levenshtein(l, r)
             | Self::NullIf(l, r) => l.all_nodes(check) && r.all_nodes(check),
         }
     }
@@ -726,7 +735,11 @@ impl Expr {
                     };
                 }
             }
-            Self::Distinct(l, r, _) | Self::And(l, r) | Self::Or(l, r) | Self::NullIf(l, r) => {
+            Self::Distinct(l, r, _)
+            | Self::And(l, r)
+            | Self::Or(l, r)
+            | Self::Levenshtein(l, r)
+            | Self::NullIf(l, r) => {
                 l.bind_scope(names, aliases, offset, input_width, columns)?;
                 r.bind_scope(names, aliases, offset, input_width, columns)?;
             }
@@ -870,6 +883,7 @@ impl Expr {
             | Self::And(..)
             | Self::Or(..) => Type::Bool,
             Self::Cast(_, t) => *t,
+            Self::Levenshtein(..) => Type::BigInt,
             Self::Regex(call) => call.ty(),
             Self::Floor(x) => x.ty(columns),
             Self::Neg(x) | Self::Abs(x) => x.ty(columns),
@@ -1070,6 +1084,7 @@ impl Expr {
             }
             Self::Neg(x) => x.eval(row)?.unary(false),
             Self::Regex(call) => call.eval(row),
+            Self::Levenshtein(l, r) => levenshtein::eval(l.eval(row)?, r.eval(row)?),
             Self::Extremum(kind, args, ty) => kind.eval(args, *ty, row),
             Self::Floor(x) => match x.eval(row)? {
                 Value::Float(n) => Ok(Value::Float(n.floor())),
