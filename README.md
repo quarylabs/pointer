@@ -85,6 +85,11 @@ also supported. Conditional branches bind before evaluation; only the selected
 result is evaluated. Numeric results widen to a common type. WHERE and WHEN
 accept numeric predicates (zero is false); JOIN ON requires booleans.
 
+`duckdb_keywords()` exposes the pinned DuckDB parser's keyword names and
+categories as VARCHAR columns `keyword_name` and `keyword_category`. A keyword
+can appear in multiple categories. This describes the upstream grammar, not
+which statements Pointer implements.
+
 range(end), range(start, end) and range(start, end, step) exclude the end.
 The generate_series table function takes the same integer arguments but includes
 the end when reached exactly. NULL bounds or steps produce no rows.

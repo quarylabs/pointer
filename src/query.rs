@@ -8,6 +8,7 @@ pub(super) mod membership;
 mod mutation;
 mod reduction;
 mod storage;
+mod system;
 mod window;
 use super::{Catalog, Expr, Output, Parser, Result, Token, Type, Value};
 use mutation::Mutation;
@@ -964,6 +965,7 @@ impl Source {
         self.alias.as_deref().or(match &self.relation {
             Relation::Table(name) => Some(name),
             Relation::Range(kind, ..) => Some(kind.name()),
+            Relation::System(source) => Some(source.name),
             Relation::Tokenize(_) => Some("sql_tokenize"),
             Relation::Autocomplete(_) => Some("sql_auto_complete"),
             Relation::DatabaseSize => Some("pragma_database_size"),
@@ -975,6 +977,7 @@ impl Source {
 enum Relation {
     Table(String),
     Derived(Query),
+    System(&'static system::SystemTable),
     DatabaseSize,
     Tokenize(Box<Expr>),
     Autocomplete(Box<autocomplete::Arguments>),
@@ -1831,7 +1834,16 @@ impl Parser {
                 ..Query::default()
             })
         } else {
-            Relation::Table(self.ident()?)
+            let name = self.ident()?;
+            if self.peek() == &Token::LParen
+                && let Some(source) = system::TABLES.iter().find(|source| source.name == name)
+            {
+                self.expect(Token::LParen)?;
+                self.expect(Token::RParen)?;
+                Relation::System(source)
+            } else {
+                Relation::Table(name)
+            }
         };
         let alias = self.table_alias()?;
         let columns = if alias.is_some() {
@@ -2674,6 +2686,7 @@ impl Catalog {
                 table.promote_wide_doubles()?;
                 Cow::Owned(table)
             }
+            Relation::System(source) => Cow::Owned(source.scan(catalog, self.schema_only)?),
             Relation::Tokenize(arg) => Cow::Owned(self.sql_tokenize(*arg)?),
             Relation::Autocomplete(arg) => Cow::Owned(catalog.autocomplete(*arg)?),
             Relation::DatabaseSize => Cow::Owned(catalog.database_size()?),
