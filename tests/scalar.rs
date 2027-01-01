@@ -134,6 +134,383 @@ fn mixed_scalar_and_exists_inputs_are_coerced_before_sorting() {
 }
 
 #[test]
+fn skipped_create_binds_exists_without_evaluating_it() {
+    let mut db = Session::default();
+    db.execute("create table t(i int)").unwrap();
+    db.execute_one(
+        "create table if not exists t as select exists(select 1 where cast('bad' as int)=0)",
+    )
+    .unwrap();
+    assert!(
+        db.execute_one("create table if not exists t as select exists(select missing)",)
+            .is_err()
+    );
+}
+
+#[test]
+fn parentheses_preserve_exists_correlation() {
+    let rows = Session::default()
+        .execute_one(
+            "select i, exists(((select 1 where t.i=1))), not exists((select 1 where t.i=0)),
+                    exists((select 1) limit 0)
+             from range(2) t(i) order by i",
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(
+        rows,
+        [
+            vec![BigInt(0), Bool(false), Bool(false), Bool(false)],
+            vec![BigInt(1), Bool(true), Bool(true), Bool(false)],
+        ]
+    );
+}
+
+#[test]
+fn exists_filters_unknown_comparisons() {
+    let mut db = Session::default();
+    db.execute("create table integers(i int); insert into integers values (1),(2),(3),(null);")
+        .unwrap();
+    let output = db
+        .execute_one(
+            "select i, exists(select i from integers where i1.i>2),
+ exists(select i from integers where i=i1.i),
+ not exists(select null from integers where i<i1.i)
+ from integers i1 order by i nulls first",
+        )
+        .unwrap();
+    assert_eq!(
+        output.rows,
+        [
+            vec![Null, Bool(false), Bool(false), Bool(true)],
+            vec![Int(1), Bool(false), Bool(true), Bool(true)],
+            vec![Int(2), Bool(false), Bool(true), Bool(false)],
+            vec![Int(3), Bool(true), Bool(true), Bool(false)],
+        ]
+    );
+    assert_eq!(
+        db.execute_one(
+            "select i from integers i1 where not exists(select i from integers where i=i1.i)"
+        )
+        .unwrap()
+        .rows,
+        [vec![Null]]
+    );
+}
+
+#[test]
+fn derived_table_scope_does_not_hide_outer_table() {
+    let mut db = Session::default();
+    db.execute("create table t0(c2 int);insert into t0 values (null),(1);")
+        .unwrap();
+    assert_eq!(
+        db.execute_one(
+            "select t0.c2 from t0 where not exists (
+ select 1 from (select t0.c2 as col0 from t0) as subquery
+ where t0.c2=subquery.col0)"
+        )
+        .unwrap()
+        .rows,
+        [vec![Null]]
+    );
+}
+
+#[test]
+fn nested_scopes_shadow_columns_and_aliases_independently() {
+    let mut db = Session::default();
+    let rows = db
+        .execute_one(
+            "select exists(select 1 from (values (1)) a(i) where i=o.i),
+                exists(select o.i where i=2),
+                exists(select 1 from (values (1)) o(i) where o.i=1),
+                exists(select 1 from (values (2)) a(j)
+                       where exists(select 1 where j=o.i)),
+                exists(select 1 where i=2 limit 0)
+         from (values (1),(2)) o(i)",
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(
+        rows,
+        [
+            vec![
+                Bool(true),
+                Bool(false),
+                Bool(true),
+                Bool(false),
+                Bool(false)
+            ],
+            vec![Bool(false), Bool(true), Bool(true), Bool(true), Bool(false)],
+        ]
+    );
+    for sql in [
+        "select exists(select o.missing from range(1) o(j)) from range(1) o(i)",
+        "select exists(select 1 from range(1) a(i), range(1) b(i) where i=o.i) from range(1) o(i)",
+        "select exists(select 1 where missing=1) from range(0)",
+        "select exists(select 1 where j=1) from (values (1,2)) o(i,j) group by i",
+    ] {
+        assert!(db.execute_one(sql).is_err(), "{sql}");
+    }
+}
+
+#[test]
+fn correlated_exists_binds_without_running_unused_inputs() {
+    let mut db = Session::default();
+    for sql in [
+        "select exists(select t.i where false limit -1) from range(1) t(i)",
+        "select exists(select t.i from range(1::double) limit 0) from range(1) t(i)",
+    ] {
+        assert!(db.execute_one(sql).is_err(), "{sql}");
+    }
+    let result = db
+        .execute_one(
+            "select i, exists(select i from (select 2147483648::int) s),
+                exists(select i where (select 1 from range(2))=1 limit 0)
+             from range(2) t(i) order by i",
+        )
+        .unwrap();
+    assert_eq!(
+        result.rows,
+        [
+            vec![BigInt(0), Bool(true), Bool(false)],
+            vec![BigInt(1), Bool(true), Bool(false)]
+        ]
+    );
+    assert!(
+        db.execute_one("select exists(select t.missing limit 0) from range(2) t(i)")
+            .is_err()
+    );
+}
+
+#[test]
+fn correlated_exists_skips_projected_scalar_cardinality_checks() {
+    let rows = Session::default()
+        .execute_one(
+            "select i, exists(select (select 1 union all select 2) where i=1)
+             from range(2) t(i) order by i",
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(
+        rows,
+        [vec![BigInt(0), Bool(false)], vec![BigInt(1), Bool(true)]]
+    );
+}
+
+#[test]
+fn qualified_exists_falls_back_by_column_not_just_alias() {
+    let rows = Session::default()
+        .execute_one(
+            "select x, exists(select t.x from (values (1)) t(y) where t.x=1),
+                    exists(select 1 from (values (1)) t(x) where t.x=1),
+                    not exists(select 1 from (values (1)) t(y)
+                               where exists(select 1 where t.x=t.y))
+             from (values (1),(2)) t(x) order by x",
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(
+        rows,
+        [
+            vec![Int(1), Bool(true), Bool(true), Bool(false)],
+            vec![Int(2), Bool(false), Bool(true), Bool(true)],
+        ]
+    );
+}
+
+#[test]
+fn qualified_star_preserves_exists_correlation_and_source_checks() {
+    let mut db = Session::default();
+    let rows = db
+        .execute_one(
+            "select i, exists(select r.* from range(1) r(j) where r.j=t.i)
+         from range(2) t(i) order by i",
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(
+        rows,
+        [vec![BigInt(0), Bool(true)], vec![BigInt(1), Bool(false)]]
+    );
+    for sql in [
+        "select exists(select missing.* from range(1) r(j))",
+        "select exists(select r.* from range(1) r(i), range(1) r(j))",
+    ] {
+        assert!(db.execute_one(sql).is_err(), "{sql}");
+    }
+}
+
+#[test]
+fn correlated_predicates_use_the_statement_snapshot() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(i int); insert into t values (1),(2),(3);
+        delete from t where exists(select 1 from t prev where prev.i=t.i-1);",
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute_one("select * from t").unwrap().rows,
+        [vec![Int(1)]]
+    );
+}
+
+#[test]
+fn exists_in_join_sees_each_candidate_before_null_padding() {
+    let rows = Session::default()
+        .execute_one(
+            "select l.a, r.b from (values (1), (2)) l(a)
+         full outer join (values (10), (20)) r(b)
+           on exists (select 1 where l.a = 1 and r.b = 10)
+         where exists (select 1 where l.a + r.b = 11)
+         order by all",
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(rows, [vec![Int(1), Int(10)]]);
+}
+
+#[test]
+fn exists_preserves_outer_duplicates_but_not_inner_multiplicity() {
+    let rows = Session::default()
+        .execute_one(
+            "select k, count(*) from (values (1,10),(1,11),(2,20),(null,40)) l(k,v)
+         where exists (select 1 from (values (1,1),(1,1),(1,2),(2,5),(null,7)) r(k,c)
+                       where r.k=l.k and r.c>l.v-10)
+         group by k order by all",
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(rows, [vec![Int(1), BigInt(2)]]);
+}
+
+#[test]
+fn qualify_exists_only_evaluates_required_aliases() {
+    let mut db = Session::default();
+    let query = |inner: &str| {
+        format!(
+            "select cast(s as int) j,row_number() over(order by i) r
+        from (values(1,'1'),(2,'bad')) t(i,s) qualify exists({inner})"
+        )
+    };
+    for inner in [
+        "select j where i=1",
+        "select 1 where exists(select j where i=1)",
+    ] {
+        assert_eq!(
+            db.execute_one(&query(inner)).unwrap().rows,
+            [[Int(1), Int(1)]]
+        );
+    }
+    for inner in ["select j where false", "select 1 where j=1 limit 0"] {
+        assert!(db.execute_one(&query(inner)).unwrap().rows.is_empty());
+    }
+    let empty = query("select 1 from range(0) where j=2");
+    assert!(db.execute_one(&empty).is_err());
+    assert!(
+        db.execute_one(&empty.replace("cast(s", "cast('bad'"))
+            .unwrap()
+            .rows
+            .is_empty()
+    );
+    assert!(db.execute_one(&query("select r where false")).is_err());
+}
+
+#[test]
+fn qualify_reuses_correlated_alias_across_predicates_and_projection() {
+    let mut db = Session::default();
+    let sql = "select exists(select 1 from range(1000) b(j) where j=999 and i>=0) e,
+               row_number() over(order by i) r from range(1000) a(i) qualify e and e";
+    let result = db.execute_one(sql).unwrap();
+    assert_eq!(result.rows.len(), 1000);
+    assert!(result.rows.iter().all(|row| row[0] == Bool(true)));
+    assert_eq!(
+        db.execute_one(&sql.replace("range(1000) a", "range(1001) a"))
+            .unwrap_err(),
+        "cross product limit"
+    );
+}
+
+#[test]
+fn correlated_exists_rebinds_nested_in_after_local_lookup_fails() {
+    let mut db = Session::default();
+    for predicate in ["j in (select 1) and j=t.i", "j=t.i and j in (select 1)"] {
+        let sql = format!(
+            "select i from range(3) t(i) where exists(
+                select 1 from range(2) u(j) where {predicate})"
+        );
+        assert_eq!(db.execute_one(&sql).unwrap().rows, [[BigInt(1)]]);
+        let anti = sql.replace("where exists", "where not exists") + " order by i";
+        assert_eq!(
+            db.execute_one(&anti).unwrap().rows,
+            [[BigInt(0)], [BigInt(2)]]
+        );
+    }
+}
+
+#[test]
+fn correlated_exists_charges_only_visited_pairs_per_execution() {
+    let mut db = Session::default();
+    let sql = "select count(*) from range(1001) t(i) where exists(
+        select 1 from range(1000) u(j) where j=0 and i>=0)";
+    assert_eq!(db.execute_one(sql).unwrap().rows, [[BigInt(1001)]]);
+    let late = sql.replace("i>=0", "i=1000");
+    let exact = late.replace("range(1001)", "range(1000)");
+    db.execute_one(&format!("prepare p as {exact}")).unwrap();
+    for _ in 0..2 {
+        assert_eq!(db.execute_one("execute p").unwrap().rows, [[BigInt(0)]]);
+    }
+    assert_eq!(db.execute_one(&late).unwrap_err(), "cross product limit");
+    let disjoint = sql
+        .replace("where exists", "where not exists")
+        .replace("j=0 and i>=0", "j=i+1000");
+    assert_eq!(
+        db.execute_one(&disjoint).unwrap_err(),
+        "cross product limit"
+    );
+}
+
+#[test]
+fn qualify_exists_resolves_expression_aliases_after_source_columns() {
+    let mut db = Session::default();
+    let sql = "select i+1 j,row_number() over(order by i) r from range(3) t(i)
+               qualify exists(select 1 where j=2)";
+    assert_eq!(db.execute_one(sql).unwrap().rows, [[BigInt(2), Int(2)]]);
+    assert!(db.execute_one(&sql.replace("j=2", "r=2")).is_err());
+    let shadow = sql.replace("select 1 where", "select 1 from (values(2)) v(j) where");
+    assert_eq!(db.execute_one(&shadow).unwrap().rows.len(), 3);
+    assert_eq!(
+        db.execute_one(&shadow.replace("j=2", "alias.j=2"))
+            .unwrap()
+            .rows,
+        [[BigInt(2), Int(2)]]
+    );
+    let nested = "select i+1 j from range(3) t(i) qualify row_number() over(order by i)>0
+                  and exists(select 1 where exists(select 1 where j=2))";
+    assert_eq!(db.execute_one(nested).unwrap().rows, [[BigInt(2)]]);
+}
+
+#[test]
+fn exists_keeps_window_and_source_slots_separate() {
+    let mut db = Session::default();
+    let rows = db
+        .execute_one(
+            "select i from range(3) t(i)
+             qualify row_number() over(order by i)>0 and exists(select 1 where t.i=1)",
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(rows, [vec![BigInt(1)]]);
+    let rows = db
+        .execute_one(
+            "select exists(select 1 from range(2) offset 2),
+                    exists(select 1 from range(2) t(i) qualify row_number() over(order by i)>2)",
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(rows, [vec![Bool(false), Bool(false)]]);
+}
+
+#[test]
 fn from_first_scalar_keeps_qualify_windows_local() {
     let result = Session::default()
         .execute_one(
@@ -907,6 +1284,31 @@ fn coalesce_fallbacks_bind_to_their_own_select() {
 }
 
 #[test]
+fn exists_resolves_coalesce_width_in_the_nearest_matching_scope() {
+    let mut db = Session::default();
+    let sql = "select exists(select 1 where coalesce(1,(select 2147483647+1),v.i,-(-2147483648)::int)=1) from (values(1)) v(i)";
+    assert_eq!(db.execute_one(sql).unwrap_err(), "integer overflow");
+    assert_eq!(
+        db.execute_one(&sql.replace("2147483648", "2147483647"))
+            .unwrap()
+            .rows,
+        [[Bool(true)]]
+    );
+    for sql in [
+        "select exists(select 1 from (values(1::int)) v(i) where coalesce(1,(select 2147483647+1),i)=1)",
+        "select exists(select 1 where coalesce(1,(select 2147483647+1),v.i)=1) from (values(1::int)) v(i)",
+        "select exists(select 1 where exists(select 1 where coalesce(1,(select 2147483647+1),v.i)=1)) from (values(1::int)) v(i)",
+    ] {
+        assert_eq!(db.execute_one(sql).unwrap().rows, [[Bool(true)]]);
+        assert!(
+            db.execute_one(&sql.replace("::int", "::bigint"))
+                .unwrap_err()
+                .contains("overflow")
+        );
+    }
+}
+
+#[test]
 fn single_row_scalar_with_explicit_zero_offset_can_fold() {
     let mut db = Session::default();
     for offset in ["0", "1-1", "null"] {
@@ -1081,6 +1483,31 @@ fn filtered_constant_sources_skip_widened_coalesce_without_hiding_errors() {
     }
     let sql = "select coalesce(1,(select 2147483647+1),i) from (values(2::bigint),(4::bigint)) t(i) where i=3";
     assert_eq!(db.execute_one(sql).unwrap_err(), "integer overflow");
+}
+
+#[test]
+fn qualify_only_discards_correlated_inputs_for_rejected_source_rows() {
+    let mut db = Session::default();
+    for op in ["exists", "not exists"] {
+        let sql = format!(
+            "select {op}(select 1 where t.i=2),row_number() over(order by i) r from (select 'bad'::int i,2 r) t qualify r=1"
+        );
+        assert!(db.execute_one(&sql).unwrap().rows.is_empty());
+        assert!(db.execute_one(&sql.replace("t.i", "t.missing")).is_err());
+        assert!(db.execute_one(&sql.replace("r=1", "r=2")).is_err());
+        let live = sql.replace(",2 r", "");
+        assert!(db.execute_one(&live).is_err());
+        assert_eq!(
+            db.execute_one(&live.replace("'bad'::int", "2"))
+                .unwrap()
+                .rows,
+            [[Bool(op == "exists"), Int(1)]]
+        );
+        assert_eq!(
+            db.execute_one(&live.replace("t.i", "2")).unwrap().rows,
+            [[Bool(op == "exists"), Int(1)]]
+        );
+    }
 }
 
 #[test]

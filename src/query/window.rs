@@ -91,6 +91,11 @@ impl Parser {
 fn independent_output(expr: &Expr) -> bool {
     match expr {
         Expr::Scalar(_) => true,
+        Expr::Exists(cell) => matches!(
+            cell.lock().unwrap().as_ref(),
+            Some(super::membership::Prepared::Constant(_))
+        ),
+        Expr::Not(x) => independent_output(x),
         Expr::Cast(x, _) | Expr::Neg(x) | Expr::Abs(x) => independent_output(x),
         Expr::Binary(l, _, r) => independent_output(l) && independent_output(r),
         _ => expr.depends_only_on(crate::Dependency::Constant),
@@ -102,15 +107,19 @@ impl Qualify {
     // Its order keys must bind but need not be evaluated when no row data escapes.
     pub(super) fn only_first_rank(&self, items: &[super::Item], source: &super::Source) -> bool {
         use super::{Item, Relation, Term};
-        let mut outputs = items
+        let mut windows = items
             .iter()
-            .filter(|item| !matches!(item, Item::Expression(x, _) if independent_output(x)));
-        let Some(Item::Window(window, Some(alias))) = outputs.next() else {
+            .filter(|item| !matches!(item, Item::Expression(..)));
+        let Some(Item::Window(window, Some(alias))) = windows.next() else {
             return false;
         };
-        if outputs.next().is_some() {
+        if windows.next().is_some() {
             return false;
-        };
+        }
+        let independent = items.iter().all(|item| match item {
+            Item::Expression(x, _) => independent_output(x),
+            _ => true,
+        });
         let Relation::Derived(query) = &source.relation else {
             return false;
         };
@@ -151,6 +160,10 @@ impl Qualify {
                 return source.constant_filter(expr) == Some(false);
             }
         }
+        // Unlike a rejected shadowed alias, a surviving rank needs the probe's input row.
+        if !independent {
+            return false;
+        }
         let rank =
             |x: &Expr| matches!(x, Expr::Column(None, name) if name.eq_ignore_ascii_case(alias));
         let one = |x: &Expr| matches!(x, Expr::Literal(Value::Int(1)));
@@ -183,12 +196,16 @@ impl Qualify {
         output: &mut Vec<Row>,
         exprs: &[Expr],
         ranks: &[usize],
-        project: impl Fn(&[Value]) -> Result<Row>,
+        required: Option<&[bool]>,
     ) -> Result<()> {
         // Predicate slots: unprojected ranks, source columns, then SELECT aliases.
         let mut scope = Vec::new();
+        // NULL is a valid alias result. Track evaluation separately so later
+        // predicates and the final projection never repeat a correlated scan.
+        let mut evaluated = vec![false; exprs.len()];
         let mut kept = 0;
         for (i, row) in input.iter().enumerate() {
+            evaluated.fill(false);
             scope.clear();
             scope.extend(output[i].drain(exprs.len()..));
             scope.extend_from_slice(row);
@@ -196,19 +213,26 @@ impl Qualify {
             scope.extend_from_slice(&output[i]);
             if !self.predicate.matches(&mut |predicate, slots| {
                 for &slot in slots {
-                    if !ranks.contains(&slot) {
+                    if !ranks.contains(&slot) && !evaluated[slot] {
                         scope[offset + slot] = exprs[slot].eval(row)?;
+                        evaluated[slot] = true;
                     }
                 }
                 predicate.matches_filter(&scope, false)
             })? {
                 continue;
             }
-            let mut values = project(row)?;
-            for &slot in ranks {
-                values[slot] = output[i][slot].clone();
+            for (slot, expr) in exprs.iter().enumerate() {
+                if ranks.contains(&slot) || required.is_some_and(|keep| !keep[slot]) {
+                    continue;
+                }
+                output[i][slot] = if evaluated[slot] {
+                    std::mem::replace(&mut scope[offset + slot], Value::Null)
+                } else {
+                    expr.eval(row)?
+                };
             }
-            output[kept] = values;
+            output.swap(kept, i);
             kept += 1;
         }
         output.truncate(kept);

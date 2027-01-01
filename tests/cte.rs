@@ -315,3 +315,32 @@ fn csv_cte_preserves_hidden_sort_keys() {
         [vec![Text("Ada".into())], vec![Text("Bob".into())]]
     );
 }
+
+#[test]
+fn correlated_exists_uses_local_and_recursive_cte_scopes() {
+    let mut db = Session::default();
+    let shadow = "with v(x) as (values(1)) select i from range(4) t(i)
+        where exists(with v(x) as (values(2)) select 1 from v where v.x=t.i)";
+    assert_eq!(db.execute_one(shadow).unwrap().rows, [[BigInt(2)]]);
+    let recursive = "with recursive r(i) as (select 1 union all
+        select i+1 from r t where exists(select 1 from r v where v.i=t.i and v.i<3))
+        select * from r order by i";
+    assert_eq!(
+        db.execute_one(recursive).unwrap().rows,
+        [[Int(1)], [Int(2)], [Int(3)]]
+    );
+}
+
+#[test]
+fn recursive_refresh_does_not_reset_the_correlated_probe_budget() {
+    let mut db = Session::default();
+    let sql = "with recursive r(i) as (select 1 union all
+        select i+1 from r where i<3 and not exists(
+            select 1 from range(500001) b(j) where j=i+600000))
+        select * from r order by i";
+    assert_eq!(db.execute_one(sql).unwrap_err(), "cross product limit");
+    assert_eq!(
+        db.execute_one(&sql.replace("i<3", "i<2")).unwrap().rows,
+        [[Int(1)], [Int(2)]]
+    );
+}

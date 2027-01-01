@@ -254,7 +254,12 @@ impl Expr {
                     _ => Self::Literal(value.clone()).default_sql()?,
                 }
             }
-            Self::Column(..) | Self::Slot(_) | Self::Parameter(_) | Self::Scalar(_) => {
+            Self::Column(..)
+            | Self::Slot(_)
+            | Self::Parameter(_)
+            | Self::Scalar(_)
+            | Self::Exists(_)
+            | Self::Probe(_) => {
                 return Err("invalid column default".into());
             }
         })

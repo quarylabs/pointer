@@ -23,6 +23,8 @@ pub(super) struct SelectAlias {
     pub(super) name: String,
     pub(super) slot: usize,
     pub(super) used: bool,
+    pub(super) window: bool,
+    pub(super) literal: bool,
     pub(super) volatile: bool,
 }
 
@@ -881,6 +883,29 @@ struct Source {
     alias: Option<String>,
     columns: Vec<String>,
 }
+fn validate_star_sources(items: &[Item], sources: &[FromItem]) -> Result<()> {
+    for item in items {
+        if let Item::QualifiedStar(table) = item {
+            let mut matches = sources
+                .iter()
+                .flat_map(|chain| {
+                    std::iter::once(&chain.first).chain(
+                        chain
+                            .joins
+                            .iter()
+                            .filter(|(kind, _, _)| !matches!(kind, Join::Semi | Join::Anti))
+                            .map(|(_, source, _)| source),
+                    )
+                })
+                .filter(|source| source.qualifier() == Some(table));
+            if matches.nth(1).is_some() {
+                return Err(format!("ambiguous table {table}"));
+            }
+        }
+    }
+    Ok(())
+}
+
 impl Source {
     fn rejects_all(&self, filter: Option<&Expr>) -> bool {
         let Relation::Derived(query) = &self.relation else {
@@ -2796,25 +2821,7 @@ impl Catalog {
         }: SelectProjection,
     ) -> Result<Table> {
         let mut types = vec![];
-        for item in &items {
-            if let Item::QualifiedStar(table) = item {
-                let mut matches = sources
-                    .iter()
-                    .flat_map(|chain| {
-                        std::iter::once(&chain.first).chain(
-                            chain
-                                .joins
-                                .iter()
-                                .filter(|(kind, _, _)| !matches!(kind, Join::Semi | Join::Anti))
-                                .map(|(_, source, _)| source),
-                        )
-                    })
-                    .filter(|source| source.qualifier() == Some(table));
-                if matches.nth(1).is_some() {
-                    return Err(format!("ambiguous table {table}"));
-                }
-            }
-        }
+        validate_star_sources(&items, &sources)?;
         let single = sources.len() == 1 && sources[0].joins.is_empty();
         let Input {
             names,
@@ -2885,6 +2892,8 @@ impl Catalog {
                     slot: exprs.len(),
                     name: alias.to_ascii_lowercase(),
                     used: false,
+                    window: matches!(item, Item::Window(..)),
+                    literal: matches!(&item, Item::Expression(x, _) if x.literal_expression()),
                     volatile: matches!(&item, Item::Expression(x, _) if x.is_volatile()),
                 });
             }
@@ -3202,7 +3211,13 @@ impl Catalog {
                 window.apply(&selected, &mut out.rows, slot, &columns)?;
             }
             if let Some(q) = qualify {
-                q.filter(&selected, &mut out.rows, &exprs, &ranks, project)?;
+                q.filter(
+                    &selected,
+                    &mut out.rows,
+                    &exprs,
+                    &ranks,
+                    required.as_deref(),
+                )?;
                 check_union_size(prior_rows, out.rows.len())?;
             }
             return Ok(Table { types, data: out });

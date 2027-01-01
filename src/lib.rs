@@ -451,6 +451,8 @@ enum Expr {
     Binary(Box<Expr>, Token, Box<Expr>),
     In(Box<membership::Predicate>),
     Scalar(membership::Scalar),
+    Exists(membership::Exists),
+    Probe(Box<membership::Probe>),
     Between(Box<[Expr; 3]>),
     Not(Box<Expr>),
     And(Box<Expr>, Box<Expr>),
@@ -491,6 +493,19 @@ impl InferredType {
     }
 }
 
+#[derive(Clone, Copy)]
+struct SlotCheck<'a> {
+    accept: &'a dyn Fn(usize) -> bool,
+    usage: SlotUsage,
+}
+
+#[derive(Clone, Copy)]
+enum SlotUsage {
+    Bound,
+    Predicate,
+    LiteralPredicate,
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Dependency {
     Constant,
@@ -509,10 +524,22 @@ impl Expr {
     }
 
     fn depends_only_on(&self, slot: Dependency) -> bool {
+        match slot {
+            Dependency::Constant => self.slots_match(None),
+            Dependency::Group(group) => self.slots_match(Some(SlotCheck {
+                accept: &|i| Some(i) == group,
+                usage: SlotUsage::Bound,
+            })),
+        }
+    }
+
+    fn slots_match(&self, allowed: Option<SlotCheck<'_>>) -> bool {
         self.all_nodes(&|node| match node {
-            Self::Slot(i) => slot == Dependency::Group(Some(*i)),
+            Self::Slot(i) => allowed.is_some_and(|check| (check.accept)(*i)),
             // Scalars are independent of the group key but not foldable constants.
-            Self::Scalar(_) => matches!(slot, Dependency::Group(_)),
+            Self::Scalar(_) => allowed.is_some(),
+            Self::Probe(p) => allowed.is_some_and(|check| p.slots_match(check)),
+            Self::Exists(_) => false,
             Self::Column(..) => false,
             _ => true,
         })
@@ -527,7 +554,12 @@ impl Expr {
     }
 
     fn is_volatile(&self) -> bool {
-        !self.all_nodes(&|node| !matches!(node, Self::Random(_) | Self::SetSeed(..)))
+        !self.all_nodes(&|node| match node {
+            Self::Random(_) | Self::SetSeed(..) => false,
+            Self::Exists(cell) => !matches!(cell.lock().unwrap().as_ref(), Some(membership::Prepared::Select { probe, .. }) if probe.is_volatile()),
+            Self::Probe(probe) => !probe.is_volatile(),
+            _ => true,
+        })
     }
 
     fn all_nodes(&self, check: &impl Fn(&Expr) -> bool) -> bool {
@@ -542,7 +574,12 @@ impl Expr {
             Self::Concat(args) | Self::Like(_, args) => args.iter().all(|arg| arg.all_nodes(check)),
             Self::Regex(call) => call.args.iter().all(|arg| arg.all_nodes(check)),
             Self::Variable(_) | Self::Parameter(_) | Self::Literal(_) | Self::Setting(..) => true,
-            Self::Column(..) | Self::Slot(_) | Self::Random(_) | Self::Scalar(_) => true,
+            Self::Column(..)
+            | Self::Slot(_)
+            | Self::Random(_)
+            | Self::Scalar(_)
+            | Self::Probe(_)
+            | Self::Exists(_) => true,
             Self::SetSeed(_, seed) => seed.all_nodes(check),
             Self::Floor(x)
             | Self::Not(x)
@@ -569,8 +606,10 @@ impl Expr {
 
     fn initialize_random(&self) {
         self.all_nodes(&|node| {
-            if let Self::Random(stream) = node {
-                stream.initialize();
+            match node {
+                Self::Random(stream) => stream.initialize(),
+                Self::Probe(probe) => probe.initialize_random(),
+                _ => {}
             }
             true
         });
@@ -595,6 +634,59 @@ impl Expr {
             *self = Self::Binary(l, op, r);
         }
         match self {
+            Self::Exists(cell) => {
+                let bind = |scope: &[Binding]| {
+                    cell.lock()
+                        .unwrap()
+                        .as_mut()
+                        .ok_or("unresolved EXISTS")?
+                        .bind(scope, columns, offset)
+                };
+                if aliases.is_empty() {
+                    *self = bind(names)?;
+                    return Ok(());
+                }
+                let mut scope = names.to_vec();
+                for alias in aliases.iter() {
+                    let mut binding = Binding::new(
+                        Some("alias".into()),
+                        alias.name.clone(),
+                        input_width + alias.slot,
+                    );
+                    if names
+                        .iter()
+                        .any(|n| n.visible.is_some() && n.name == alias.name)
+                    {
+                        binding.visible = None;
+                    }
+                    scope.push(binding);
+                }
+                *self = bind(&scope)?;
+                for alias in aliases {
+                    let slot = offset + input_width + alias.slot;
+                    let usage = if alias.window || alias.volatile {
+                        SlotUsage::Bound
+                    } else if alias.literal {
+                        SlotUsage::LiteralPredicate
+                    } else {
+                        SlotUsage::Predicate
+                    };
+                    if !self.slots_match(Some(SlotCheck {
+                        accept: &|i| i != slot,
+                        usage,
+                    })) {
+                        if alias.volatile {
+                            return Err(format!("alias {} has side effects", alias.name));
+                        }
+                        if alias.window {
+                            return Err(
+                                "correlated columns in window functions not supported".into()
+                            );
+                        }
+                        alias.used = true;
+                    }
+                }
+            }
             Self::SetSeed(_, seed) => {
                 seed.bind_scope(names, aliases, offset, input_width, columns)?;
                 let ty = seed.ty(columns);
@@ -860,7 +952,7 @@ impl Expr {
                     .expect("materialized subquery")
                     .0
             }
-            Self::In(_) | Self::Like(..) => Type::Bool,
+            Self::Exists(_) | Self::Probe(_) | Self::In(_) | Self::Like(..) => Type::Bool,
             Self::Concat(_) => Type::Text,
             Self::Between(_)
             | Self::Not(_)
@@ -1046,6 +1138,8 @@ impl Expr {
                 Ok(Value::Bool(distinct != *negated))
             }
             Self::In(p) => p.eval(row, false),
+            Self::Exists(_) => Err("unresolved EXISTS".into()),
+            Self::Probe(p) => p.eval(row),
             Self::Scalar(cell) => Ok(cell
                 .lock()
                 .unwrap()
