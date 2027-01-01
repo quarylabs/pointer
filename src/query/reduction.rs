@@ -50,6 +50,7 @@ pub(crate) enum Reduction {
         weight: Box<Expr>,
         denominator: Option<Box<(Expr, Expr)>>,
         totals: Vec<Value>,
+        policy: Option<crate::policy::Slot>,
     },
     Positional(Box<Position>),
     BoolAnd,
@@ -227,6 +228,7 @@ impl Parser {
                 weight: Box::new(weight),
                 denominator,
                 totals: vec![],
+                policy: Some(self.lookups.policy_slot()),
             },
         ))
     }
@@ -353,6 +355,7 @@ impl Reduction {
                 weight,
                 denominator,
                 totals,
+                ..
             } => {
                 if denominator.is_none() && value == Value::Null {
                     return Ok(());

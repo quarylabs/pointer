@@ -48,7 +48,7 @@ impl Type {
             "hugeint" | "int128" => Ok(Self::HugeInt),
             "bool" | "boolean" => Ok(Self::Bool),
             "real" | "float" => Ok(Self::Float),
-            "double" => Ok(Self::Double),
+            "double" | "float8" => Ok(Self::Double),
             "varchar" | "text" | "string" => Ok(Self::Text),
             _ => Err(format!("unsupported type {s}")),
         }
@@ -306,9 +306,24 @@ impl Value {
         }
     }
     pub(crate) fn binary(&self, op: &Token, r: &Self) -> Result<Self> {
+        self.binary_with_policy(op, r, &None)
+    }
+    pub(super) fn binary_with_policy(
+        &self,
+        op: &Token,
+        r: &Self,
+        slot: &Option<super::policy::Slot>,
+    ) -> Result<Self> {
         use Token::*;
         if matches!(self, Self::Null) || matches!(r, Self::Null) {
             return Ok(Self::Null);
+        }
+        let policy = || match slot {
+            Some(slot) => *slot.get().expect("statement initialized"),
+            None => Default::default(),
+        };
+        if *op == Caret {
+            return policy().power(self.real()?, r.real()?).map_err(Into::into);
         }
         if matches!(op, Eq | Neq | Gt | Lt | GtEq | LtEq) {
             let ord = self.compare(r)?;
@@ -329,13 +344,17 @@ impl Value {
                 Plus => a.checked_add(b),
                 Minus => a.checked_sub(b),
                 Mul => a.checked_mul(b),
-                Mod | DuckIntDiv if b == 0 => return Err("Division by zero".into()),
+                Mod | DuckIntDiv if b == 0 => return policy().zero().map_err(Into::into),
                 Mod => Some(a.wrapping_rem(b)),
                 DuckIntDiv => a.checked_div(b),
                 _ => unreachable!(),
             }
             .and_then(|n| Self::from_integer(n, self.ty().max(r.ty())))
             .ok_or_else(|| "integer overflow".into());
+        }
+        if (*op == DuckIntDiv || matches!(op, Div | Mod) && !policy().ieee()) && r.real()? == 0. {
+            self.real()?;
+            return policy().zero().map_err(Into::into);
         }
         // Convert integers directly to f32: rounding through f64 can change the remainder.
         if *op == Mod {
@@ -355,7 +374,6 @@ impl Value {
                 Minus => a - b,
                 Mul => a * b,
                 Mod => a % b,
-                DuckIntDiv if *b == 0. => return Err("Division by zero".into()),
                 Div | DuckIntDiv => a / b,
                 _ => unreachable!(),
             }));
@@ -366,9 +384,7 @@ impl Value {
             Minus => a - b,
             Mul => a * b,
             Mod => a % b,
-            Div => a / b,
-            DuckIntDiv if b == 0. => return Err("Division by zero".into()),
-            DuckIntDiv => a / b,
+            Div | DuckIntDiv => a / b,
             _ => unreachable!(),
         }))
     }

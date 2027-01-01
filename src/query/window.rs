@@ -92,7 +92,7 @@ fn independent_output(expr: &Expr) -> bool {
     match expr {
         Expr::Scalar(_) => true,
         Expr::Cast(x, _) | Expr::Neg(x) | Expr::Abs(x) => independent_output(x),
-        Expr::Binary(l, _, r) => independent_output(l) && independent_output(r),
+        Expr::Binary(l, _, r, _) => independent_output(l) && independent_output(r),
         _ => expr.depends_only_on(crate::Dependency::Constant),
     }
 }
@@ -130,7 +130,7 @@ impl Qualify {
         {
             return false;
         }
-        let Predicate::Leaf(expr @ Expr::Binary(l, op, r), _) = &self.predicate else {
+        let Predicate::Leaf(expr @ Expr::Binary(l, op, r, _), _) = &self.predicate else {
             return false;
         };
         for (i, item) in items.iter().enumerate() {

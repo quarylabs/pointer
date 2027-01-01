@@ -88,8 +88,8 @@ impl Parser {
         }
         let mut group = Some(0);
         if kind == Kind::Extract && args.len() - usize::from(has_flags) == 3 {
-            // Keep parse-time validation unless a slash still needs the statement mode.
-            if needs_division_mode(&args[2])? {
+            // Keep parse-time validation unless arithmetic needs statement settings.
+            if needs_settings(&args[2])? {
                 group = None;
             } else {
                 group = capture_index(&args[2])?;
@@ -106,14 +106,14 @@ impl Parser {
     }
 }
 
-fn needs_division_mode(expr: &Expr) -> Result<bool> {
+fn needs_settings(expr: &Expr) -> Result<bool> {
     match expr {
         Expr::Literal(_) => Ok(false),
-        Expr::Cast(x, ..) | Expr::Neg(x) | Expr::Abs(x) => needs_division_mode(x),
-        Expr::Slash(l, _, r) | Expr::Binary(l, _, r) => {
-            let left = needs_division_mode(l)?;
-            let right = needs_division_mode(r)?;
-            Ok(left || right || matches!(expr, Expr::Slash(..)))
+        Expr::Cast(x, ..) | Expr::Neg(x) | Expr::Abs(x) => needs_settings(x),
+        Expr::Slash(l, _, r, _) | Expr::Binary(l, _, r, _) => {
+            let left = needs_settings(l)?;
+            let right = needs_settings(r)?;
+            Ok(left || right || matches!(expr, Expr::Slash(..) | Expr::Binary(_, _, _, Some(_))))
         }
         _ => Err("Group index must be a constant integer".into()),
     }

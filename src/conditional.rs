@@ -27,7 +27,7 @@ impl Expr {
             Self::Not(x) => Self::Not(child(x)?),
             Self::IsNull(x, n) => Self::IsNull(child(x)?, *n),
             Self::IsTruth(x, t, n) => Self::IsTruth(child(x)?, *t, *n),
-            Self::Binary(l, op, r) => Self::Binary(child(l)?, op.clone(), child(r)?),
+            Self::Binary(l, op, r, None) => Self::Binary(child(l)?, op.clone(), child(r)?, None),
             Self::NullIf(l, r) => Self::NullIf(child(l)?, child(r)?),
             Self::Distinct(l, r, n) => Self::Distinct(child(l)?, child(r)?, *n),
             _ => return None,

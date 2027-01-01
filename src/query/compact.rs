@@ -26,7 +26,7 @@ const MEMORY: &str = "not enough memory for computed rows";
 // coercions and potentially nullable operations to the typed evaluator.
 fn shifted_column(expr: &Expr, names: &[Binding], types: &[Type]) -> Option<(usize, i64)> {
     let (column, delta) = match expr {
-        Expr::Binary(left, op, right) => {
+        Expr::Binary(left, op, right, _) => {
             let n = match right.as_ref() {
                 Expr::Literal(Value::Int(n)) => i64::from(*n),
                 Expr::Literal(Value::BigInt(n)) => *n,

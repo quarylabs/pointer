@@ -2,6 +2,7 @@ mod conditional;
 use conditional::Case;
 mod like;
 mod numeric;
+mod policy;
 mod prepared;
 mod query;
 mod random;
@@ -33,6 +34,7 @@ pub struct Output {
 
 #[derive(Default)]
 pub struct Session {
+    numeric: policy::Settings,
     session_order: Option<bool>,
     global_integer_division: Arc<Mutex<variables::DivisionMode>>,
     integer_division: Option<variables::DivisionMode>,
@@ -165,7 +167,7 @@ impl Parser {
                 self.tokens.next();
                 Expr::Literal(value)
             } else {
-                Expr::Neg(Box::new(self.expr(7, depth + 1)?))
+                Expr::Neg(Box::new(self.expr(8, depth + 1)?))
             }
         } else if self.keyword("case") {
             self.case_expr(depth + 1)?
@@ -214,18 +216,25 @@ impl Parser {
                 return Err("expected setting name".into());
             };
             self.expect(Token::RParen)?;
-            if name.eq_ignore_ascii_case("integer_division") {
+            if let Some(params) = &mut self.parameters {
+                params.rebind_policy = true;
+            }
+            if let Some(key) = policy::Setting::parse(&name) {
+                Expr::NumericSetting(key, self.lookups.policy_slot())
+            } else if name.eq_ignore_ascii_case("integer_division") {
                 Expr::Variable(self.lookups.division_slot())
             } else {
                 let setting = threads::Setting::parse(&name)?;
                 Expr::Setting(setting, self.settings.get_or_insert_default().clone())
             }
+        } else if let Some(call) = self.numeric_call(depth)? {
+            call
         } else if self.function("fdiv") {
             let x = self.expr(0, depth + 1)?;
             self.expect(Token::Comma)?;
             let y = self.expr(0, depth + 1)?;
             self.expect(Token::RParen)?;
-            Expr::Floor(Box::new(Expr::Binary(Box::new(x), Token::Div, Box::new(y))))
+            Expr::Floor(Box::new(self.binary(x, Token::Div, y)))
         } else if self.function("random") {
             self.expect(Token::RParen)?;
             Expr::Random(Arc::new(random::Stream::new(self.random.clone())))
@@ -245,7 +254,7 @@ impl Parser {
             }
             let ty = self.ty()?;
             self.expect(Token::RParen)?;
-            Expr::Cast(Box::new(x), ty)
+            self.cast_expr(x, ty)
         } else if self.keyword("true") {
             Expr::Literal(Value::Bool(true))
         } else if self.keyword("false") {
@@ -275,7 +284,8 @@ impl Parser {
         let mut predicate_ended = false;
         loop {
             if self.eat(Token::DoubleColon) {
-                left = Expr::Cast(Box::new(left), self.ty()?);
+                let ty = self.ty()?;
+                left = self.cast_expr(left, ty);
             } else if min == 0 && self.keyword("or") {
                 left = Expr::Or(Box::new(left), Box::new(self.expr(1, depth + 1)?));
             } else if min <= 1 && self.keyword("and") {
@@ -338,6 +348,7 @@ impl Parser {
                     Token::Eq | Token::Neq | Token::Lt | Token::Gt | Token::LtEq | Token::GtEq => 3,
                     Token::Plus | Token::Minus => 5,
                     Token::Mul | Token::Div | Token::DuckIntDiv | Token::Mod => 6,
+                    Token::Caret => 7,
                     _ => break,
                 };
                 if prec < min {
@@ -350,11 +361,10 @@ impl Parser {
                         Box::new(left),
                         self.lookups.division_slot(),
                         Box::new(right),
+                        self.lookups.policy_slot(),
                     ),
-                    (Token::Div, Some(true)) => {
-                        Expr::Binary(Box::new(left), Token::DuckIntDiv, Box::new(right))
-                    }
-                    (op, _) => Expr::Binary(Box::new(left), op, Box::new(right)),
+                    (Token::Div, Some(true)) => self.binary(left, Token::DuckIntDiv, right),
+                    (op, _) => self.binary(left, op, right),
                 };
             }
             chain += 1;
@@ -432,6 +442,7 @@ enum Expr {
     Like(like::Like, Vec<Expr>),
     Parameter(prepared::Slot),
     Variable(prepared::Slot),
+    NumericSetting(policy::Setting, policy::Slot),
     Setting(threads::Setting, Settings),
     Column(Option<String>, String),
     Slot(usize),
@@ -447,8 +458,8 @@ enum Expr {
     Floor(Box<Expr>),
     Concat(Vec<Expr>),
     Cast(Box<Expr>, Type),
-    Slash(Box<Expr>, prepared::Slot, Box<Expr>),
-    Binary(Box<Expr>, Token, Box<Expr>),
+    Slash(Box<Expr>, prepared::Slot, Box<Expr>, policy::Slot),
+    Binary(Box<Expr>, Token, Box<Expr>, Option<policy::Slot>),
     In(Box<membership::Predicate>),
     Scalar(membership::Scalar),
     Between(Box<[Expr; 3]>),
@@ -541,7 +552,11 @@ impl Expr {
             }
             Self::Concat(args) | Self::Like(_, args) => args.iter().all(|arg| arg.all_nodes(check)),
             Self::Regex(call) => call.args.iter().all(|arg| arg.all_nodes(check)),
-            Self::Variable(_) | Self::Parameter(_) | Self::Literal(_) | Self::Setting(..) => true,
+            Self::Variable(_)
+            | Self::Parameter(_)
+            | Self::Literal(_)
+            | Self::Setting(..)
+            | Self::NumericSetting(..) => true,
             Self::Column(..) | Self::Slot(_) | Self::Random(_) | Self::Scalar(_) => true,
             Self::SetSeed(_, seed) => seed.all_nodes(check),
             Self::Floor(x)
@@ -553,8 +568,8 @@ impl Expr {
             | Self::Cast(x, _) => x.all_nodes(check),
             Self::In(p) => p.all_nodes(check),
             Self::Between(args) => args.iter().all(|x| x.all_nodes(check)),
-            Self::Slash(l, _, r)
-            | Self::Binary(l, _, r)
+            Self::Slash(l, _, r, _)
+            | Self::Binary(l, _, r, _)
             | Self::Distinct(l, r, _)
             | Self::And(l, r)
             | Self::Or(l, r)
@@ -583,16 +598,17 @@ impl Expr {
         input_width: usize,
         columns: &[Type],
     ) -> Result<()> {
-        if let Self::Slash(_, mode, _) = self {
+        if let Self::Slash(_, mode, _, _) = self {
             let op = match mode.get() {
                 Some((_, Value::Bool(true))) => Token::DuckIntDiv,
                 Some((_, Value::Bool(false) | Value::Null)) => Token::Div,
                 _ => return Err("unresolved division mode".into()),
             };
-            let Self::Slash(l, _, r) = std::mem::replace(self, Self::Literal(Value::Null)) else {
+            let Self::Slash(l, _, r, policy) = std::mem::replace(self, Self::Literal(Value::Null))
+            else {
                 unreachable!()
             };
-            *self = Self::Binary(l, op, r);
+            *self = Self::Binary(l, op, r, Some(policy));
         }
         match self {
             Self::SetSeed(_, seed) => {
@@ -703,7 +719,7 @@ impl Expr {
                     x.bind_scope(names, aliases, offset, input_width, columns)?;
                 }
             }
-            Self::Binary(l, op, r) => {
+            Self::Binary(l, op, r, _) => {
                 l.bind_scope(names, aliases, offset, input_width, columns)?;
                 r.bind_scope(names, aliases, offset, input_width, columns)?;
                 // A fitting integer literal takes the other operand's narrow width.
@@ -733,7 +749,7 @@ impl Expr {
             _ => {}
         }
         // A DOUBLE derived column can still contain integer rows.
-        if let Self::Binary(l, Token::Mod, r) = self {
+        if let Self::Binary(l, Token::Mod, r, _) = self {
             for operand in [l, r] {
                 if operand.ty(columns) == Type::Double {
                     let inner = std::mem::replace(operand.as_mut(), Self::Literal(Value::Null));
@@ -849,6 +865,7 @@ impl Expr {
             Self::Slot(i) => columns[*i],
             Self::Variable(slot) | Self::Parameter(slot) => slot.get().expect("parameter bound").0,
             Self::Literal(v) => v.ty(),
+            Self::NumericSetting(..) => Type::Bool,
             Self::Setting(threads::Setting::Threads, _) => Type::Int,
             Self::Setting(threads::Setting::PreserveInsertionOrder, _) => Type::Bool,
             Self::Random(_) => Type::Double,
@@ -873,11 +890,12 @@ impl Expr {
             Self::Regex(call) => call.ty(),
             Self::Floor(x) => x.ty(columns),
             Self::Neg(x) | Self::Abs(x) => x.ty(columns),
-            Self::Binary(l, op, r) => Self::binary_type(l.ty(columns), op, r.ty(columns)),
+            Self::Binary(l, op, r, _) => Self::binary_type(l.ty(columns), op, r.ty(columns)),
         }
     }
     fn binary_type(left: Type, op: &Token, right: Type) -> Type {
         match op {
+            Token::Caret => Type::Double,
             Token::Eq | Token::Neq | Token::Lt | Token::Gt | Token::LtEq | Token::GtEq => {
                 Type::Bool
             }
@@ -895,7 +913,7 @@ impl Expr {
         }
     }
     fn integer_equality(&self) -> Option<(usize, i32)> {
-        if let Self::Binary(l, Token::Eq, r) = self
+        if let Self::Binary(l, Token::Eq, r, _) = self
             && let (Self::Slot(i), Self::Literal(Value::Int(key)))
             | (Self::Literal(Value::Int(key)), Self::Slot(i)) = (&**l, &**r)
         {
@@ -915,7 +933,7 @@ impl Expr {
                 _ => None,
             },
             Self::Literal(Value::BigInt(n)) => Some(*n),
-            Self::Binary(left, op, right) => {
+            Self::Binary(left, op, right, _) => {
                 let a = left.bigint(row)?;
                 let b = right.integer_operand(row)?;
                 match op {
@@ -962,7 +980,7 @@ impl Expr {
                 l.matches_filter(row, allow_numeric)? && r.matches_filter(row, allow_numeric)?
             );
         }
-        if let Self::Binary(left, op, right) = self
+        if let Self::Binary(left, op, right, _) = self
             && let Some(a) = left.integer_operand(row)
             && let Some(b) = right.integer_operand(row)
         {
@@ -1059,6 +1077,9 @@ impl Expr {
                 Ok(slot.get().expect("parameter bound").1.clone())
             }
             Self::Literal(v) => Ok(v.clone()),
+            Self::NumericSetting(key, slot) => {
+                Ok(slot.get().expect("statement initialized").read(*key))
+            }
             Self::Setting(setting, snapshot) => {
                 let snapshot = snapshot.get().expect("statement initialized");
                 Ok(match setting {
@@ -1081,7 +1102,7 @@ impl Expr {
             Self::SetSeed(connection, seed) => connection.set(seed.eval(row)?),
             Self::Cast(x, t) => x.eval(row)?.cast(*t),
             Self::Slash(..) => Err("unbound division".into()),
-            Self::Binary(l, op, r) => {
+            Self::Binary(l, op, r, policy) => {
                 let left = match l.as_ref() {
                     Self::Literal(v) => v,
                     Self::Slot(i) => &row[*i],
@@ -1092,7 +1113,7 @@ impl Expr {
                     Self::Slot(i) => &row[*i],
                     _ => &r.eval(row)?,
                 };
-                left.binary(op, right)
+                left.binary_with_policy(op, right, policy)
             }
             Self::Between(args) => {
                 let [input, lower, upper] = args.as_ref();

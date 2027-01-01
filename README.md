@@ -34,7 +34,7 @@ or `RESET default_null_order` to change the session default. The alias
 `null_order`, SET SESSION, PRAGMA assignments and direction-dependent modes
 (`sqlite`/`mysql` and `postgres`) are supported. Explicit NULLS clauses
 override the setting per key. This also applies to window ORDER BY.
-Pointer has only a session default, so unlike DuckDB, unqualified assignments
+For NULL ordering Pointer has only a session default, so unlike DuckDB, unqualified assignments
 and resets affect the same setting as SET SESSION and RESET SESSION.
 Quote "all" to sort by a column of that name.
 Single, ungrouped SELECTs without aggregates or windows also accept scalar
@@ -63,6 +63,14 @@ PREPARE keeps the mode from preparation; EXECUTE arguments use the current mode.
 SET and SET SESSION override the shared SET GLOBAL value (initially false);
 RESET removes the override. Built-in FDIV and WEIGHTED_AVG (WAVG) always
 use floating division internally.
+
+Both `ieee_floating_point_ops` and `error_on_division_by_zero` default to true.
+SET and PRAGMA set session overrides; RESET reveals the shared SET GLOBAL
+value. Read either flag with current_setting. IEEE mode permits infinity/NaN
+for / and floating % (mod). Without it those zero divisors follow the error
+flag, as // (divide) and integer % always do: error when true, NULL when false.
+With IEEE off, pow/power/^ raise a range error for zero to a negative power
+regardless of the error flag. Fractional literals use DOUBLE, not DECIMAL.
 
 `sql_auto_complete('select strp')` is a table function returning ranked
 `suggestion`, byte offset `suggestion_start`, `suggestion_type`, edit score

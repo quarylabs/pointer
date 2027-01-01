@@ -786,6 +786,7 @@ impl Input<'_> {
                 Box::new(Expr::Slot(l)),
                 Token::Eq,
                 Box::new(Expr::Slot(r)),
+                None,
             ));
             right.names[ri].visible = None;
             if kind == Join::Right {
@@ -945,6 +946,7 @@ impl Source {
                 l,
                 op @ (Token::Eq | Token::Neq | Token::Lt | Token::Gt | Token::LtEq | Token::GtEq),
                 r,
+                _,
             ) => {
                 let (l, r) = (self.constant_value(l)?, self.constant_value(r)?);
                 if l != Value::Null
@@ -1833,6 +1835,11 @@ impl Parser {
         } else {
             Relation::Table(self.ident()?)
         };
+        if matches!(relation, Relation::Table(_) | Relation::Csv(_))
+            && let Some(params) = &mut self.parameters
+        {
+            params.rebind_policy = true;
+        }
         let alias = self.table_alias()?;
         let columns = if alias.is_some() {
             self.column_aliases()?
@@ -3331,10 +3338,11 @@ impl Catalog {
                 }
                 continue;
             }
-            if let AggregateKind::Reduce(Reduction::WeightedAvg { totals, .. }) = &agg.kind {
+            if let AggregateKind::Reduce(Reduction::WeightedAvg { totals, policy, .. }) = &agg.kind
+            {
                 // Built-in macros always use floating division, even under integer_division.
                 for (row, total) in out.rows.iter_mut().zip(totals) {
-                    row[i] = row[i].binary(&Token::Div, total)?;
+                    row[i] = row[i].binary_with_policy(&Token::Div, total, policy)?;
                 }
                 continue;
             }

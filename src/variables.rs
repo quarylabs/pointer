@@ -9,6 +9,7 @@ pub(super) enum Action {
     Statement(Statement),
     PreserveInsertionOrder(bool, Option<Expr>),
     NullOrder(NullOrder),
+    Numeric(super::policy::Setting, bool, Option<Expr>),
     IntegerDivision(Scope, Option<Expr>),
     Reset(String),
     Set(String, Expr),
@@ -19,11 +20,15 @@ pub(super) enum Action {
 // start so nested calls and assignments see the previous statement's values.
 #[derive(Default)]
 pub(super) struct Lookups {
+    pub(super) policy: Option<super::policy::Slot>,
     division: Option<super::prepared::Slot>,
     variables: Vec<Lookup>,
 }
 
 impl Lookups {
+    pub(super) fn policy_slot(&mut self) -> super::policy::Slot {
+        self.policy.get_or_insert_default().clone()
+    }
     pub(super) fn bind_division(&self, mode: impl FnOnce() -> DivisionMode) {
         if let Some(slot) = &self.division {
             slot.get_or_init(|| {
@@ -140,6 +145,7 @@ impl Parser {
         let global = !pragma && self.keyword("global");
         let session = !pragma && !global && self.keyword("session");
         let name = self.ident()?;
+        let key = super::policy::Setting::parse(&name);
         let null_order = matches!(name.as_str(), "default_null_order" | "null_order");
         if null_order && global {
             return Err("global null order is not supported".into());
@@ -148,7 +154,7 @@ impl Parser {
             self.expect(Token::Eq)?;
         }
         let default = reset || (!pragma && self.keyword("default"));
-        if name == "integer_division" {
+        if key.is_some() || name == "integer_division" {
             let scope = if global {
                 Scope::Global
             } else {
@@ -161,6 +167,9 @@ impl Parser {
             } else {
                 Some(self.expr(0, 0)?)
             };
+            if let Some(key) = key {
+                return Ok(Action::Numeric(key, global, value));
+            }
             return Ok(Action::IntegerDivision(scope, value));
         }
         if null_order {
@@ -239,6 +248,9 @@ impl Session {
     }
 
     pub(super) fn resolve_variables(&self, lookups: Lookups) -> Result<()> {
+        if let Some(slot) = &lookups.policy {
+            slot.get_or_init(|| self.numeric.snapshot());
+        }
         lookups.bind_division(|| self.division_mode());
         for mut lookup in lookups.variables {
             let value = match lookup.name.eval_constant()? {
@@ -260,6 +272,7 @@ impl Session {
     pub(super) fn execute_action(&mut self, action: Action, lookups: Lookups) -> Result<Output> {
         self.resolve_variables(lookups)?;
         match action {
+            Action::Numeric(key, global, value) => self.set_policy(key, global, value)?,
             Action::PreserveInsertionOrder(session, value) => {
                 let order = value.map(super::threads::boolean).transpose()?;
                 if session {

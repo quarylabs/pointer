@@ -117,6 +117,7 @@ impl Session {
     pub fn connect(&self) -> Self {
         Self {
             committed: self.committed.clone(),
+            numeric: self.numeric.connect(),
             global_integer_division: self.global_integer_division.clone(),
             integer_division: None,
             temporary_owner: false,

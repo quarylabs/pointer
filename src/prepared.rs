@@ -1,3 +1,4 @@
+use super::query::Statement;
 use super::variables::Lookups;
 use super::{Command, Expr, Output, Parser, Result, Session, Token, Type, Value};
 use std::{
@@ -11,6 +12,8 @@ pub(super) type Slot = Arc<OnceLock<(Type, Value)>>;
 pub(super) struct Parameters {
     pub(super) highest_position: usize,
     positional: bool,
+    typed: Vec<(Slot, Type)>,
+    pub(super) rebind_policy: bool,
     slots: HashMap<String, Slot>,
 }
 
@@ -28,6 +31,7 @@ pub(super) enum Action {
 pub(super) struct Template {
     tokens: Vec<Token>,
     integer_division: Option<bool>,
+    policy: Option<super::policy::Policy>,
 }
 
 impl Parameters {
@@ -62,6 +66,15 @@ impl Template {
 }
 
 impl Parser {
+    pub(super) fn cast_expr(&mut self, arg: Expr, ty: Type) -> Expr {
+        if let Expr::Parameter(slot) = &arg
+            && let Some(params) = &mut self.parameters
+        {
+            params.typed.push((slot.clone(), ty));
+        }
+        Expr::Cast(Box::new(arg), ty)
+    }
+
     pub(super) fn placeholder(&mut self, key: &str) -> Result<Expr> {
         let suffix = &key[1..];
         let named = suffix.starts_with(|c: char| c.is_alphabetic() || c == '_');
@@ -93,6 +106,7 @@ impl Parser {
             params.highest_position = params.highest_position.max(position);
             position.to_string()
         };
+        params.rebind_policy |= params.slots.contains_key(&name);
         Ok(Expr::Parameter(
             params.slots.entry(name).or_default().clone(),
         ))
@@ -116,6 +130,7 @@ impl Parser {
             let template = Template {
                 tokens: self.tokens.by_ref().take(len).collect(),
                 integer_division: None,
+                policy: None,
             };
             if let (Command::BindError(message), _) =
                 template.instantiate(None, self.random.clone())?
@@ -163,6 +178,7 @@ impl Session {
         match action {
             Action::Prepare(name, mut template) => {
                 // Rebuilding the AST must not reinterpret operators under EXECUTE's settings.
+                template.policy = Some(self.numeric.snapshot());
                 template.integer_division = Some(matches!(
                     self.division_mode(),
                     super::variables::DivisionMode::Integer
@@ -189,6 +205,7 @@ impl Session {
                     self.init_settings(&value);
                 }
                 self.resolve_variables(lookups)?;
+                let parameter_count = params.slots.len();
                 for (index, (key, mut expr)) in args.into_iter().enumerate() {
                     if key.is_some() != params.named() {
                         return Err("expected matching parameter style".into());
@@ -207,6 +224,24 @@ impl Session {
                         .get(&name)
                         .ok_or_else(|| format!("Values were not provided for parameter {name}"))?;
                     slot.get_or_init(|| value.clone());
+                }
+                if let Command::Sql(action, _, _, lookups) = &command
+                    && matches!(
+                        action.as_ref(),
+                        super::variables::Action::Statement(
+                            Statement::Read(_) | Statement::Insert(.., None, _)
+                        )
+                    )
+                    && !params.rebind_policy
+                    && parameter_count == params.typed.len()
+                    && params
+                        .typed
+                        .iter()
+                        .all(|(slot, ty)| slot.get().is_some_and(|(actual, _)| actual == ty))
+                    && let Some(slot) = &lookups.policy
+                    && let Some(snapshot) = template.policy
+                {
+                    slot.get_or_init(|| snapshot);
                 }
                 return self.run(command);
             }

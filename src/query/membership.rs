@@ -68,7 +68,7 @@ impl ProjectionScope<'_> {
                     })
                     .map(crate::InferredType::resolve)
             }
-            Expr::Binary(l, op, r) => {
+            Expr::Binary(l, op, r, _) => {
                 let (left, right) = (self.inferred_type(l)?, self.inferred_type(r)?);
                 let ty = Expr::binary_type(left.resolve(), op, right.resolve());
                 Some(if ty.integer() {
@@ -124,7 +124,7 @@ impl Fallback {
             }
             Expr::Cast(_, ty) => self.ty.common(*ty) == self.ty,
             Expr::Abs(x) | Expr::Neg(x) => self.fits(x, scope),
-            Expr::Binary(l, Token::Plus | Token::Minus | Token::Mul, r) if self.ty.integer() => {
+            Expr::Binary(l, Token::Plus | Token::Minus | Token::Mul, r, _) if self.ty.integer() => {
                 self.fits(l, scope) && self.fits(r, scope)
             }
             _ => false,
@@ -225,6 +225,7 @@ impl Input {
                     | Token::Div
                     | Token::DuckIntDiv
                     | Token::Mod,
+                    _,
                     _,
                 )
                 | Expr::Abs(_),
