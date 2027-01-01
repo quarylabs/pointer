@@ -438,13 +438,13 @@ pub(super) enum Item {
     Window(Window, Option<String>),
     Star,
     Expression(Expr, Option<String>),
-    Aggregate(Aggregate, Option<String>),
+    Aggregate(Vec<Aggregate>, Expr, Option<String>),
     QualifiedStar(String),
 }
 impl Item {
     fn alias(&self) -> Option<&str> {
         match self {
-            Self::Expression(_, alias) | Self::Window(_, alias) | Self::Aggregate(_, alias) => {
+            Self::Expression(_, alias) | Self::Window(_, alias) | Self::Aggregate(_, _, alias) => {
                 alias.as_deref()
             }
             Self::Star | Self::QualifiedStar(_) => None,
@@ -1109,7 +1109,38 @@ impl Table {
 }
 
 impl Parser {
-    fn aggregate(&mut self) -> Result<Option<Aggregate>> {
+    pub(super) fn aggregate_slot(&mut self, depth: u8) -> Result<Option<usize>> {
+        let Some(mut aggregates) = self.projection.take() else {
+            return Ok(None);
+        };
+        let slot = aggregates.len();
+        if let Some(mut agg) = self.aggregate(depth)? {
+            if self.function("filter") {
+                if matches!(
+                    agg.kind,
+                    AggregateKind::Reduce(Reduction::WeightedAvg { .. })
+                ) {
+                    return Err("FILTER cannot be applied to a weighted average macro".into());
+                }
+                self.keyword("where");
+                let predicate = self.expr(0, depth + 1)?;
+                self.expect(Token::RParen)?;
+                if let AggregateKind::Reduce(Reduction::Positional(position)) = &mut agg.kind {
+                    position.filter = Some(predicate);
+                } else {
+                    agg.filter = Some(Box::new(predicate));
+                }
+            }
+            aggregates.push(agg);
+        } else {
+            self.projection = Some(aggregates);
+            return Ok(None);
+        }
+        self.projection = Some(aggregates);
+        Ok(Some(slot))
+    }
+
+    fn aggregate(&mut self, depth: u8) -> Result<Option<Aggregate>> {
         use AggregateKind::*;
         let kind = if self.function("count") {
             Count
@@ -1131,7 +1162,7 @@ impl Parser {
         {
             Expr::Literal(Value::Int(1))
         } else {
-            self.expr(0, 0)?
+            self.expr(0, depth + 1)?
         };
         self.expect(Token::RParen)?;
         Ok(Some(Aggregate {
@@ -1409,6 +1440,14 @@ impl Parser {
         Ok(query)
     }
     pub(super) fn query(&mut self, depth: u8) -> Result<Query> {
+        // A nested query must neither capture nor replace its caller's aggregates.
+        let outer = self.projection.take();
+        let result = self.query_body(depth);
+        self.projection = outer;
+        result
+    }
+
+    fn query_body(&mut self, depth: u8) -> Result<Query> {
         if depth > MAX_QUERY_DEPTH {
             return Err("query depth limit".into());
         }
@@ -1459,24 +1498,18 @@ impl Parser {
                         self.expect(Token::Period)?;
                         self.expect(Token::Mul)?;
                         items.push(Item::QualifiedStar(table))
-                    } else if let Some(mut agg) = self.aggregate()? {
-                        if self.function("filter") {
-                            self.keyword("where");
-                            let predicate = self.expr(0, 0)?;
-                            if let AggregateKind::Reduce(Reduction::Positional(position)) =
-                                &mut agg.kind
-                            {
-                                position.filter = Some(predicate);
-                            } else {
-                                agg.filter = Some(Box::new(predicate));
-                            }
-                            self.expect(Token::RParen)?;
-                        }
-                        items.push(Item::Aggregate(agg, self.alias()?))
                     } else if let Some(window) = self.ranking_window()? {
                         items.push(Item::Window(window, self.alias()?))
                     } else {
-                        items.push(Item::Expression(self.expr(0, 0)?, self.alias()?))
+                        self.projection = Some(vec![]);
+                        let x = self.expr(0, 0)?;
+                        let aggregates = self.projection.take().unwrap();
+                        let alias = self.alias()?;
+                        items.push(if aggregates.is_empty() {
+                            Item::Expression(x, alias)
+                        } else {
+                            Item::Aggregate(aggregates, x, alias)
+                        });
                     }
                     if !distinct {
                         for input in &mut self.inputs[start..] {
@@ -2617,7 +2650,7 @@ impl Catalog {
             result.rows.shrink_to_fit();
         }
         result.names = branches.remove(0);
-        if !q.sort_exprs.is_empty() {
+        if hidden_group.is_some() || !q.sort_exprs.is_empty() {
             types.truncate(result.names.len());
             for row in &mut result.rows {
                 row.truncate(result.names.len());
@@ -2863,6 +2896,7 @@ impl Catalog {
         let mut out = Output::default();
         let mut exprs = vec![];
         let mut aggregates = vec![];
+        let mut deferred = vec![];
         let mut windows = vec![];
         let mut aliases = vec![];
         for (index, item) in items.into_iter().enumerate() {
@@ -2899,60 +2933,16 @@ impl Catalog {
                     windows.push((exprs.len(), window));
                     exprs.push(Expr::Literal(Value::Null));
                 }
-                Item::Aggregate(mut agg, alias) => {
+                Item::Aggregate(calls, x, alias) => {
+                    let output = exprs.len();
                     out.names.push(
                         alias
                             .map(|a| a.to_ascii_lowercase())
-                            .unwrap_or_else(|| format!("expr{}", exprs.len())),
+                            .unwrap_or_else(|| format!("expr{output}")),
                     );
-                    let bind_input = |expr: &mut Expr| {
-                        expr.bind_scope(&names, &mut [], 0, columns.len(), &columns)
-                    };
-                    bind_input(&mut agg.arg)?;
-                    if let Some(predicate) = &mut agg.filter {
-                        bind_input(predicate)?;
-                    }
-                    if let AggregateKind::Reduce(Reduction::Positional(position)) = &mut agg.kind {
-                        if let Some(predicate) = &mut position.filter {
-                            bind_input(predicate)?;
-                        }
-                        for key in &mut position.keys {
-                            let (expr, ty) = &mut key.column;
-                            bind_input(expr)?;
-                            *ty = expr.ty(&columns);
-                            if *ty == Type::Mixed {
-                                return Err("invalid aggregate order key type".into());
-                            }
-                        }
-                    }
-                    if let AggregateKind::Reduce(Reduction::ArgExtreme { key, .. }) = &mut agg.kind
-                    {
-                        bind_input(key)?;
-                    }
-                    if let AggregateKind::Reduce(Reduction::WeightedAvg {
-                        weight,
-                        denominator,
-                        ..
-                    }) = &mut agg.kind
-                    {
-                        bind_input(weight)?;
-                        reduction::check_numeric(weight.ty(&columns))?;
-                        if let Some(args) = denominator {
-                            bind_input(&mut args.0)?;
-                            bind_input(&mut args.1)?;
-                        }
-                    }
-                    types.push(agg.bind_type(agg.arg.ty(&columns))?);
-                    exprs.push(Expr::Literal(if matches!(agg.kind, AggregateKind::Count) {
-                        Value::BigInt(0)
-                    } else {
-                        Value::Null
-                    }));
-                    // Extrema are duplicate-insensitive, so don't retain their inputs.
-                    let seen = (agg.distinct
-                        && !matches!(agg.kind, AggregateKind::Min | AggregateKind::Max))
-                    .then(|| (Distinct::default(), agg.arg.ty(&columns)));
-                    aggregates.push((exprs.len() - 1, agg, seen));
+                    exprs.push(Expr::Literal(Value::Null));
+                    types.push(Type::Null);
+                    deferred.push((output, calls, x));
                 }
                 Item::Star | Item::QualifiedStar(_) => {
                     let qualifier = if let Item::QualifiedStar(table) = item {
@@ -2982,7 +2972,7 @@ impl Catalog {
                                     _ => format!("expr{}", exprs.len()),
                                 }),
                         );
-                    x.bind_scope(&names, &mut [], 0, columns.len(), &columns)?;
+                    x.bind_scope(&names, &mut [], &Ok, columns.len(), &columns)?;
                     types.push(x.ty(&columns));
                     exprs.push(x);
                 }
@@ -2997,22 +2987,22 @@ impl Catalog {
                     && !out.names.contains(name)
                 {
                     let mut input = Expr::Column(None, name.clone());
-                    input.bind_scope(&names, &mut [], 0, columns.len(), &columns)?;
+                    input.bind_scope(&names, &mut [], &Ok, columns.len(), &columns)?;
                     if !matches!(input, Expr::Slot(i) if i == slot) {
                         return Err("ungrouped column in ORDER BY".into());
                     }
                     if hidden_group.is_none() {
                         *hidden_group = Some(name.clone());
-                        sort_exprs.push(Expr::Slot(slot));
+                        // Keep the sort key before private aggregate state slots.
+                        exprs.push(Expr::Slot(slot));
                         types.push(columns[slot]);
                     }
                 }
             }
         }
         // Inside an expression, input names take precedence over SELECT aliases.
-        if !sort_exprs.is_empty() && hidden_group.is_none() {
-            if group.is_some() || !aggregates.is_empty() || !windows.is_empty() || qualify.is_some()
-            {
+        if !sort_exprs.is_empty() {
+            if group.is_some() || !deferred.is_empty() || !windows.is_empty() || qualify.is_some() {
                 return Err(
                     "ORDER BY expressions require an ungrouped, non-windowed SELECT".into(),
                 );
@@ -3025,7 +3015,7 @@ impl Catalog {
                 {
                     *expr = Expr::Slot(columns.len() + slot);
                 } else {
-                    expr.bind_scope(&names, &mut aliases, 0, columns.len(), &scope)?;
+                    expr.bind_scope(&names, &mut aliases, &Ok, columns.len(), &scope)?;
                 }
                 types.push(expr.ty(&scope));
             }
@@ -3033,7 +3023,7 @@ impl Catalog {
         let needs_aliases = aliases.iter().any(|alias| alias.used);
         // QUALIFY still evaluates referenced aliases itself. Only the final
         // projection can omit values, and ORDER BY must keep its keys.
-        let (prior_rows, required) = match projection {
+        let (prior_rows, mut required) = match projection {
             Projection::All { prior_rows } => (prior_rows, None),
             Projection::Exists { order, distinct } => {
                 let mut keep = vec![false; types.len()];
@@ -3062,37 +3052,98 @@ impl Catalog {
                 (0, Some(keep))
             }
         };
-        let project = |row: &[Value]| -> Result<super::Row> {
-            let mut values = Vec::new();
-            values
-                .try_reserve_exact(exprs.len() + sort_exprs.len())
-                .map_err(|_| "not enough memory for projection")?;
-            let evaluate = |i: usize, expr: &Expr, scope: &[Value]| {
-                if required.as_ref().is_some_and(|keep| !keep[i]) {
-                    Ok(Value::Null)
-                } else {
-                    expr.eval(scope)
+        // Bare aggregates accumulate directly in their output slot. Computed
+        // projections read a private slice of states followed by the group key.
+        let width = exprs.len();
+        let mut projections = vec![];
+        let bind_input =
+            |expr: &mut Expr| expr.bind_scope(&names, &mut [], &Ok, columns.len(), &columns);
+        for (output, calls, mut x) in deferred {
+            let bare = matches!(x, Expr::Slot(0));
+            let start = exprs.len();
+            for mut agg in calls {
+                if let AggregateKind::Reduce(Reduction::Positional(position)) = &mut agg.kind {
+                    if let Some(predicate) = &mut position.filter {
+                        bind_input(predicate)?;
+                    }
+                    for key in &mut position.keys {
+                        let (expr, ty) = &mut key.column;
+                        bind_input(expr)?;
+                        *ty = expr.ty(&columns);
+                        if *ty == Type::Mixed {
+                            return Err("invalid aggregate order key type".into());
+                        }
+                    }
                 }
-            };
-            for expr in &exprs {
-                values.push(evaluate(values.len(), expr, row)?);
-            }
-            let scope = needs_aliases.then(|| [row, &values].concat());
-            for expr in sort_exprs.iter() {
-                if let Expr::Slot(i) = expr
-                    && *i >= columns.len()
+
+                bind_input(&mut agg.arg)?;
+                if let Some(predicate) = &mut agg.filter {
+                    bind_input(predicate)?;
+                }
+                if let AggregateKind::Reduce(Reduction::ArgExtreme { key, .. }) = &mut agg.kind {
+                    bind_input(key)?;
+                }
+                if let AggregateKind::Reduce(Reduction::WeightedAvg {
+                    weight,
+                    denominator,
+                    ..
+                }) = &mut agg.kind
                 {
-                    values.push(values[*i - columns.len()].clone());
-                    continue;
+                    bind_input(weight)?;
+                    reduction::check_numeric(weight.ty(&columns))?;
+                    if let Some(args) = denominator {
+                        bind_input(&mut args.0)?;
+                        bind_input(&mut args.1)?;
+                    }
                 }
-                values.push(evaluate(
-                    values.len(),
-                    expr,
-                    scope.as_deref().unwrap_or(row),
-                )?);
+                let ty = agg.bind_type(agg.arg.ty(&columns))?;
+                let initial = Expr::Literal(if matches!(agg.kind, AggregateKind::Count) {
+                    Value::BigInt(0)
+                } else {
+                    Value::Null
+                });
+                let slot = if bare {
+                    exprs[output] = initial;
+                    types[output] = ty;
+                    output
+                } else {
+                    exprs.push(initial);
+                    types.push(ty);
+                    exprs.len() - 1
+                };
+                // Extrema are duplicate-insensitive, so don't retain their inputs.
+                let seen = (agg.distinct
+                    && !matches!(agg.kind, AggregateKind::Min | AggregateKind::Max))
+                .then(|| (Distinct::default(), agg.arg.ty(&columns)));
+                aggregates.push((slot, agg, seen));
             }
-            Ok(values)
-        };
+            if !bare {
+                let key = exprs.len() - start;
+                if let Some(i) = group {
+                    exprs.push(Expr::Slot(i));
+                    types.push(columns[i]);
+                }
+                x.bind_scope(
+                    &names,
+                    &mut [],
+                    &|i| {
+                        if Some(i) == group {
+                            Ok(key)
+                        } else {
+                            Err("ungrouped column in projection".into())
+                        }
+                    },
+                    columns.len(),
+                    &types[start..],
+                )?;
+                types[output] = x.ty(&types[start..]);
+                if let Some(keep) = &mut required {
+                    // Private aggregate states and the key follow their visible ORDER BY slot.
+                    keep.resize(exprs.len(), keep[output]);
+                }
+                projections.push((output, start, x));
+            }
+        }
         let hidden = qualify.as_ref().map_or(0, |q| q.windows.len());
         if let Some(q) = &mut qualify {
             if windows.is_empty() && q.windows.is_empty() {
@@ -3119,6 +3170,7 @@ impl Catalog {
             return Err("ungrouped column in projection".into());
         }
         if self.schema_only {
+            types.truncate(width + sort_exprs.len());
             return Ok(Table { types, data: out });
         }
         let global = group.is_none() && !aggregates.is_empty();
@@ -3155,12 +3207,72 @@ impl Catalog {
                 _ => {}
             }
         }
+        // Global scalar expressions run after WHERE and aggregate updates, not
+        // when allocating the initial state row (SETSEED is observable).
+        if global {
+            for (i, expr) in exprs[..width].iter_mut().enumerate() {
+                if !matches!(expr, Expr::Literal(_)) {
+                    let scalar = std::mem::replace(expr, Expr::Literal(Value::Null));
+                    projections.push((i, 0, scalar));
+                }
+            }
+            projections.sort_unstable_by_key(|(i, _, _)| *i);
+        }
+        let project = |row: &[Value]| -> Result<super::Row> {
+            let mut values = Vec::new();
+            values
+                .try_reserve_exact(exprs.len() + sort_exprs.len())
+                .map_err(|_| "not enough memory for projection")?;
+            let evaluate = |i: usize, expr: &Expr, scope: &[Value]| {
+                if required.as_ref().is_some_and(|keep| !keep[i]) {
+                    Ok(Value::Null)
+                } else {
+                    expr.eval(scope)
+                }
+            };
+            for expr in &exprs {
+                values.push(evaluate(values.len(), expr, row)?);
+            }
+            let scope = needs_aliases.then(|| [row, &values].concat());
+            for expr in sort_exprs.iter() {
+                if let Expr::Slot(i) = expr
+                    && *i >= columns.len()
+                {
+                    values.push(values[*i - columns.len()].clone());
+                    continue;
+                }
+                values.push(evaluate(
+                    values.len(),
+                    expr,
+                    scope.as_deref().unwrap_or(row),
+                )?);
+            }
+            Ok(values)
+        };
         // Reserve projection streams only after the SELECT and QUALIFY have bound.
-        for (i, expr) in exprs.iter().chain(sort_exprs.iter()).enumerate() {
+        let mut computed = projections.iter().peekable();
+        for (i, expr) in exprs[..width].iter().chain(sort_exprs.iter()).enumerate() {
+            let visible = computed
+                .next_if(|(output, _, _)| *output == i)
+                .map_or(expr, |(_, _, x)| x);
             if required.as_ref().is_none_or(|keep| keep[i]) {
-                expr.initialize_random();
+                visible.initialize_random();
             }
         }
+        let finish = |mut out: Output, mut types: Vec<Type>| -> Result<Table> {
+            if !projections.is_empty() {
+                for row in &mut out.rows {
+                    for (output, start, x) in &projections {
+                        if required.as_ref().is_none_or(|keep| keep[*output]) {
+                            row[*output] = x.eval(&row[*start..])?;
+                        }
+                    }
+                    row.truncate(width);
+                }
+                types.truncate(width + sort_exprs.len());
+            }
+            Ok(Table { types, data: out })
+        };
         if global {
             out.rows.push(project(&[])?);
             // Preserve the global aggregate row even with no live arguments.
@@ -3170,7 +3282,7 @@ impl Catalog {
                         x.matches_filter(row, true)?;
                     }
                 }
-                return Ok(Table { types, data: out });
+                return finish(out, types);
             }
         }
         // Reject a known oversized UNION before widening its next branch.
@@ -3210,6 +3322,7 @@ impl Catalog {
         // Identity projections can reuse the scan, unless grouping must widen the key.
         if filter.is_none()
             && sort_exprs.is_empty()
+            && hidden_group.is_none()
             && exprs.len() == columns.len()
             && exprs
                 .iter()
@@ -3258,14 +3371,15 @@ impl Catalog {
         }
         if group.is_none()
             && filter.is_none()
-            && aggregates.len() == exprs.len()
             && let Some(values) = aggregates
                 .iter()
                 .map(|(_, agg, _)| agg.reduce(&rows, &columns))
-                .collect::<Option<_>>()
+                .collect::<Option<Vec<_>>>()
         {
-            out.rows[0] = values;
-            return Ok(Table { types, data: out });
+            for ((slot, _, _), value) in aggregates.iter().zip(values) {
+                out.rows[0][*slot] = value;
+            }
+            return finish(out, types);
         }
         let mut groups = HashMap::new();
         let mut visit = |row: &super::Row| -> Result<()> {
@@ -3352,7 +3466,8 @@ impl Catalog {
                 continue;
             }
             if types[i] == Type::Double
-                && (group.is_some()
+                && (i >= width
+                    || group.is_some()
                     || agg.distinct
                     || matches!(agg.kind, AggregateKind::Max | AggregateKind::Reduce(_)))
             {
@@ -3361,7 +3476,7 @@ impl Catalog {
                 }
             }
         }
-        Ok(Table { types, data: out })
+        finish(out, types)
     }
 }
 

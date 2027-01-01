@@ -74,6 +74,7 @@ struct Catalog {
 
 #[derive(Default)]
 struct Parser {
+    projection: Option<Vec<query::Aggregate>>,
     random: random::Connection,
     bind_error: Option<&'static str>,
     inputs: Vec<membership::Input>,
@@ -143,7 +144,9 @@ impl Parser {
         if depth + self.outer_depth > 64 {
             return Err("expression depth limit".into());
         }
-        let mut left = if let Some(slot) = self.qualify_window()? {
+        let mut left = if let Some(slot) = self.aggregate_slot(depth)? {
+            Expr::Slot(slot)
+        } else if let Some(slot) = self.qualify_window()? {
             Expr::Slot(slot)
         } else if self.keyword("not") {
             Expr::Not(Box::new(self.expr(2, depth + 1)?))
@@ -186,13 +189,15 @@ impl Parser {
             self.expect(Token::RParen)?;
             Expr::Concat(args)
         } else if self.function("getvariable") {
-            // Resolve names before rows exist, never against QUALIFY window slots.
+            // Variable names resolve before aggregate or window slots exist.
+            let projection = self.projection.take();
             let windows = self.qualify_windows.take();
             let name = self.expr(0, depth + 1)?;
             if name.is_volatile() {
                 return Err("getvariable requires a constant VARCHAR name".into());
             }
             self.qualify_windows = windows;
+            self.projection = projection;
             self.expect(Token::RParen)?;
             self.lookup(name, false)
         } else if let Some(expr) = self.like_function(depth)? {
@@ -562,7 +567,7 @@ impl Expr {
         }
     }
     fn bind(&mut self, names: &[Binding], columns: &[Type]) -> Result<()> {
-        self.bind_scope(names, &mut [], 0, columns.len(), columns)?;
+        self.bind_scope(names, &mut [], &Ok, columns.len(), columns)?;
         self.initialize_random();
         Ok(())
     }
@@ -579,7 +584,7 @@ impl Expr {
         &mut self,
         names: &[Binding],
         aliases: &mut [query::SelectAlias],
-        offset: usize,
+        map: &dyn Fn(usize) -> Result<usize>,
         input_width: usize,
         columns: &[Type],
     ) -> Result<()> {
@@ -596,7 +601,7 @@ impl Expr {
         }
         match self {
             Self::SetSeed(_, seed) => {
-                seed.bind_scope(names, aliases, offset, input_width, columns)?;
+                seed.bind_scope(names, aliases, map, input_width, columns)?;
                 let ty = seed.ty(columns);
                 if !(ty.integer()
                     || matches!(ty, Type::Null | Type::Double | Type::Float)
@@ -609,22 +614,22 @@ impl Expr {
                 return Err("unresolved scalar subquery".into());
             }
             Self::In(p) => p.bind(
-                |x| x.bind_scope(names, aliases, offset, input_width, columns),
+                |x| x.bind_scope(names, aliases, map, input_width, columns),
                 columns,
             )?,
             Self::Case(case) => case.bind(
-                |x| x.bind_scope(names, aliases, offset, input_width, columns),
+                |x| x.bind_scope(names, aliases, map, input_width, columns),
                 columns,
             )?,
             Self::Coalesce(args, ty) => {
                 for arg in args.iter_mut() {
-                    arg.bind_scope(names, aliases, offset, input_width, columns)?;
+                    arg.bind_scope(names, aliases, map, input_width, columns)?;
                 }
                 *ty = conditional::result_type(args.iter(), columns)?;
             }
             Self::Regex(call) => {
                 for arg in &mut call.args {
-                    arg.bind_scope(names, aliases, offset, input_width, columns)?;
+                    arg.bind_scope(names, aliases, map, input_width, columns)?;
                 }
                 call.bind_pattern()?;
             }
@@ -647,7 +652,7 @@ impl Expr {
                 } else {
                     return Err(format!("unknown column {name}"));
                 };
-                *self = Self::Slot(offset + slot);
+                *self = Self::Slot(map(slot)?);
             }
             Self::Extremum(kind, args, ty) => {
                 for arg in args.iter_mut() {
@@ -657,7 +662,7 @@ impl Expr {
             }
             Self::Concat(args) | Self::Like(_, args) => {
                 for arg in args.iter_mut() {
-                    arg.bind_scope(names, aliases, offset, input_width, columns)?;
+                    arg.bind_scope(names, aliases, map, input_width, columns)?;
                 }
                 if let Self::Like(op, args) = self
                     && args.iter().any(|arg| {
@@ -671,7 +676,7 @@ impl Expr {
                 }
             }
             Self::Neg(x) => {
-                x.bind_scope(names, aliases, offset, input_width, columns)?;
+                x.bind_scope(names, aliases, map, input_width, columns)?;
                 // Only a constant minimum can change the result width at bind time.
                 if x.depends_only_on(Dependency::Constant)
                     && !x.is_volatile()
@@ -682,7 +687,7 @@ impl Expr {
                 }
             }
             Self::Cast(x, ty) => {
-                x.bind_scope(names, aliases, offset, input_width, columns)?;
+                x.bind_scope(names, aliases, map, input_width, columns)?;
                 // Keep explicit INT casts distinct from untyped integer literals.
                 if ty.integer()
                     && *ty != Type::Int
@@ -697,15 +702,15 @@ impl Expr {
             | Self::IsNull(x, _)
             | Self::IsTruth(x, ..)
             | Self::Abs(x)
-            | Self::Floor(x) => x.bind_scope(names, aliases, offset, input_width, columns)?,
+            | Self::Floor(x) => x.bind_scope(names, aliases, map, input_width, columns)?,
             Self::Between(args) => {
                 for x in args.iter_mut() {
-                    x.bind_scope(names, aliases, offset, input_width, columns)?;
+                    x.bind_scope(names, aliases, map, input_width, columns)?;
                 }
             }
             Self::Binary(l, op, r) => {
-                l.bind_scope(names, aliases, offset, input_width, columns)?;
-                r.bind_scope(names, aliases, offset, input_width, columns)?;
+                l.bind_scope(names, aliases, map, input_width, columns)?;
+                r.bind_scope(names, aliases, map, input_width, columns)?;
                 // A fitting integer literal takes the other operand's narrow width.
                 if matches!(
                     op,
@@ -727,8 +732,8 @@ impl Expr {
                 }
             }
             Self::Distinct(l, r, _) | Self::And(l, r) | Self::Or(l, r) | Self::NullIf(l, r) => {
-                l.bind_scope(names, aliases, offset, input_width, columns)?;
-                r.bind_scope(names, aliases, offset, input_width, columns)?;
+                l.bind_scope(names, aliases, map, input_width, columns)?;
+                r.bind_scope(names, aliases, map, input_width, columns)?;
             }
             _ => {}
         }
