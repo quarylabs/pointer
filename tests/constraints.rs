@@ -6,6 +6,83 @@ fn rejected(db: &mut Session, sql: &str, reason: &str) {
 }
 
 #[test]
+fn alter_not_null_validates_visible_rows_and_survives_restart() {
+    let mut db = Session::default().load_temporary().unwrap();
+    db.execute("create table t(i int, j int unique default 3); insert into t values (1,1)")
+        .unwrap();
+    db.execute("begin; insert into t values (2,null)").unwrap();
+    rejected(&mut db, "alter table t alter j set not null", "NOT NULL");
+    db.execute("rollback; insert into t values (2,null)")
+        .unwrap();
+    rejected(&mut db, "alter table t alter j set not null", "NOT NULL");
+    db.execute(
+        "insert into t values (3,null);
+         begin; delete from t where j is null;
+         alter table t alter column J set not null;
+         alter table t alter j set not null; commit;
+         begin; alter table t alter j drop not null;
+         update t set j=null; rollback",
+    )
+    .unwrap();
+    let mut db = db.restart().unwrap();
+    let nullable = |db: &mut Session| db.execute_one("describe t").unwrap().rows[1][2].clone();
+    assert_eq!(nullable(&mut db), Value::Text("NO".into()));
+    rejected(&mut db, "update t set j=null", "NOT NULL");
+    rejected(&mut db, "insert into t values (4,null)", "NOT NULL");
+    db.execute(
+        "alter table t alter column j drop not null;
+         alter table t alter j drop not null;
+         insert into t values (4,null),(5,null);
+         insert into t(i) values (6)",
+    )
+    .unwrap();
+    assert_eq!(nullable(&mut db), Value::Text("YES".into()));
+    rejected(&mut db, "insert into t values (7,3)", "unique constraint");
+}
+
+#[test]
+fn alter_not_null_preserves_primary_keys_and_rejects_missing_columns() {
+    let mut db = Session::default();
+    db.execute(
+        "create table t(i int, j int not null, primary key(i,j));
+         alter table t alter i set not null",
+    )
+    .unwrap();
+    for column in ["i", "j"] {
+        rejected(
+            &mut db,
+            &format!("alter table t alter {column} drop not null"),
+            "primary key",
+        );
+    }
+    for action in ["set", "drop"] {
+        rejected(
+            &mut db,
+            &format!("alter table t alter missing {action} not null"),
+            "unknown column",
+        );
+        assert!(
+            db.execute_one(&format!("alter table t {action} not null"))
+                .is_err()
+        );
+    }
+    rejected(&mut db, "insert into t values (1,null)", "NOT NULL");
+}
+
+#[test]
+fn committed_set_not_null_conflicts_with_an_older_append() {
+    let mut a = Session::default();
+    let mut b = a.connect();
+    a.execute("create table t(i int, j int); begin").unwrap();
+    b.execute("begin; insert into t values (1,null)").unwrap();
+    a.execute("alter table t alter j set not null; commit")
+        .unwrap();
+    rejected(&mut b, "commit", "transaction conflict");
+    rejected(&mut b, "insert into t values (2,null)", "NOT NULL");
+    assert!(a.execute_one("select * from t").unwrap().rows.is_empty());
+}
+
+#[test]
 fn restart_rebinds_committed_constraints_after_rollback_and_schema_changes() {
     let mut db = Session::default().load_temporary().unwrap();
     db.execute(

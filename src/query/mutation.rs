@@ -142,6 +142,8 @@ pub(crate) enum Mutation {
         if_missing: bool,
     },
     DropColumn(String),
+    SetNotNull(String),
+    DropNotNull(String),
     ChangeType(String, Type, Option<Expr>),
     Default(String, Option<Expr>),
 }
@@ -189,10 +191,18 @@ impl Parser {
         self.keyword("column");
         let column = self.ident()?;
         if self.keyword("drop") {
+            if self.keyword("not") {
+                self.require("null")?;
+                return Ok(Mutation::DropNotNull(column));
+            }
             self.require("default")?;
             return Ok(Mutation::Default(column, None));
         }
         if self.keyword("set") {
+            if self.keyword("not") {
+                self.require("null")?;
+                return Ok(Mutation::SetNotNull(column));
+            }
             if let Some(expr) = self.column_default()? {
                 return Ok(Mutation::Default(column, Some(expr)));
             }
@@ -803,6 +813,25 @@ impl Catalog {
     ) -> Result<Output> {
         match change {
             Mutation::AddPrimary(def) => stored.add_constraint(def)?,
+            Mutation::SetNotNull(column) => {
+                let i = stored.slot(&column)?;
+                if !stored.constraints.iter().any(|key| key.requires_value(i)) {
+                    stored.add_constraint(Definition::not_null(column))?;
+                }
+            }
+            Mutation::DropNotNull(column) => {
+                let i = stored.slot(&column)?;
+                if stored
+                    .constraints
+                    .iter()
+                    .any(|key| key.primary() && key.includes(i))
+                {
+                    return Err(format!(
+                        "Catalog Error: column \"{column}\" is in a primary key"
+                    ));
+                }
+                stored.constraints.retain(|key| !key.requires_value(i));
+            }
             Mutation::Delete {
                 alias,
                 filter,
