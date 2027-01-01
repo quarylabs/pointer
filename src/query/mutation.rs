@@ -289,6 +289,22 @@ impl StoredTable {
         Ok(projection.result)
     }
 
+    // Compact appends need version capacity but no materialized row capacity.
+    pub(super) fn extend_run_ids(&mut self, len: usize) -> Result<()> {
+        let end = self
+            .next_id
+            .checked_add(len as u64)
+            .ok_or("row ID overflow")?;
+        if let Some(versions) = self.versions.get_mut() {
+            versions
+                .try_reserve(len)
+                .map_err(|_| "not enough memory for row versions")?;
+            versions.extend((self.next_id..end).map(|id| (id, 0)));
+        }
+        self.next_id = end;
+        Ok(())
+    }
+
     // Until the first edit, row IDs are dense and all revisions are zero.
     fn versions(&self) -> &[(u64, u64)] {
         self.versions
@@ -347,6 +363,12 @@ impl StoredTable {
     pub(crate) fn merge(&mut self, base: &Self, local: &Self) -> Result<()> {
         if !Arc::ptr_eq(&self.schema, &base.schema) || !Arc::ptr_eq(&local.schema, &base.schema) {
             return Err("transaction conflict: schema changed".into());
+        }
+        if local.int_pages().is_some()
+            && self.int_pages().is_some()
+            && (local.dense() || local.versions().starts_with(base.versions()))
+        {
+            return self.merge_runs(base, local);
         }
         self.expand(0)?;
         let mut deleted = vec![];
@@ -822,6 +844,9 @@ impl Catalog {
             }
             return stored.update_range(&name, change);
         }
+        if stored.int_pages().is_some() && matches!(change, Mutation::DropColumn(..)) {
+            return Self::mutate_rows(stored, name, change, None);
+        }
         let batch = stored.batch.clone();
         let base_len = stored.table.data.rows.len();
         stored.expand(0)?;
@@ -979,6 +1004,9 @@ impl Catalog {
                 }
                 if stored.constraints.iter().any(|key| key.indexes(i)) {
                     return Err("cannot drop a key column".into());
+                }
+                if stored.int_pages().is_some() {
+                    stored.drop_int_column(i);
                 }
                 stored.constraints.retain_mut(|key| key.drop_column(i));
                 stored.table.data.names.remove(i);

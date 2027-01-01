@@ -7,13 +7,13 @@ use super::{
 use crate::{Binding, Token};
 use std::{borrow::Cow, collections::HashMap, fmt::Write, sync::Arc};
 
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(super) struct Column {
     prefix: Option<String>,
     vector: usize,
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(super) enum Batch {
     Computed {
         vectors: Vec<Vec<i64>>,
@@ -21,13 +21,37 @@ pub(super) enum Batch {
         len: usize,
     },
     Range(super::range_storage::RangeColumn),
+    Integers(Vec<IntPage>),
 }
 
 impl Batch {
+    pub(super) fn can_reduce(&self, items: &[Item]) -> bool {
+        match self {
+            Self::Range(_) => true,
+            Self::Computed { .. } => false,
+            Self::Integers(_) => items.iter().all(|item| {
+                matches!(item, Item::Aggregate(agg, _) if !agg.distinct
+                    && matches!(agg.kind, super::AggregateKind::Sum)
+                    && matches!(agg.arg, Expr::Column(..)))
+            }),
+        }
+    }
+
+    pub(super) fn reduce(&self, agg: &super::Aggregate) -> Result<Value> {
+        match self {
+            Self::Range(range) => range.reduce(agg),
+            Self::Integers(pages) if let Expr::Slot(slot) = agg.arg => Ok(Value::HugeInt(
+                pages.iter().map(|page| page.sum(slot)).sum(),
+            )),
+            _ => Err("unsupported compact reduction".into()),
+        }
+    }
+
     pub(super) fn len(&self) -> usize {
         match self {
             Self::Computed { len, .. } => *len,
             Self::Range(range) => range.len,
+            Self::Integers(pages) => pages.last().map_or(0, |p| p.end),
         }
     }
 }
@@ -60,8 +84,133 @@ fn shifted_column(expr: &Expr, names: &[Binding], types: &[Type]) -> Option<(usi
     (types[slot] == Type::BigInt).then_some((slot, delta))
 }
 
+// Each page carries its own origin, including across append boundaries and restarts.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub(super) struct IntPage {
+    first: Vec<i32>,
+    step: i64,
+    start: usize,
+    end: usize,
+}
+
+impl IntPage {
+    fn value(&self, slot: usize, index: usize) -> i32 {
+        (i64::from(self.first[slot]) + self.step * (index - self.start) as i64) as i32
+    }
+
+    fn sum(&self, slot: usize) -> i128 {
+        (i128::from(self.first[slot]) + i128::from(self.value(slot, self.end - 1)))
+            * (self.end - self.start) as i128
+            / 2
+    }
+}
+
+impl StoredTable {
+    pub(super) fn int_pages(&self) -> Option<&[IntPage]> {
+        match self.batch.as_deref()? {
+            Batch::Integers(pages) => Some(pages),
+            _ => None,
+        }
+    }
+
+    fn pages_mut(&mut self) -> &mut Vec<IntPage> {
+        let batch = self
+            .batch
+            .get_or_insert_with(|| Arc::new(Batch::Integers(vec![])));
+        let Batch::Integers(pages) = Arc::make_mut(batch) else {
+            unreachable!()
+        };
+        pages
+    }
+
+    fn append_run(&mut self, start: i128, step: i128, len: i128, offsets: &[i128]) -> Result<()> {
+        // All projections are monotone. Validate both endpoints before appending.
+        let last = start + (len - 1) * step;
+        for delta in offsets {
+            for x in [start, last] {
+                i32::try_from(x + delta).map_err(|_| "integer out of range")?;
+            }
+        }
+        let size = super::storage::page_rows(offsets.len());
+        let base = self.len();
+        self.extend_run_ids(len as usize)?;
+        let pages = self.pages_mut();
+        for i in (0..len as usize).step_by(size) {
+            let x = start + i as i128 * step;
+            pages.push(IntPage {
+                first: offsets.iter().map(|d| (x + d) as i32).collect(),
+                step: step as i64,
+                start: base + i,
+                end: base + (i + size).min(len as usize),
+            });
+        }
+        Ok(())
+    }
+
+    // With the snapshot IDs and revisions intact, the remaining pages are pure appends.
+    pub(super) fn merge_runs(&mut self, base: &Self, local: &Self) -> Result<()> {
+        let pages = local.int_pages().unwrap();
+        let mut start = self.len();
+        self.extend_run_ids(local.len() - base.len())?;
+        let tail = &pages[pages.partition_point(|p| p.end <= base.len())..];
+        for page in tail {
+            let end = start + (page.end - page.start);
+            self.pages_mut().push(IntPage {
+                start,
+                end,
+                ..page.clone()
+            });
+            start = end;
+        }
+        Ok(())
+    }
+
+    pub(super) fn drop_int_column(&mut self, slot: usize) {
+        for page in self.pages_mut() {
+            page.first.remove(slot);
+        }
+    }
+}
+
+pub(super) enum CompactInsert {
+    Computed(Arc<Batch>),
+    Run(Vec<i128>),
+}
+
+impl CompactInsert {
+    pub(super) fn execute(self, dest: &mut Arc<StoredTable>, mut q: Query) -> Result<Output> {
+        let count = match self {
+            Self::Computed(batch) => {
+                let len = batch.len();
+                Arc::get_mut(dest).unwrap().install_batch(batch);
+                len
+            }
+            Self::Run(offsets) => {
+                let Term::Select { sources, .. } = &mut q.terms[0] else {
+                    unreachable!()
+                };
+                let Relation::Range(kind, args, ..) = &mut sources[0].first.relation else {
+                    unreachable!()
+                };
+                let (start, step, len) = super::range_bounds(*kind, args)?;
+                if len > MAX_PRODUCT_ROWS as i128 {
+                    return Err("range limit".into());
+                }
+                if len > 0 {
+                    Arc::make_mut(dest).append_run(start, step, len, &offsets)?;
+                }
+                len as usize
+            }
+        };
+        Ok(Output {
+            names: vec!["Count".into()],
+            rows: vec![vec![Value::BigInt(count as i64)]],
+        })
+    }
+}
+
 impl Catalog {
-    pub(super) fn compact_insert(&mut self, target: &str, q: &Query) -> Result<Option<Output>> {
+    pub(super) fn compact_insert(&self, target: &str, q: &Query) -> Result<Option<CompactInsert>> {
         let [
             Term::Select {
                 distinct: false,
@@ -78,28 +227,63 @@ impl Catalog {
         let [from] = sources.as_slice() else {
             return Ok(None);
         };
-        let Relation::Table(name) = &from.first.relation else {
-            return Ok(None);
-        };
-        let (Some(source), Some(dest)) = (self.tables.get(name), self.tables.get(target)) else {
-            return Ok(None);
-        };
-        let rows = &source.table.data.rows;
         if self.schema_only
             || !q.order.is_empty()
             || q.limit.is_some()
             || q.offset.is_some()
             || !from.joins.is_empty()
-            || !from.first.columns.is_empty()
+        {
+            return Ok(None);
+        }
+        let Some(dest) = self.tables.get(target) else {
+            return Ok(None);
+        };
+        if !dest.constraints.is_empty() || items.len() != dest.table.types.len() {
+            return Ok(None);
+        }
+        let source = &from.first;
+        let qualifier = source.qualifier().map(str::to_owned);
+        if let Relation::Range(kind, ..) = &source.relation {
+            if !q.inputs.is_empty()
+                || source.columns.len() > 1
+                || !dest.table.data.rows.is_empty()
+                || dest.table.types.iter().any(|t| *t != Type::Int)
+            {
+                return Ok(None);
+            }
+            let name = source
+                .columns
+                .first()
+                .cloned()
+                .unwrap_or_else(|| kind.name().into());
+            let names = [Binding::new(qualifier, name, 0)];
+            let mut offsets = Vec::new();
+            for item in items {
+                let Item::Expression(expr, _) = item else {
+                    return Ok(None);
+                };
+                let Some((_, delta)) = shifted_column(expr, &names, &[Type::BigInt]) else {
+                    return Ok(None);
+                };
+                offsets.push(i128::from(delta));
+            }
+            return Ok(Some(CompactInsert::Run(offsets)));
+        }
+        let Relation::Table(name) = &source.relation else {
+            return Ok(None);
+        };
+        let Some(source) = self.tables.get(name) else {
+            return Ok(None);
+        };
+        let rows = &source.table.data.rows;
+        if !from.first.columns.is_empty()
             || source.batch.is_some()
             || rows.is_empty()
             || rows.len() > MAX_PRODUCT_ROWS
             || dest.batch.is_some()
-            || !dest.constraints.is_empty()
             || !dest.dense()
             || !dest.table.types.contains(&Type::Text)
             || Arc::strong_count(dest) != 1
-            || items.len() != dest.table.types.len()
         {
             return Ok(None);
         }
@@ -150,19 +334,11 @@ impl Catalog {
             };
             columns.push(Column { prefix, vector });
         }
-        let len = rows.len();
-        let result = Output {
-            names: vec!["Count".into()],
-            rows: vec![vec![Value::BigInt(len as i64)]],
-        };
-        let batch = Arc::new(Batch::Computed {
+        Ok(Some(CompactInsert::Computed(Arc::new(Batch::Computed {
             columns,
             vectors,
-            len,
-        });
-        let dest = Arc::get_mut(self.tables.get_mut(target).unwrap()).unwrap();
-        dest.install_batch(batch);
-        Ok(Some(result))
+            len: rows.len(),
+        }))))
     }
 }
 
@@ -200,6 +376,12 @@ impl StoredTable {
             } else {
                 let offset = index - base.len();
                 match self.batch.as_deref().unwrap() {
+                    Batch::Integers(pages) => {
+                        let page = &pages[pages.partition_point(|p| p.end <= offset)];
+                        row.extend(
+                            (0..page.first.len()).map(|slot| Value::Int(page.value(slot, offset))),
+                        );
+                    }
                     Batch::Range(range) => row.push(range.value(offset)),
                     Batch::Computed {
                         columns, vectors, ..

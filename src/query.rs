@@ -2231,9 +2231,9 @@ impl Catalog {
                     && columns.is_none()
                     && conflict.is_none()
                     && returning.is_empty()
-                    && let Some(output) = self.compact_insert(&name, &q)?
+                    && let Some(plan) = self.compact_insert(&name, &q)?
                 {
-                    return Ok(output);
+                    return plan.execute(self.tables.get_mut(&name).unwrap(), q);
                 }
                 let data = self.scoped_query(q, self, Destination::Insert, None)?.data;
                 let table = self
@@ -2848,9 +2848,10 @@ impl Catalog {
             && single
             && let Relation::Table(name) = &sources[0].first.relation
             && let Some(table) = self.tables.get(name)
-            && let Some(range) = table.range_batch()
+            && let Some(batch) = table.batch.as_deref()
+            && batch.can_reduce(&items)
         {
-            Some((table, range))
+            Some((table, batch))
         } else {
             None
         };
@@ -2858,7 +2859,21 @@ impl Catalog {
             names,
             columns,
             rows,
-        } = if let Some((table, _)) = range {
+        } = if let Some((table, compact::Batch::Integers(_))) = range {
+            let source = &sources[0].first;
+            let mut names = table.bindings(source.qualifier().unwrap());
+            if source.columns.len() > names.len() {
+                return Err("too many column aliases".into());
+            }
+            for (binding, alias) in names.iter_mut().zip(&source.columns) {
+                binding.name.clone_from(alias);
+            }
+            Input {
+                names,
+                columns: table.table.types.clone(),
+                rows: Cow::Owned(vec![]),
+            }
+        } else if let Some((table, _)) = range {
             let source = &sources[0].first;
             if source.columns.len() > 1 {
                 return Err("too many column aliases".into());
