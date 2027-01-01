@@ -3,6 +3,7 @@ pub(crate) use autocomplete::execution_tokens;
 mod compact;
 mod constraint;
 mod cte;
+mod foreign;
 mod inspect;
 pub(super) mod membership;
 mod mutation;
@@ -189,6 +190,7 @@ pub(super) enum Statement {
         Vec<Type>,
         Vec<Option<Expr>>,
         Vec<constraint::Definition>,
+        Vec<foreign::Reference>,
     ),
     CreateAs(String, Query, CreateMode),
     Insert(
@@ -1238,8 +1240,19 @@ impl Parser {
             let mut types = vec![];
             let mut defaults = vec![];
             let mut constraints = vec![];
+            let mut references = vec![];
             loop {
-                if let Some(key) = self.table_key()? {
+                if self.at_keyword(0, "foreign")
+                    || (self.at_keyword(0, "constraint") && self.at_keyword(2, "foreign"))
+                {
+                    if self.keyword("constraint") {
+                        self.ident()?;
+                    }
+                    self.require("foreign")?;
+                    self.require("key")?;
+                    let columns = self.key_columns()?;
+                    references.push(self.reference(columns)?);
+                } else if let Some(key) = self.table_key()? {
                     constraints.push(key);
                 } else {
                     let col = self.declared_name()?;
@@ -1247,9 +1260,11 @@ impl Parser {
                         return Err(format!("duplicate column {col}"));
                     }
                     types.push(self.ty()?);
-                    defaults.push(
-                        self.column_constraints(&col.to_ascii_lowercase(), &mut constraints)?,
-                    );
+                    defaults.push(self.column_constraints(
+                        &col.to_ascii_lowercase(),
+                        &mut constraints,
+                        &mut references,
+                    )?);
                     names.push(col);
                 }
                 if !self.eat(Token::Comma) {
@@ -1264,6 +1279,7 @@ impl Parser {
                 types,
                 defaults,
                 constraints,
+                references,
             ))
         } else if self.keyword("insert") {
             self.require("into")?;
@@ -2097,8 +2113,9 @@ impl Catalog {
     }
     pub(super) fn run(
         &mut self,
-        mut stmt: Statement,
+        stmt: Statement,
         mut pending: Option<&mut Option<PendingAppend>>,
+        base: Option<&Catalog>,
     ) -> Result<Output> {
         if let Some(slot) = &mut pending
             && let Some(mut batch) = slot.take()
@@ -2114,6 +2131,32 @@ impl Catalog {
                 _ => batch.flush(self)?,
             }
         }
+        if let Statement::Create(name, CreateMode::Replace, ..)
+        | Statement::CreateAs(name, _, CreateMode::Replace) = &stmt
+            && self.referenced_by_other(&name.to_ascii_lowercase())
+        {
+            return Err("Dependency Error: cannot replace a referenced table".into());
+        }
+        let target = match &stmt {
+            Statement::Insert(name, ..) | Statement::Mutate(name, ..) => Some(name),
+            _ => None,
+        };
+        if let Some(name) = target.filter(|name| self.participates(name)) {
+            let name = name.clone();
+            let mut staged = self.clone();
+            let output = staged.execute_statement(stmt, None)?;
+            staged.check_references(Some((&name, self)), base)?;
+            *self = staged;
+            return Ok(output);
+        }
+        self.execute_statement(stmt, pending)
+    }
+
+    fn execute_statement(
+        &mut self,
+        mut stmt: Statement,
+        pending: Option<&mut Option<PendingAppend>>,
+    ) -> Result<Output> {
         if let Statement::Insert(name, _, q, _, None, _) = &mut stmt
             && q.limit.is_none()
             && q.offset.is_none()
@@ -2179,7 +2222,15 @@ impl Catalog {
                 );
                 return Ok(result);
             }
-            Statement::Create(display_name, mode, names, types, defaults, constraints) => {
+            Statement::Create(
+                display_name,
+                mode,
+                names,
+                types,
+                defaults,
+                constraints,
+                references,
+            ) => {
                 let name = display_name.to_ascii_lowercase();
                 if mode != CreateMode::Replace && self.tables.contains_key(&name) {
                     return Err(format!("table {name} already exists"));
@@ -2199,6 +2250,10 @@ impl Catalog {
                 let mut stored = StoredTable::new(display_name, table, defaults);
                 for def in constraints {
                     stored.add_constraint(def)?;
+                }
+                for reference in references {
+                    let key = reference.bind(&name, &stored, self)?;
+                    stored.foreign_keys.push(key);
                 }
                 self.tables.insert(name, Arc::new(stored));
             }

@@ -5,9 +5,18 @@ pub(crate) use conflict::ConflictClause;
 
 use std::sync::{Arc, OnceLock};
 
+// Stable across row and schema edits, unlike the schema revision.
+fn next_identity() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 #[derive(Clone)]
 pub(crate) struct StoredTable {
     schema: Arc<()>,
+    pub(super) identity: u64,
+    pub(super) foreign_keys: Vec<super::foreign::ForeignKey>,
     pub(super) batch: Option<Arc<super::compact::Batch>>,
     // Kept in row order. IDs survive deletes; revisions catch even same-value writes.
     versions: OnceLock<Vec<(u64, u64)>>,
@@ -240,6 +249,8 @@ impl StoredTable {
             table,
             defaults,
             constraints: vec![],
+            identity: next_identity(),
+            foreign_keys: vec![],
             schema: Arc::new(()),
             batch: None,
             versions: OnceLock::new(),
@@ -300,10 +311,14 @@ impl StoredTable {
         Ok(())
     }
 
+    pub(crate) fn same_schema(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.schema, &other.schema)
+    }
+
     // Copy-on-write can detach a table even when no rows match.
     pub(crate) fn unchanged_from(&self, base: &Self) -> bool {
         std::ptr::eq(self, base)
-            || (Arc::ptr_eq(&self.schema, &base.schema)
+            || (self.same_schema(base)
                 && self.next_id == base.next_id
                 && self.table.data.rows.len() == base.table.data.rows.len()
                 && (self.versions.get().is_none() && base.versions.get().is_none()
@@ -312,7 +327,7 @@ impl StoredTable {
 
     // Rebase local edits onto the latest committed rows, never rerunning predicates.
     pub(crate) fn merge(&mut self, base: &Self, local: &Self) -> Result<()> {
-        if !Arc::ptr_eq(&self.schema, &base.schema) || !Arc::ptr_eq(&local.schema, &base.schema) {
+        if !self.same_schema(base) || !local.same_schema(base) {
             return Err("transaction conflict: schema changed".into());
         }
         self.expand(0)?;
@@ -392,7 +407,7 @@ impl StoredTable {
         Ok(())
     }
 
-    fn slot(&self, column: &str) -> Result<usize> {
+    pub(super) fn slot(&self, column: &str) -> Result<usize> {
         self.table
             .data
             .names
@@ -403,7 +418,9 @@ impl StoredTable {
 
     pub(super) fn can_buffer_append(&self) -> bool {
         // Key checks need the full post-edit row set before the statement returns.
-        !self.table.data.rows.is_empty() && self.constraints.is_empty()
+        !self.table.data.rows.is_empty()
+            && self.constraints.is_empty()
+            && self.foreign_keys.is_empty()
     }
 
     pub(super) fn prepare_insert(

@@ -52,23 +52,33 @@ impl Parser {
             }
             return Ok(None);
         };
+        let columns = self.key_columns()?;
+        Ok(Some(Definition { kind, columns }))
+    }
+
+    pub(super) fn key_columns(&mut self) -> Result<Vec<String>> {
         self.expect(Token::LParen)?;
         let mut columns = vec![self.ident()?];
         while self.eat(Token::Comma) {
             columns.push(self.ident()?);
         }
         self.expect(Token::RParen)?;
-        Ok(Some(Definition { kind, columns }))
+        Ok(columns)
     }
 
     pub(super) fn column_constraints(
         &mut self,
         name: &str,
         defs: &mut Vec<Definition>,
+        references: &mut Vec<super::foreign::Reference>,
     ) -> Result<Option<Expr>> {
         let mut default = None;
         loop {
             let named = self.constraint_name()?;
+            if self.at_keyword(0, "references") {
+                references.push(self.reference(vec![name.to_owned()])?);
+                continue;
+            }
             let kind = if let Some(kind) = self.key_kind()? {
                 kind
             } else if self.keyword("not") {
@@ -118,6 +128,17 @@ impl Constraint {
             kind: self.kind,
             columns: self.columns.iter().map(|&i| names[i].clone()).collect(),
         }
+    }
+
+    pub(super) fn matches_reference(&self, columns: Option<&[usize]>) -> bool {
+        match columns {
+            None => self.primary(),
+            Some(slots) => self.kind != Kind::NotNull && self.columns == slots,
+        }
+    }
+
+    pub(super) fn columns(&self) -> &[usize] {
+        &self.columns
     }
 
     pub(super) fn includes(&self, slot: usize) -> bool {

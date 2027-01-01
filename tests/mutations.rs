@@ -8,10 +8,14 @@ fn drop_table_cascade_respects_existence_and_rollback() {
     for sql in [
         "drop table t cascade cascade",
         "drop table t \"cascade\"",
-        "create table child(i int references t(i))",
+        "create table child(i int references t(missing))",
     ] {
         assert!(db.execute_one(sql).is_err(), "{sql}");
     }
+    db.execute_one("create table child(i int references t(i))")
+        .unwrap();
+    assert!(db.execute_one("drop table t cascade").is_err());
+    db.execute_one("drop table child").unwrap();
     db.execute("begin; drop table if exists T CaScAdE").unwrap();
     assert!(db.execute_one("select * from t").is_err());
     db.execute_one("rollback").unwrap();

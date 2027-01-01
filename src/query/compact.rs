@@ -84,6 +84,7 @@ impl Catalog {
             || rows.len() > MAX_PRODUCT_ROWS
             || dest.batch.is_some()
             || !dest.constraints.is_empty()
+            || !dest.foreign_keys.is_empty()
             || !dest.dense()
             || !dest.table.types.contains(&Type::Text)
             || Arc::strong_count(dest) != 1

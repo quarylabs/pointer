@@ -214,7 +214,7 @@ uses defaults for omitted columns, otherwise NULL. UPDATE and DELETE accept
 optional WHERE filters. Assignments read the original row, and failed casts
 do not leave partial changes. DROP TABLE [IF EXISTS] name [CASCADE] removes
 the table and its constraints. CASCADE has the same effect as plain DROP
-for these tables; foreign keys and other cross-table dependencies are unsupported.
+and cannot drop a table referenced by another table’s foreign key.
 UPDATE ... FROM uses the same sources and joins as SELECT. Alias the source
 for a self join. SET and WHERE see the original target and source rows.
 The target/source product is limited to one million pairs. For duplicate
@@ -242,6 +242,17 @@ data. Key columns can be renamed but not dropped or retyped. Constraint names
 are accepted but not stored. Writes check the final rows using temporary hash
 sets, not persistent indexes; repeated single-row inserts can be quadratic.
 Concurrent writes that would create duplicate keys fail at commit.
+
+CREATE TABLE also accepts inline REFERENCES and table-level FOREIGN KEY.
+Omitting the target columns selects the primary key; explicit columns must
+match a primary or unique key in order and type. Any NULL component skips
+the reference check. Self-references require a parent from before the
+statement. Referenced tables cannot be dropped or renamed, and participating
+columns cannot be renamed. Cascading actions and ALTER ADD FOREIGN KEY are unsupported.
+Writes scan the affected keys before publishing. Commit checks the combined
+tables again, rejecting concurrent changes that would orphan rows even when
+the pinned DuckDB version permits them.
+
 INSERT ... ON CONFLICT DO NOTHING skips rows conflicting with stored keys or
 earlier accepted rows in input order. It requires a PRIMARY KEY or UNIQUE
 constraint. Cast and NOT NULL failures still reject the whole statement.
