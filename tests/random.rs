@@ -107,6 +107,8 @@ fn qualify_cannot_re_evaluate_a_volatile_alias() {
         "random()",
         "abs(random())",
         "if(true, random(), 0)",
+        "json_extract(random()::varchar, '$')::double",
+        "json_extract('[1]', random()::int)::double",
         "setseed(0)",
     ] {
         let sql = format!("select {expr} r, row_number() over() from range(10) qualify r<0.5");

@@ -1,4 +1,5 @@
 mod conditional;
+mod json;
 use conditional::Case;
 mod like;
 mod numeric;
@@ -167,6 +168,17 @@ impl Parser {
             } else {
                 Expr::Neg(Box::new(self.expr(7, depth + 1)?))
             }
+        } else if let Some(fun) = json::Function::parse(self) {
+            fun.arguments(self, depth + 1)?
+        } else if matches!(
+            self.tokens.as_slice().get(1),
+            Some(Token::SingleQuotedString(_))
+        ) && self.keyword("json")
+        {
+            let Some(Token::SingleQuotedString(s)) = self.tokens.next() else {
+                unreachable!()
+            };
+            Expr::Cast(Box::new(Expr::Literal(Value::Text(s))), Type::Json)
         } else if self.keyword("case") {
             self.case_expr(depth + 1)?
         } else if matches!(self.tokens.as_slice().get(1), Some(Token::LParen))
@@ -276,6 +288,13 @@ impl Parser {
         loop {
             if self.eat(Token::DoubleColon) {
                 left = Expr::Cast(Box::new(left), self.ty()?);
+            } else if min <= 4 && matches!(self.peek(), Token::Arrow | Token::LongArrow) {
+                let fun = if self.tokens.next() == Some(Token::Arrow) {
+                    json::Function::Extract
+                } else {
+                    json::Function::String
+                };
+                left = fun.expression(left, Some(Box::new(self.expr(5, depth + 1)?)))?;
             } else if min == 0 && self.keyword("or") {
                 left = Expr::Or(Box::new(left), Box::new(self.expr(1, depth + 1)?));
             } else if min <= 1 && self.keyword("and") {
@@ -452,6 +471,7 @@ enum Expr {
     In(Box<membership::Predicate>),
     Scalar(membership::Scalar),
     Between(Box<[Expr; 3]>),
+    Json(json::Function, Box<Expr>, Option<Box<Expr>>),
     Not(Box<Expr>),
     And(Box<Expr>, Box<Expr>),
     Or(Box<Expr>, Box<Expr>),
@@ -543,6 +563,9 @@ impl Expr {
             Self::Regex(call) => call.args.iter().all(|arg| arg.all_nodes(check)),
             Self::Variable(_) | Self::Parameter(_) | Self::Literal(_) | Self::Setting(..) => true,
             Self::Column(..) | Self::Slot(_) | Self::Random(_) | Self::Scalar(_) => true,
+            Self::Json(_, input, path) => {
+                input.all_nodes(check) && path.as_ref().is_none_or(|p| p.all_nodes(check))
+            }
             Self::SetSeed(_, seed) => seed.all_nodes(check),
             Self::Floor(x)
             | Self::Not(x)
@@ -595,6 +618,13 @@ impl Expr {
             *self = Self::Binary(l, op, r);
         }
         match self {
+            Self::Json(fun, input, path) => {
+                input.bind_scope(names, aliases, offset, input_width, columns)?;
+                if let Some(path) = path {
+                    path.bind_scope(names, aliases, offset, input_width, columns)?;
+                    fun.check_path(path.ty(columns))?;
+                }
+            }
             Self::SetSeed(_, seed) => {
                 seed.bind_scope(names, aliases, offset, input_width, columns)?;
                 let ty = seed.ty(columns);
@@ -849,6 +879,7 @@ impl Expr {
             Self::Slot(i) => columns[*i],
             Self::Variable(slot) | Self::Parameter(slot) => slot.get().expect("parameter bound").0,
             Self::Literal(v) => v.ty(),
+            Self::Json(fun, ..) => fun.ty(),
             Self::Setting(threads::Setting::Threads, _) => Type::Int,
             Self::Setting(threads::Setting::PreserveInsertionOrder, _) => Type::Bool,
             Self::Random(_) => Type::Double,
@@ -1101,6 +1132,10 @@ impl Expr {
                 let le = value.binary(&Token::LtEq, &upper.eval(row)?)?;
                 and(ge, le)
             }
+            Self::Json(fun, x, path) => fun.eval(
+                x.eval(row)?,
+                path.as_ref().map(|p| p.eval(row)).transpose()?,
+            ),
             Self::Not(x) => match x.eval(row)? {
                 Value::Null => Ok(Value::Null),
                 Value::Bool(b) => Ok(Value::Bool(!b)),

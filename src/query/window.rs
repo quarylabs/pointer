@@ -327,13 +327,7 @@ impl Window {
                 }
                 WindowKey::Computed(values)
             };
-            let mut sample = None;
-            for i in 0..rows.len() {
-                let value = values.at(rows, i);
-                if *value != Value::Null {
-                    value.compare(sample.get_or_insert(value))?;
-                }
-            }
+            super::validate_sort_values((0..rows.len()).map(|i| values.at(rows, i)))?;
             keys.push((key, values, ty));
         }
 

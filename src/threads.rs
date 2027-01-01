@@ -29,6 +29,10 @@ pub(super) fn boolean(value: Expr) -> Result<bool> {
     };
     match value {
         Value::Bool(b) => Ok(b),
+        Value::Json(_) => match value.cast(super::Type::Bool)? {
+            Value::Bool(b) => Ok(b),
+            _ => Err("preserve_insertion_order requires a boolean".into()),
+        },
         Value::TinyInt(n) => Ok(n != 0),
         Value::SmallInt(n) => Ok(n != 0),
         Value::Int(n) => Ok(n != 0),
