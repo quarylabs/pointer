@@ -282,10 +282,10 @@ impl Session {
             }
             Action::NullOrder(order) => self.default_null_order = order,
             Action::Statement(stmt) => {
-                return self
-                    .with_catalog(matches!(stmt, Statement::Read(_)), |catalog, pending| {
-                        catalog.run(stmt, pending)
-                    });
+                return self.with_catalog(
+                    matches!(stmt, Statement::Read(_) | Statement::Explain(_)),
+                    |catalog, pending| catalog.run(stmt, pending),
+                );
             }
             Action::Reset(name) => {
                 self.variables.remove(&name);

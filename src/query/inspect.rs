@@ -1,6 +1,82 @@
-use super::{Catalog, Expr, Item, Output, Parser, Query, Result, Table, Term, Token, Type, Value};
+use super::{
+    Catalog, Expr, Item, Output, Parser, Query, RangeKind, RangeScan, Relation, Result, Table,
+    Term, Token, Type, Value,
+};
+
+impl RangeScan {
+    fn render(&self) -> String {
+        let title = match self.kind {
+            RangeKind::Range => "Range",
+            RangeKind::GenerateSeries => "Generate Series",
+        };
+        let function = format!("Function: {}", self.kind.name().to_ascii_uppercase());
+        // The pin stores estimates as idx_t, with its maximum meaning unknown.
+        let count = u64::try_from(self.cardinality()).unwrap_or(0);
+        // The floating-point estimate is capped by the scan's exact upper bound.
+        let count = count.min(count as f64 as u64);
+        let mut lines = vec![function];
+        if count != u64::MAX {
+            let unit = if count == 1 { "row" } else { "rows" };
+            let mut digits = count.to_string();
+            for i in (1..=digits.len()).rev().step_by(3).skip(1) {
+                digits.insert(i, ',');
+            }
+            lines.push(format!("~{digits} {unit}"));
+        }
+        let width = lines.iter().map(String::len).max().unwrap();
+        let mut plan = format!("╭─ {title} {}╮\n", "─".repeat(width - title.len() - 1));
+        for line in lines {
+            plan.push_str(&format!("│ {line:width$} │\n"));
+        }
+        format!("{plan}╰{}╯\n", "─".repeat(width + 2))
+    }
+}
 
 impl Query {
+    pub(super) fn explain(self) -> Result<Output> {
+        let unsupported = "EXPLAIN supports only a single integer range scan";
+        let [
+            Term::Select {
+                distinct: false,
+                items,
+                sources,
+                filter: None,
+                group: None,
+                qualify: None,
+            },
+        ]: [Term; 1] = self.terms.try_into().map_err(|_| unsupported)?
+        else {
+            return Err(unsupported.into());
+        };
+        let [source]: [super::FromItem; 1] = sources.try_into().map_err(|_| unsupported)?;
+        if !self.ctes.is_empty()
+            || !self.inputs.is_empty()
+            || !self.order.is_empty()
+            || self.limit.is_some()
+            || self.offset.is_some()
+            || !source.joins.is_empty()
+            || source.first.columns.len() > 1
+        {
+            return Err(unsupported.into());
+        }
+        match items.as_slice() {
+            [Item::Star] => (),
+            [Item::QualifiedStar(name)] if source.first.qualifier() == Some(name) => (),
+            _ => return Err(unsupported.into()),
+        }
+        let Relation::Range(kind, args, _) = source.first.relation else {
+            return Err(unsupported.into());
+        };
+        let scan = RangeScan::bind(kind, args)?;
+        Ok(Output {
+            names: vec!["explain_key".into(), "explain_value".into()],
+            rows: vec![vec![
+                Value::Text("physical_plan".into()),
+                Value::Text(scan.render()),
+            ]],
+        })
+    }
+
     // CTAS binds folded aliases but stores their declared spelling.
     pub(super) fn declared_aliases(
         &self,
