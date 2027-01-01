@@ -27,15 +27,16 @@ abs, comparisons, IS [NOT] NULL/UNKNOWN/TRUE/FALSE, IS [NOT] DISTINCT FROM, simp
 comma products, VALUES, derived queries and UNION ALL. ORDER BY accepts
 output names (including names from other UNION ALL branches) and one-based
 positions, or ALL for every output column in order, with ASC/DESC and
-NULLS FIRST/LAST (default last). A grouped SELECT can also sort by the bare
-grouping column without returning it. Output names take precedence.
-Use `SET default_null_order='nulls_first'`
-or `RESET default_null_order` to change the session default. The alias
-`null_order`, SET SESSION, PRAGMA assignments and direction-dependent modes
-(`sqlite`/`mysql` and `postgres`) are supported. Explicit NULLS clauses
-override the setting per key. This also applies to window ORDER BY.
-Pointer has only a session default, so unlike DuckDB, unqualified assignments
-and resets affect the same setting as SET SESSION and RESET SESSION.
+NULLS FIRST/LAST (default ASC NULLS LAST). A grouped SELECT can also sort by
+the bare grouping column without returning it. Output names take precedence.
+Use `SET default_order='desc'`
+or `SET default_null_order='first'` to change database-wide defaults.
+Unqualified SET, RESET and PRAGMA assignments have global scope. SET SESSION
+overrides each setting independently; RESET SESSION reveals the current
+global value. Both support `current_setting`. The alias `null_order` and
+direction-dependent modes (`sqlite`/`mysql` and `postgres`) are supported.
+Explicit directions and NULLS clauses override defaults per key, including
+window and aggregate ORDER BY.
 Quote "all" to sort by a column of that name.
 Single, ungrouped SELECTs without aggregates or windows also accept scalar
 sort expressions such as `ORDER BY CAST(a AS INTEGER)`. Inside expressions,

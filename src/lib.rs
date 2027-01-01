@@ -37,7 +37,7 @@ pub struct Session {
     global_integer_division: Arc<Mutex<variables::DivisionMode>>,
     integer_division: Option<variables::DivisionMode>,
     random: random::Connection,
-    default_null_order: query::NullOrder,
+    order_defaults: query::OrderDefaults,
     temporary_owner: bool,
     variables: HashMap<String, (Type, Value)>,
     prepared: HashMap<String, prepared::Template>,
@@ -65,6 +65,7 @@ impl Session {
 
 #[derive(Clone, Default)]
 struct Catalog {
+    order_defaults: query::OrderDefaults,
     csv: Option<Arc<CsvReader>>,
     checkpoint: Option<Arc<Mutex<std::fs::File>>>,
     schema_only: bool,
@@ -80,7 +81,7 @@ struct Parser {
     query_depth: u8,
     expanded_tokens: usize,
     outer_depth: u8,
-    current_null_order: Option<Arc<OnceLock<query::NullOrder>>>,
+    current_order: Option<query::OrderSlot>,
     lookups: variables::Lookups,
     prepared_division: Option<bool>,
     qualify_windows: Option<Vec<query::Window>>,
@@ -210,11 +211,20 @@ impl Parser {
             self.expect(Token::RParen)?;
             Expr::Extremum(kind, args, Type::Null)
         } else if self.function("current_setting") {
+            if let Some(params) = &mut self.parameters {
+                params.rebind_on_execute = true;
+            }
             let Some(Token::SingleQuotedString(name)) = self.tokens.next() else {
                 return Err("expected setting name".into());
             };
             self.expect(Token::RParen)?;
-            if name.eq_ignore_ascii_case("integer_division") {
+            let name = name.to_ascii_lowercase();
+            if matches!(
+                name.as_str(),
+                "default_order" | "default_null_order" | "null_order"
+            ) {
+                Expr::OrderSetting(name, self.current_order.get_or_insert_default().clone())
+            } else if name == "integer_division" {
                 Expr::Variable(self.lookups.division_slot())
             } else {
                 let setting = threads::Setting::parse(&name)?;
@@ -432,6 +442,7 @@ enum Expr {
     Like(like::Like, Vec<Expr>),
     Parameter(prepared::Slot),
     Variable(prepared::Slot),
+    OrderSetting(String, query::OrderSlot),
     Setting(threads::Setting, Settings),
     Column(Option<String>, String),
     Slot(usize),
@@ -541,7 +552,11 @@ impl Expr {
             }
             Self::Concat(args) | Self::Like(_, args) => args.iter().all(|arg| arg.all_nodes(check)),
             Self::Regex(call) => call.args.iter().all(|arg| arg.all_nodes(check)),
-            Self::Variable(_) | Self::Parameter(_) | Self::Literal(_) | Self::Setting(..) => true,
+            Self::Variable(_)
+            | Self::Parameter(_)
+            | Self::Literal(_)
+            | Self::Setting(..)
+            | Self::OrderSetting(..) => true,
             Self::Column(..) | Self::Slot(_) | Self::Random(_) | Self::Scalar(_) => true,
             Self::SetSeed(_, seed) => seed.all_nodes(check),
             Self::Floor(x)
@@ -861,7 +876,7 @@ impl Expr {
                     .0
             }
             Self::In(_) | Self::Like(..) => Type::Bool,
-            Self::Concat(_) => Type::Text,
+            Self::Concat(_) | Self::OrderSetting(..) => Type::Text,
             Self::Between(_)
             | Self::Not(_)
             | Self::IsNull(..)
@@ -1059,6 +1074,9 @@ impl Expr {
                 Ok(slot.get().expect("parameter bound").1.clone())
             }
             Self::Literal(v) => Ok(v.clone()),
+            Self::OrderSetting(name, slot) => Ok(Value::Text(
+                slot.get().expect("statement settings").value(name).into(),
+            )),
             Self::Setting(setting, snapshot) => {
                 let snapshot = snapshot.get().expect("statement initialized");
                 Ok(match setting {

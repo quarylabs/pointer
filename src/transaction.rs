@@ -13,7 +13,7 @@ pub(super) enum Command {
     Sql(
         Box<Action>,
         Option<super::Settings>,
-        Option<Arc<std::sync::OnceLock<super::query::NullOrder>>>,
+        Option<super::query::OrderSlot>,
         Lookups,
     ),
 }
@@ -54,7 +54,7 @@ impl Parser {
         Ok(Command::Sql(
             Box::new(self.action()?),
             self.settings.take(),
-            self.current_null_order.take(),
+            self.current_order.take(),
             std::mem::take(&mut self.lookups),
         ))
     }
@@ -103,6 +103,11 @@ impl Transaction {
 }
 
 impl Session {
+    pub(super) fn order_defaults(&self) -> super::query::OrderDefaults {
+        let global = self.committed.lock().unwrap().order_defaults;
+        self.order_defaults.overlay(global)
+    }
+
     pub(super) fn init_settings(&self, settings: &super::Settings) {
         settings.get_or_init(|| {
             self.committed
@@ -124,7 +129,7 @@ impl Session {
             session_order: None,
             variables: Default::default(),
             prepared: Default::default(),
-            default_null_order: Default::default(),
+            order_defaults: Default::default(),
             random: Default::default(),
         }
     }
@@ -198,13 +203,13 @@ impl Session {
                     tx.publish(&mut self.committed.lock().unwrap())?;
                 }
             }
-            Command::Sql(action, settings, current_null_order, lookups) => {
+            Command::Sql(action, settings, current_order, lookups) => {
                 if self.transaction.as_ref().is_some_and(|tx| tx.aborted) {
                     return Err("transaction is aborted".into());
                 }
                 // Batches parse up front, but settings are stable only within a statement.
-                if let Some(value) = current_null_order {
-                    value.get_or_init(|| self.default_null_order);
+                if let Some(value) = current_order {
+                    value.get_or_init(|| self.order_defaults());
                 }
                 if let Some(value) = settings {
                     self.init_settings(&value);

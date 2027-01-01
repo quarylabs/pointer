@@ -9,6 +9,7 @@ pub(super) type Slot = Arc<OnceLock<(Type, Value)>>;
 
 #[derive(Default)]
 pub(super) struct Parameters {
+    pub(super) rebind_on_execute: bool,
     pub(super) highest_position: usize,
     positional: bool,
     slots: HashMap<String, Slot>,
@@ -20,6 +21,7 @@ pub(super) enum Action {
         String,
         Vec<(Option<String>, Expr)>,
         Option<super::Settings>,
+        Option<super::query::OrderSlot>,
         Lookups,
     ),
     Deallocate(String),
@@ -27,6 +29,7 @@ pub(super) enum Action {
 
 pub(super) struct Template {
     tokens: Vec<Token>,
+    order: Option<super::query::OrderSlot>,
     integer_division: Option<bool>,
 }
 
@@ -48,6 +51,7 @@ impl Template {
             random,
             tokens: self.tokens.clone().into_iter(),
             prepared_division: self.integer_division,
+            current_order: self.order.clone(),
             settings,
             parameters: Some(Parameters::default()),
             ..Default::default()
@@ -113,14 +117,20 @@ impl Parser {
                 .iter()
                 .take_while(|t| **t != Token::SemiColon)
                 .count();
-            let template = Template {
+            let mut template = Template {
                 tokens: self.tokens.by_ref().take(len).collect(),
+                order: None,
                 integer_division: None,
             };
-            if let (Command::BindError(message), _) =
-                template.instantiate(None, self.random.clone())?
-            {
+            let (command, params) = template.instantiate(None, self.random.clone())?;
+            // Only freeze defaults for queries without dynamic bindings.
+            if let Command::BindError(message) = command {
                 self.bind_error = Some(message);
+            } else if params.slots.is_empty()
+                && !params.rebind_on_execute
+                && let Command::Sql(_, _, order, _) = command
+            {
+                template.order = order;
             }
             return Ok(Some(Action::Prepare(name, template)));
         }
@@ -153,6 +163,7 @@ impl Parser {
             name,
             args,
             self.settings.take(),
+            self.current_order.take(),
             std::mem::take(&mut self.lookups),
         )))
     }
@@ -170,12 +181,15 @@ impl Session {
                 if template.tokens.contains(&Token::Div) {
                     template.instantiate(None, self.random.clone())?;
                 }
+                if let Some(slot) = &template.order {
+                    slot.get_or_init(|| self.order_defaults());
+                }
                 self.prepared.insert(name, template);
             }
             Action::Deallocate(name) => {
                 self.prepared.remove(&name);
             }
-            Action::Execute(name, args, settings, lookups) => {
+            Action::Execute(name, args, settings, order, lookups) => {
                 let template = self
                     .prepared
                     .get(&name)
@@ -187,6 +201,9 @@ impl Session {
                 }
                 if let Some(value) = settings {
                     self.init_settings(&value);
+                }
+                if let Some(slot) = order {
+                    slot.get_or_init(|| self.order_defaults());
                 }
                 self.resolve_variables(lookups)?;
                 for (index, (key, mut expr)) in args.into_iter().enumerate() {

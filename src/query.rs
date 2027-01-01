@@ -288,14 +288,43 @@ impl RowCount {
 #[derive(Clone)]
 struct SortKey<C = SortColumn> {
     column: C,
-    descending: bool,
-    null_order: NullPlacement,
+    descending: Option<bool>,
+    nulls_first: Option<bool>,
+    defaults: OrderSlot,
 }
 
-#[derive(Clone)]
-enum NullPlacement {
-    Explicit(bool),
-    Session(Arc<std::sync::OnceLock<NullOrder>>),
+#[derive(Clone, Copy, Default)]
+pub(super) struct OrderDefaults {
+    pub(super) descending: Option<bool>,
+    pub(super) null_order: Option<NullOrder>,
+}
+
+pub(super) type OrderSlot = Arc<std::sync::OnceLock<OrderDefaults>>;
+
+impl OrderDefaults {
+    pub(super) fn value(self, name: &str) -> &'static str {
+        if name == "default_order" {
+            match self.descending {
+                None => "ASCENDING",
+                Some(false) => "ASC",
+                Some(true) => "DESC",
+            }
+        } else {
+            match self.null_order.unwrap_or_default() {
+                NullOrder::First => "NULLS_FIRST",
+                NullOrder::Last => "NULLS_LAST",
+                NullOrder::FirstOnAsc => "NULLS_FIRST_ON_ASC_LAST_ON_DESC",
+                NullOrder::FirstOnDesc => "NULLS_LAST_ON_ASC_FIRST_ON_DESC",
+            }
+        }
+    }
+
+    pub(super) fn overlay(self, global: Self) -> Self {
+        Self {
+            descending: self.descending.or(global.descending),
+            null_order: self.null_order.or(global.null_order),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -388,15 +417,13 @@ impl SortKey {
 }
 impl<C> SortKey<C> {
     fn compare_as(&self, a: &Value, b: &Value, ty: Type) -> std::cmp::Ordering {
+        let defaults = self.defaults.get().expect("statement settings");
+        let descending = self.descending.or(defaults.descending).unwrap_or(false);
         let (a_null, b_null) = (a == &Value::Null, b == &Value::Null);
         if a_null || b_null {
-            let first = match &self.null_order {
-                NullPlacement::Explicit(first) => *first,
-                NullPlacement::Session(order) => order
-                    .get()
-                    .expect("statement settings")
-                    .first(self.descending),
-            };
+            let first = self
+                .nulls_first
+                .unwrap_or_else(|| defaults.null_order.unwrap_or_default().first(descending));
             return if first {
                 b_null.cmp(&a_null)
             } else {
@@ -411,11 +438,7 @@ impl<C> SortKey<C> {
         } else {
             a.compare(b).expect("validated sort column")
         };
-        if self.descending {
-            order.reverse()
-        } else {
-            order
-        }
+        if descending { order.reverse() } else { order }
     }
 }
 #[derive(Clone)]
@@ -1639,19 +1662,26 @@ impl Parser {
         })
     }
     fn sort_key<C>(&mut self, column: C) -> Result<SortKey<C>> {
-        let descending = !self.keyword("asc") && self.keyword("desc");
-        let null_order = if !self.keyword("nulls") {
-            NullPlacement::Session(self.current_null_order.get_or_insert_default().clone())
+        let descending = if self.keyword("asc") {
+            Some(false)
+        } else if self.keyword("desc") {
+            Some(true)
+        } else {
+            None
+        };
+        let nulls_first = if !self.keyword("nulls") {
+            None
         } else if self.keyword("first") {
-            NullPlacement::Explicit(true)
+            Some(true)
         } else {
             self.require("last")?;
-            NullPlacement::Explicit(false)
+            Some(false)
         };
         Ok(SortKey {
             column,
             descending,
-            null_order,
+            nulls_first,
+            defaults: self.current_order.get_or_insert_default().clone(),
         })
     }
     fn row_unit(&mut self) -> bool {
@@ -1831,6 +1861,9 @@ impl Parser {
                 ..Query::default()
             })
         } else {
+            if let Some(params) = &mut self.parameters {
+                params.rebind_on_execute = true;
+            }
             Relation::Table(self.ident()?)
         };
         let alias = self.table_alias()?;

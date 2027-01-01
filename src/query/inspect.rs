@@ -241,6 +241,7 @@ impl Expr {
                 x.default_sql()?,
                 if *not { "NOT " } else { "" }
             ),
+            Self::OrderSetting(name, _) => format!("current_setting('{name}')"),
             Self::Setting(crate::threads::Setting::Threads, _) => {
                 "current_setting('threads')".into()
             }

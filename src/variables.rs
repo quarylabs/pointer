@@ -8,11 +8,40 @@ use std::sync::{Arc, OnceLock};
 pub(super) enum Action {
     Statement(Statement),
     PreserveInsertionOrder(bool, Option<Expr>),
-    NullOrder(NullOrder),
     IntegerDivision(Scope, Option<Expr>),
+    Order {
+        session: bool,
+        direction: bool,
+        value: Option<Expr>,
+    },
     Reset(String),
     Set(String, Expr),
     SetQuery(String, Query),
+}
+
+enum OrderSetting {
+    Direction(Option<bool>),
+    Nulls(Option<NullOrder>),
+}
+
+fn parse_direction(value: &str) -> Result<bool> {
+    let value = value.to_ascii_lowercase();
+    match value.as_str() {
+        "asc" | "ascending" => Ok(false),
+        "desc" | "descending" => Ok(true),
+        _ => Err(format!(
+            "Unrecognized parameter for option DEFAULT_ORDER \"{value}\". Expected ASC or DESC."
+        )),
+    }
+}
+
+impl OrderSetting {
+    fn apply(self, defaults: &mut super::query::OrderDefaults) {
+        match self {
+            Self::Direction(value) => defaults.descending = value,
+            Self::Nulls(value) => defaults.null_order = value,
+        }
+    }
 }
 
 // A batch parses up front. Resolve names in expression order at statement
@@ -83,6 +112,9 @@ struct Lookup {
 
 impl Parser {
     pub(super) fn lookup(&mut self, name: Expr, required: bool) -> Expr {
+        if let Some(params) = &mut self.parameters {
+            params.rebind_on_execute = true;
+        }
         let value = Arc::new(OnceLock::new());
         self.lookups.variables.push(Lookup {
             name,
@@ -141,9 +173,7 @@ impl Parser {
         let session = !pragma && !global && self.keyword("session");
         let name = self.ident()?;
         let null_order = matches!(name.as_str(), "default_null_order" | "null_order");
-        if null_order && global {
-            return Err("global null order is not supported".into());
-        }
+        let direction = name == "default_order";
         if !reset && (pragma || !self.keyword("to")) {
             self.expect(Token::Eq)?;
         }
@@ -163,17 +193,24 @@ impl Parser {
             };
             return Ok(Action::IntegerDivision(scope, value));
         }
-        if null_order {
-            let order = if default {
-                NullOrder::default()
+        if null_order || direction {
+            let value = if default {
+                None
             } else {
-                match self.tokens.next() {
-                    Some(Token::SingleQuotedString(s)) => NullOrder::parse(&s)?,
-                    Some(Token::Word(w)) => NullOrder::parse(&w.value)?,
-                    _ => return Err("expected null order".into()),
+                if direction && (self.keyword_at(0, "asc") || self.keyword_at(0, "desc")) {
+                    return Err("expected quoted ASC or DESC".into());
                 }
+                Some(if let Some(text) = self.setting_text() {
+                    Expr::Literal(Value::Text(text))
+                } else {
+                    self.expr(0, 0)?
+                })
             };
-            return Ok(Action::NullOrder(order));
+            return Ok(Action::Order {
+                session,
+                direction,
+                value,
+            });
         }
         let setting = Setting::parse(&name)?;
         let value = if default {
@@ -280,7 +317,28 @@ impl Session {
                     }
                 }
             }
-            Action::NullOrder(order) => self.default_null_order = order,
+            Action::Order {
+                session,
+                direction,
+                value,
+            } => {
+                let value = value.map(|mut expr| expr.eval_constant()).transpose()?;
+                let text = match &value {
+                    None => None,
+                    Some(Value::Text(s)) => Some(s.as_str()),
+                    _ => return Err("expected VARCHAR order setting".into()),
+                };
+                let setting = if direction {
+                    OrderSetting::Direction(text.map(parse_direction).transpose()?)
+                } else {
+                    OrderSetting::Nulls(text.map(NullOrder::parse).transpose()?)
+                };
+                if session {
+                    setting.apply(&mut self.order_defaults);
+                } else {
+                    setting.apply(&mut self.committed.lock().unwrap().order_defaults);
+                }
+            }
             Action::Statement(stmt) => {
                 return self
                     .with_catalog(matches!(stmt, Statement::Read(_)), |catalog, pending| {

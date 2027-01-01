@@ -385,7 +385,7 @@ impl Snapshot {
             integer_division: None,
             variables: Default::default(),
             prepared: Default::default(),
-            default_null_order: Default::default(),
+            order_defaults: Default::default(),
             random: Default::default(),
             committed: Arc::new(Mutex::new(catalog)),
             transaction: None,

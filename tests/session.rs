@@ -155,7 +155,7 @@ fn scalar_sort_keys_bind_inputs_before_aliases_and_keep_visible_ordinals() {
 }
 
 #[test]
-fn null_order_is_session_local_and_resolved_when_each_statement_runs() {
+fn null_order_is_resolved_when_each_statement_runs() {
     let mut db = Session::default();
     let query = "values (1),(null) order by all desc limit 1";
     let batch = db
@@ -171,15 +171,116 @@ fn null_order_is_session_local_and_resolved_when_each_statement_runs() {
         "set default_null_order='unknown'",
         "set default_null_order=last extra",
         "set null_order=last; select 1",
-        "set global null_order=last",
+        "set local null_order=last",
         "reset unknown",
     ] {
         assert!(db.execute_one(invalid).is_err(), "{invalid}");
     }
     assert_eq!(db.execute_one(query).unwrap().rows, [vec![Null]]);
+    assert_eq!(db.connect().execute_one(query).unwrap().rows, [vec![Null]]);
+}
+
+#[test]
+fn direction_and_nulls_have_independent_session_overrides() {
+    let mut db = Session::default();
+    let mut other = db.connect();
+    let query = "values (1),(null),(2) order by all";
+    let sorted = |db: &mut Session| db.execute_one(query).unwrap().rows;
+    db.execute("set default_order='Descending'; set global null_order=postgres")
+        .unwrap();
+    assert_eq!(sorted(&mut other), [[Null], [Int(2)], [Int(1)]]);
+    other
+        .execute("set session default_order to 'asc'; set session default_null_order=first")
+        .unwrap();
+    assert_eq!(sorted(&mut other), [[Null], [Int(1)], [Int(2)]]);
+    assert_eq!(sorted(&mut other.connect()), [[Null], [Int(2)], [Int(1)]]);
+    other
+        .execute("reset null_order; reset session default_order")
+        .unwrap();
+    assert_eq!(sorted(&mut other), [[Null], [Int(2)], [Int(1)]]);
+    assert_eq!(sorted(&mut db), [[Int(2)], [Int(1)], [Null]]);
+    other.execute("set session null_order=default").unwrap();
+    assert_eq!(sorted(&mut other), sorted(&mut db));
+    db.execute("reset global default_order").unwrap();
+    assert_eq!(sorted(&mut other), [[Int(1)], [Int(2)], [Null]]);
+}
+
+#[test]
+fn implicit_direction_applies_per_key_to_windows_reductions_and_top_n() {
+    let mut db = Session::default();
+    let batch = db
+        .execute(
+            "create table t(i int); insert into t values (1),(null),(2);
+         pragma default_order='dEsC'; set null_order=postgres;
+         select i, rank() over(order by i) as r from t order by r asc;
+         select i from t order by i nulls last limit 1;
+         select first(i order by i), last(i order by i), first(i order by i asc) from t;
+         values (1,1),(1,2),(null,3),(2,4) order by 1 asc,2;
+         set default_order=default; select i from t order by i limit 1",
+        )
+        .unwrap();
+    assert_eq!(
+        batch[4].rows,
+        [[Null, Int(1)], [Int(2), Int(2)], [Int(1), Int(3)]]
+    );
+    assert_eq!(batch[5].rows, [[Int(2)]]);
+    assert_eq!(batch[6].rows, [[Null, Int(1), Int(1)]]);
+    assert_eq!(
+        batch[7].rows,
+        [
+            [Int(1), Int(2)],
+            [Int(1), Int(1)],
+            [Int(2), Int(4)],
+            [Null, Int(3)]
+        ]
+    );
+    assert_eq!(batch[9].rows, [[Int(1)]]);
+}
+
+#[test]
+fn invalid_direction_does_not_change_either_scope() {
+    let mut db = Session::default();
+    db.execute("set default_order='asc'; set session default_order='desc'")
+        .unwrap();
+    for sql in [
+        "set default_order=desc",
+        "set default_order='unknown'",
+        "pragma default_order=3",
+        "set session default_order='default'",
+        "reset default_order extra",
+    ] {
+        assert!(db.execute_one(sql).is_err(), "{sql}");
+    }
+    let query = "select current_setting('DEFAULT_ORDER'), current_setting('null_order')";
+    assert_eq!(
+        db.execute_one(query).unwrap().rows,
+        [[Text("DESC".into()), Text("NULLS_LAST".into())]]
+    );
     assert_eq!(
         db.connect().execute_one(query).unwrap().rows,
-        [vec![Int(1)]]
+        [[Text("ASC".into()), Text("NULLS_LAST".into())]]
+    );
+}
+
+#[test]
+fn prepared_order_is_bound_unless_the_query_rebinds() {
+    let mut db = Session::default();
+    let batch = db
+        .execute(
+            "set default_order='desc';
+         prepare fixed as values (1),(2) order by 1;
+         prepare dynamic_order as select $1, i from (values (1),(2)) t(i) order by i;
+         reset default_order; execute fixed;
+         execute dynamic_order(current_setting('default_order'))",
+        )
+        .unwrap();
+    assert_eq!(batch[4].rows, [[Int(2)], [Int(1)]]);
+    assert_eq!(
+        batch[5].rows,
+        [
+            [Text("ASCENDING".into()), Int(1)],
+            [Text("ASCENDING".into()), Int(2)]
+        ]
     );
 }
 
@@ -1256,5 +1357,42 @@ fn integer_scan_filters_keep_aliases_duplicates_nulls_and_join_scope() {
             .unwrap()
             .rows,
         [vec![Int(2)], vec![Int(4)]]
+    );
+}
+
+#[test]
+fn prepared_tables_and_variable_lookups_rebind_order() {
+    let mut db = Session::default();
+    let batch = db
+        .execute(
+            "create table t(i int); insert into t values (1),(2);
+         set variable x=7;
+         prepare p as select i from t order by i limit 1;
+         prepare v as select getvariable('x'),i from (values (1),(2)) t(i) order by i limit 1;
+         set default_order='desc'; execute p; execute v",
+        )
+        .unwrap();
+    assert_eq!(batch[6].rows, [[Int(2)]]);
+    assert_eq!(batch[7].rows, [[Int(7), Int(2)]]);
+}
+
+#[test]
+fn computed_order_settings_capture_the_previous_value() {
+    let mut db = Session::default();
+    db.execute(
+        "set default_order='desc'; set default_null_order=first;
+        set session default_order=current_setting('default_order');
+        set session null_order=current_setting('default_null_order');
+        reset global default_order; reset global null_order",
+    )
+    .unwrap();
+    let query = "values (1),(null),(2) order by 1";
+    assert_eq!(
+        db.execute_one(query).unwrap().rows,
+        [[Null], [Int(2)], [Int(1)]]
+    );
+    assert_eq!(
+        db.connect().execute_one(query).unwrap().rows,
+        [[Int(1)], [Int(2)], [Null]]
     );
 }

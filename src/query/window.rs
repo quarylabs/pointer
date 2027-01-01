@@ -253,8 +253,9 @@ impl Parser {
             loop {
                 keys.push(SortKey {
                     column: self.expr(0, 0)?,
-                    descending: false,
-                    null_order: super::NullPlacement::Explicit(false),
+                    descending: Some(false),
+                    nulls_first: Some(false),
+                    defaults: self.current_order.get_or_insert_default().clone(),
                 });
                 if !self.eat(Token::Comma) {
                     break;
