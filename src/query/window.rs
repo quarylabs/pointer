@@ -299,7 +299,8 @@ impl Window {
     pub(super) fn ty(&self) -> Type {
         match self.function {
             Function::PercentRank => Type::Double,
-            _ => Type::Int,
+            Function::RowNumber => Type::BigInt,
+            Function::Rank | Function::DenseRank => Type::Int,
         }
     }
 
@@ -310,6 +311,7 @@ impl Window {
         slot: usize,
         columns: &[super::Type],
     ) -> Result<()> {
+        let result_type = self.ty();
         // Evaluate keys once, after WHERE. Validate before infallible sorting.
         let mut keys = Vec::new();
         for key in self.keys {
@@ -374,8 +376,8 @@ impl Window {
                         continue;
                     }
                 };
-                output[index][slot] =
-                    Value::Int(number.try_into().map_err(|_| "window rank overflow")?);
+                output[index][slot] = Value::from_integer(number as i128, result_type)
+                    .ok_or("window rank overflow")?;
             }
         }
         Ok(())

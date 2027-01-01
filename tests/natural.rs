@@ -29,7 +29,7 @@ fn case_preserving_window_aliases_are_also_shared_keys() {
              natural join (values (1,2)) b(k,rn)",
         )
         .unwrap();
-    assert_eq!(out.rows, [vec![Int(1), Int(2), Int(2), Int(2)]]);
+    assert_eq!(out.rows, [vec![Int(1), BigInt(2), BigInt(2), Int(2)]]);
 }
 
 #[test]
@@ -41,7 +41,7 @@ fn order_by_resolves_the_merged_key_without_changing_its_spelling() {
         )
         .unwrap();
     assert_eq!(out.names, ["RN"]);
-    assert_eq!(out.rows, [vec![Int(2)], vec![Int(1)]]);
+    assert_eq!(out.rows, [vec![BigInt(2)], vec![BigInt(1)]]);
 }
 
 #[test]

@@ -141,7 +141,7 @@ fn from_first_scalar_keeps_qualify_windows_local() {
              qualify rn = (from range(3) u(j) select j qualify row_number() over(order by j)=2)",
         )
         .unwrap();
-    assert_eq!(result.rows, [vec![Int(1)]]);
+    assert_eq!(result.rows, [vec![BigInt(1)]]);
 }
 
 #[test]
@@ -741,7 +741,7 @@ fn qualify_first_row_number_only_needs_derived_row_presence() {
         let sql = format!(
             "select row_number() over(order by i) as r from (select {expr} as i) t qualify r=1"
         );
-        assert_eq!(db.execute_one(&sql).unwrap().rows, [[Int(1)]]);
+        assert_eq!(db.execute_one(&sql).unwrap().rows, [[BigInt(1)]]);
         for live in [
             sql.replace("r=1", "r=2"),
             sql.replace("by i", "by missing"),
@@ -792,7 +792,10 @@ fn qualify_source_alias_after_wildcard_takes_precedence_over_rank() {
             "select row_number() over(order by i) as r \
              from (select {star}, 1 as r from (values (1,2),(2,3)) v(i,j)) t(i,k) qualify r=1"
         );
-        assert_eq!(db.execute_one(&sql).unwrap().rows, [[Int(1)], [Int(2)]]);
+        assert_eq!(
+            db.execute_one(&sql).unwrap().rows,
+            [[BigInt(1)], [BigInt(2)]]
+        );
     }
 }
 
@@ -848,7 +851,7 @@ fn scalar_filter_conjunctions_skip_only_folded_projections() {
 fn first_rank_allows_literals_but_retains_membership_inputs() {
     let mut db = Session::default();
     let sql = "select 7,row_number() over(order by i) r from (select (select 'bad'::int) as i) t qualify r=1";
-    assert_eq!(db.execute_one(sql).unwrap().rows, [[Int(7), Int(1)]]);
+    assert_eq!(db.execute_one(sql).unwrap().rows, [[Int(7), BigInt(1)]]);
     assert!(db.execute_one(&sql.replace("7,", "i,")).is_err());
     assert!(
         db.execute_one(&sql.replace("(select 'bad'", "1 in (select 'bad'"))
@@ -934,7 +937,7 @@ fn single_row_scalar_with_explicit_zero_offset_can_fold() {
 fn first_rank_keeps_constant_siblings_live() {
     let mut db = Session::default();
     let sql = "select 7::bigint,row_number() over(order by i) r from (select (select 'bad'::int) i) t qualify r=1";
-    assert_eq!(db.execute_one(sql).unwrap().rows, [[BigInt(7), Int(1)]]);
+    assert_eq!(db.execute_one(sql).unwrap().rows, [[BigInt(7), BigInt(1)]]);
     for live in [
         sql.replace("7::bigint", "i::int"),
         sql.replace("7::bigint", "missing"),
@@ -978,7 +981,7 @@ fn coalesce_respects_negation_and_conditional_fallback_widths() {
 fn first_rank_preserves_membership_filters_without_evaluating_unused_keys() {
     let mut db = Session::default();
     let sql = "select row_number() over(order by i) r from (select (select 'bad'::int) i where 1 in (select 1)) t qualify r=1";
-    assert_eq!(db.execute_one(sql).unwrap().rows, [[Int(1)]]);
+    assert_eq!(db.execute_one(sql).unwrap().rows, [[BigInt(1)]]);
     assert!(
         db.execute_one(&sql.replace("in (select 1)", "in (select 2)"))
             .unwrap()
@@ -1037,12 +1040,12 @@ fn qualify_shadowed_rank_keeps_keys_only_for_matching_sources() {
 fn first_rank_scalar_siblings_still_evaluate() {
     let mut db = Session::default();
     let sql = "select (select 7),row_number() over(order by i) r from (select (select 'bad'::int) i) t qualify r=1";
-    assert_eq!(db.execute_one(sql).unwrap().rows, [[Int(7), Int(1)]]);
+    assert_eq!(db.execute_one(sql).unwrap().rows, [[Int(7), BigInt(1)]]);
     assert_eq!(
         db.execute_one(&sql.replace("(select 7)", "(select 7)+1"))
             .unwrap()
             .rows,
-        [[Int(8), Int(1)]]
+        [[Int(8), BigInt(1)]]
     );
     let err = db
         .execute_one(&sql.replace("select 7", "select 7 from range(2)"))

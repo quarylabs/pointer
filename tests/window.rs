@@ -1,6 +1,36 @@
 use pointer::Session;
 
 #[test]
+fn row_number_is_bigint_in_derived_and_stored_projections() {
+    use pointer::Value::{BigInt, Text};
+    let mut db = Session::default();
+    for count in [0, 2] {
+        db.execute_one(&format!(
+            "create table t{count} as select rn from
+             (select row_number() over () as rn from range({count})) s"
+        ))
+        .unwrap();
+        let schema = db.execute_one(&format!("describe t{count}")).unwrap();
+        assert_eq!(schema.rows[0][1], Text("BIGINT".into()));
+    }
+    assert_eq!(
+        db.execute_one("select rn from t2 order by rn")
+            .unwrap()
+            .rows,
+        [vec![BigInt(1)], vec![BigInt(2)]]
+    );
+}
+
+#[test]
+fn row_number_arithmetic_widens_in_qualify_and_outer_queries() {
+    check(
+        "select rn + 2147483647 from (select row_number() over () as rn
+         qualify row_number() over () + 2147483647 > 0) s",
+        &["2147483648"],
+    );
+}
+
+#[test]
 fn input_order_breaks_ties_without_splitting_computed_peers() {
     let out = Session::default()
         .execute_one(

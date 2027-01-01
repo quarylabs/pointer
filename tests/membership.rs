@@ -353,7 +353,7 @@ fn qualify_scopes_are_independent_across_membership() {
          qualify rn in (select j from range(3) u(j) qualify row_number() over(order by j)=2)",
         )
         .unwrap();
-    assert_eq!(out.rows, [vec![Int(1)]]);
+    assert_eq!(out.rows, [vec![BigInt(1)]]);
 }
 
 #[test]

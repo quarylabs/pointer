@@ -132,5 +132,5 @@ fn qualify_alias_follows_the_full_join_coalesced_slot() {
              qualify rn=2",
         )
         .unwrap();
-    assert_eq!(out.rows, [vec![Int(2), Int(2)]]);
+    assert_eq!(out.rows, [vec![Int(2), BigInt(2)]]);
 }

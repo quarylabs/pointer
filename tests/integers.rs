@@ -368,7 +368,7 @@ fn distinct_uses_the_inferred_double_width() {
 #[test]
 fn ranking_uses_the_inferred_double_width() {
     let mut db = Session::default();
-    assert_eq!(db.execute_one("select rank() over(order by x+9007199254740992),row_number() over(partition by x+9007199254740992) from (values (1),(0),(0e0)) t(x)").unwrap().rows, [vec![Int(1),Int(1)],vec![Int(1),Int(2)],vec![Int(1),Int(3)]]);
+    assert_eq!(db.execute_one("select rank() over(order by x+9007199254740992),row_number() over(partition by x+9007199254740992) from (values (1),(0),(0e0)) t(x)").unwrap().rows, [vec![Int(1),BigInt(1)],vec![Int(1),BigInt(2)],vec![Int(1),BigInt(3)]]);
 }
 
 #[test]
