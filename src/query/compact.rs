@@ -7,7 +7,9 @@ use super::{
 use crate::{Binding, Token};
 use std::{borrow::Cow, collections::HashMap, fmt::Write, sync::Arc};
 
-#[derive(serde::Serialize, serde::Deserialize)]
+mod checkpoint;
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Column {
     prefix: Option<String>,
     vector: usize,
@@ -15,9 +17,33 @@ struct Column {
 
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct Batch {
-    vectors: Vec<Vec<i64>>,
-    columns: Vec<Column>,
+    body: Body,
     pub(super) len: usize,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+enum Body {
+    Computed {
+        vectors: Vec<Vec<i64>>,
+        columns: Vec<Column>,
+    },
+    #[serde(skip)]
+    Sealed(checkpoint::Sealed),
+}
+
+impl Column {
+    fn render(&self, n: i64) -> Result<Value> {
+        if let Some(prefix) = &self.prefix {
+            let mut text = String::new();
+            text.try_reserve_exact(prefix.len() + 20)
+                .map_err(|_| MEMORY)?;
+            text.push_str(prefix);
+            write!(text, "{n}").unwrap();
+            Ok(Value::Text(text))
+        } else {
+            Ok(Value::BigInt(n))
+        }
+    }
 }
 
 const MEMORY: &str = "not enough memory for computed rows";
@@ -72,17 +98,24 @@ impl Catalog {
         let (Some(source), Some(dest)) = (self.tables.get(name), self.tables.get(target)) else {
             return Ok(None);
         };
-        let rows = &source.table.data.rows;
+        let sealed = match source.batch.as_deref().map(|b| &b.body) {
+            Some(Body::Computed { .. }) => return Ok(None),
+            Some(Body::Sealed(s)) => Some(s),
+            None => None,
+        };
+        let len = source.len();
         if self.schema_only
             || !q.order.is_empty()
             || q.limit.is_some()
             || q.offset.is_some()
             || !from.joins.is_empty()
             || !from.first.columns.is_empty()
-            || source.batch.is_some()
-            || rows.is_empty()
-            || rows.len() > MAX_PRODUCT_ROWS
-            || dest.batch.is_some()
+            || len == 0
+            || len > MAX_PRODUCT_ROWS
+            || dest
+                .batch
+                .as_ref()
+                .is_some_and(|b| !matches!(&b.body,Body::Sealed(s) if !s.has_computed_tail()))
             || !dest.constraints.is_empty()
             || !dest.dense()
             || !dest.table.types.contains(&Type::Text)
@@ -119,11 +152,15 @@ impl Catalog {
                 index
             } else {
                 let mut numbers = Vec::new();
-                numbers.try_reserve_exact(rows.len()).map_err(|_| MEMORY)?;
-                for row in rows {
+                numbers.try_reserve_exact(len).map_err(|_| MEMORY)?;
+                let values = (0..len).map(|i| match sealed {
+                    Some(s) => s.value(i, slot),
+                    None => Ok(source.table.data.rows[i][slot].clone()),
+                });
+                for value in values {
                     // Discard the whole batch on NULL or overflow. The normal path
                     // preserves CONCAT's NULL handling and the first SQL error.
-                    let Value::BigInt(n) = row[slot] else {
+                    let Value::BigInt(n) = value? else {
                         return Ok(None);
                     };
                     let Some(n) = n.checked_add(delta) else {
@@ -138,20 +175,31 @@ impl Catalog {
             };
             columns.push(Column { prefix, vector });
         }
-        let len = rows.len();
         let result = Output {
             names: vec!["Count".into()],
             rows: vec![vec![Value::BigInt(len as i64)]],
         };
         let batch = Arc::new(Batch {
-            columns,
-            vectors,
+            body: Body::Computed { columns, vectors },
             len,
         });
         let dest = Arc::get_mut(self.tables.get_mut(target).unwrap()).unwrap();
+        dest.expand(0)?;
         dest.install_batch(batch);
         Ok(Some(result))
     }
+}
+
+fn copy_value(value: &Value) -> Result<Value> {
+    Ok(match value {
+        Value::Text(s) => {
+            let mut text = String::new();
+            text.try_reserve_exact(s.len()).map_err(|_| MEMORY)?;
+            text.push_str(s);
+            Value::Text(text)
+        }
+        other => other.clone(),
+    })
 }
 
 impl StoredTable {
@@ -175,30 +223,22 @@ impl StoredTable {
                 .map_err(|_| MEMORY)?;
             if let Some(original) = base.get(index) {
                 for value in original {
-                    row.push(match value {
-                        Value::Text(s) => {
-                            let mut text = String::new();
-                            text.try_reserve_exact(s.len()).map_err(|_| MEMORY)?;
-                            text.push_str(s);
-                            Value::Text(text)
-                        }
-                        other => other.clone(),
-                    });
+                    row.push(copy_value(value)?);
                 }
             } else {
                 let batch = self.batch.as_ref().unwrap();
-                for column in &batch.columns {
-                    let n = batch.vectors[column.vector][index - base.len()];
-                    row.push(if let Some(prefix) = &column.prefix {
-                        let mut text = String::new();
-                        text.try_reserve_exact(prefix.len() + 20)
-                            .map_err(|_| MEMORY)?;
-                        text.push_str(prefix);
-                        write!(text, "{n}").unwrap();
-                        Value::Text(text)
-                    } else {
-                        Value::BigInt(n)
-                    });
+                let i = index - base.len();
+                match &batch.body {
+                    Body::Computed { columns, vectors } => {
+                        for column in columns {
+                            row.push(column.render(vectors[column.vector][i])?);
+                        }
+                    }
+                    Body::Sealed(sealed) => {
+                        for slot in 0..self.table.types.len() {
+                            row.push(sealed.value(i, slot)?);
+                        }
+                    }
                 }
             }
             data.rows.push(row);

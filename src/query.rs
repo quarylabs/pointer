@@ -2100,6 +2100,11 @@ impl Catalog {
         mut stmt: Statement,
         mut pending: Option<&mut Option<PendingAppend>>,
     ) -> Result<Output> {
+        if matches!(&stmt, Statement::Mutate(_, Mutation::Update { .. }, _))
+            || matches!(&stmt, Statement::Insert(_, _, _, _, Some(c), _) if c.updates_rows())
+        {
+            self.updates.start_update();
+        }
         if let Some(slot) = &mut pending
             && let Some(mut batch) = slot.take()
         {
@@ -2222,11 +2227,19 @@ impl Catalog {
                     .tables
                     .get_mut(&name)
                     .ok_or_else(|| format!("unknown table {name}"))?;
+                // Key validation and ON CONFLICT need the full statement snapshot.
+                let mut expanded = None;
+                if table.batch.is_some() && !table.constraints.is_empty() {
+                    let mut copy = (**table).clone();
+                    copy.expand(0)?;
+                    expanded = Some(copy);
+                }
                 let mutation::PreparedInsert {
                     rows,
+                    rewrites_key,
                     updates,
                     output,
-                } = table.prepare_insert(
+                } = expanded.as_ref().unwrap_or(table).prepare_insert(
                     alias.as_deref().unwrap_or(&name),
                     columns,
                     data,
@@ -2236,22 +2249,28 @@ impl Catalog {
                 if rows.is_empty() && updates.is_empty() {
                     return Ok(output);
                 }
-                // Compact tables have no constraints or conflict targets. Validate
-                // the entire insert before allocating or replacing stored rows.
-                if table.batch.is_some() {
-                    Arc::make_mut(table).expand(rows.len())?;
-                }
                 if let Some(slot) = pending
                     && updates.is_empty()
+                    && table.batch.is_none()
                     && table.can_buffer_append()
                     && Arc::strong_count(table) > 1
                 {
                     *slot = Some(PendingAppend::new(name, rows));
                 } else {
-                    let table = Arc::make_mut(table);
-                    table.append(rows)?;
+                    let target = expanded.as_mut().unwrap_or_else(|| Arc::make_mut(table));
+                    target.expand(rows.len())?;
+                    target.append(rows)?;
                     if !updates.is_empty() {
-                        table.apply_upsert_updates(updates);
+                        let committed = target.committed_len(self.updates.committed_end(&name));
+                        if updates.iter().any(|(&i, row)| {
+                            i < committed && (rewrites_key || target.table.data.rows[i] != *row)
+                        }) {
+                            self.updates.changed_rows();
+                        }
+                        target.apply_upsert_updates(updates);
+                    }
+                    if let Some(copy) = expanded {
+                        *table = Arc::new(copy);
                     }
                 }
                 return Ok(output);

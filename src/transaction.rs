@@ -1,6 +1,9 @@
 use super::variables::{Action, Lookups};
 use super::{Catalog, Output, Parser, Result, Session};
-use std::sync::Arc;
+use std::sync::{
+    Arc, Mutex, Weak,
+    atomic::{AtomicBool, Ordering},
+};
 
 pub(super) enum Command {
     BindDivision(Vec<super::Token>),
@@ -60,6 +63,83 @@ impl Parser {
     }
 }
 
+// Each working catalog owns one flag. Weak registrations expire on every
+// transaction exit, including rollback, publish failure and connection drop.
+#[derive(Clone, Default)]
+pub(super) struct CheckpointUpdates {
+    snapshots: Arc<Mutex<Vec<Weak<AtomicBool>>>>,
+    blocker: Option<Arc<AtomicBool>>,
+    changed: bool,
+    // Private inserts have no old value to retain for earlier snapshots.
+    committed_ids: std::collections::HashMap<String, u64>,
+}
+
+impl CheckpointUpdates {
+    pub(super) fn register(&mut self) {
+        if self.blocker.is_none() {
+            let flag = Arc::new(AtomicBool::new(false));
+            let mut snapshots = self.snapshots.lock().unwrap();
+            snapshots.retain(|s| s.strong_count() != 0);
+            snapshots.push(Arc::downgrade(&flag));
+            self.blocker = Some(flag);
+        }
+    }
+
+    pub(super) fn drop_table(&mut self, name: &str) {
+        self.committed_ids.remove(name);
+    }
+
+    pub(super) fn rename_table(&mut self, name: &str, new: &str) {
+        if let Some(end) = self.committed_ids.remove(name) {
+            self.committed_ids.insert(new.into(), end);
+        }
+    }
+
+    pub(super) fn committed_end(&self, name: &str) -> u64 {
+        if self.blocker.is_some() {
+            self.committed_ids.get(name).copied().unwrap_or(0)
+        } else {
+            u64::MAX
+        }
+    }
+
+    pub(super) fn start_update(&self) {
+        if let Some(flag) = &self.blocker {
+            flag.store(true, Ordering::Release);
+        }
+    }
+
+    pub(super) fn changed_rows(&mut self) {
+        if self.blocker.is_some() {
+            self.changed = true;
+        } else {
+            self.pin_snapshots();
+        }
+    }
+
+    // Called under the committed catalog lock, only after successful writes.
+    fn pin_snapshots(&self) {
+        for flag in self
+            .snapshots
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(Weak::upgrade)
+        {
+            flag.store(true, Ordering::Release);
+        }
+    }
+
+    pub(super) fn blocked(&self) -> bool {
+        self.snapshots
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(Weak::upgrade)
+            .any(|flag| flag.load(Ordering::Acquire))
+    }
+}
+
 pub(super) struct Transaction {
     base: Catalog,
     working: Catalog,
@@ -96,6 +176,9 @@ impl Transaction {
             if !self.base.tables.contains_key(&name) && next.tables.insert(name, table).is_some() {
                 return Err("transaction conflict: table created".into());
             }
+        }
+        if self.working.updates.changed {
+            next.updates.pin_snapshots();
         }
         *committed = next;
         Ok(())
@@ -182,8 +265,14 @@ impl Session {
                     return Err("transaction already active".into());
                 }
                 let base = self.committed.lock().unwrap().clone();
+                let mut working = base.clone();
+                working.updates.committed_ids = base
+                    .tables
+                    .iter()
+                    .map(|(name, t)| (name.clone(), t.next_id()))
+                    .collect();
                 self.transaction = Some(Transaction {
-                    working: base.clone(),
+                    working,
                     base,
                     pending: None,
                     aborted: false,
@@ -230,6 +319,7 @@ impl Session {
             }
             return run(&mut self.committed.lock().unwrap(), None);
         };
+        tx.working.updates.register();
         if read_only && let Some(batch) = tx.pending.take() {
             batch.flush(&mut tx.working)?;
         }

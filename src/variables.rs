@@ -9,6 +9,7 @@ pub(super) enum Action {
     Statement(Statement),
     PreserveInsertionOrder(bool, Option<Expr>),
     NullOrder(NullOrder),
+    Compression(bool),
     IntegerDivision(Scope, Option<Expr>),
     Reset(String),
     Set(String, Expr),
@@ -148,6 +149,26 @@ impl Parser {
             self.expect(Token::Eq)?;
         }
         let default = reset || (!pragma && self.keyword("default"));
+        if name == "force_compression" {
+            if session {
+                return Err("force_compression is a global setting".into());
+            }
+            if default {
+                return Ok(Action::Compression(false));
+            }
+            let method = match self.tokens.next() {
+                Some(Token::SingleQuotedString(s)) => s,
+                Some(Token::Word(w)) => w.value,
+                _ => return Err("expected compression method".into()),
+            };
+            return Ok(Action::Compression(
+                match method.to_ascii_lowercase().as_str() {
+                    "auto" | "none" => false,
+                    "uncompressed" => true,
+                    _ => return Err("unsupported compression method".into()),
+                },
+            ));
+        }
         if name == "integer_division" {
             let scope = if global {
                 Scope::Global
@@ -260,6 +281,13 @@ impl Session {
     pub(super) fn execute_action(&mut self, action: Action, lookups: Lookups) -> Result<Output> {
         self.resolve_variables(lookups)?;
         match action {
+            Action::Compression(raw) => {
+                let mut catalog = self.committed.lock().unwrap();
+                if catalog.checkpoint.is_some() {
+                    return Err("force_compression requires an in-memory database".into());
+                }
+                catalog.raw_checkpoint = raw;
+            }
             Action::PreserveInsertionOrder(session, value) => {
                 let order = value.map(super::threads::boolean).transpose()?;
                 if session {

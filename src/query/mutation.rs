@@ -54,6 +54,7 @@ impl Parser {
 
 pub(super) struct PreparedInsert {
     pub rows: Vec<crate::Row>,
+    pub rewrites_key: bool,
     pub updates: std::collections::BTreeMap<usize, crate::Row>,
     pub output: Output,
 }
@@ -247,8 +248,40 @@ impl StoredTable {
         }
     }
 
+    pub(crate) fn next_id(&self) -> u64 {
+        self.next_id
+    }
+
+    pub(super) fn committed_len(&self, end: u64) -> usize {
+        self.versions.get().map_or_else(
+            || self.len().min(end as usize),
+            |v| v.partition_point(|&(id, _)| id < end),
+        )
+    }
+
     pub(super) fn dense(&self) -> bool {
         self.versions.get().is_none()
+    }
+
+    pub(super) fn with_checkpoint(&self, batch: Arc<super::compact::Batch>) -> Self {
+        Self {
+            schema: self.schema.clone(),
+            batch: Some(batch),
+            versions: self.versions.clone(),
+            next_id: self.next_id,
+            table: Table {
+                types: self.table.types.clone(),
+                data: Output {
+                    names: self.table.data.names.clone(),
+                    rows: vec![],
+                },
+            },
+            defaults: self.defaults.clone(),
+            constraints: self.constraints.clone(),
+            display_name: self.display_name.clone(),
+            column_names: self.column_names.clone(),
+            default_sql: self.default_sql.clone(),
+        }
     }
 
     pub(super) fn install_batch(&mut self, batch: Arc<super::compact::Batch>) {
@@ -460,6 +493,7 @@ impl StoredTable {
         projection.set_count(data.rows.len())?;
         Ok(PreparedInsert {
             rows: data.rows,
+            rewrites_key: false,
             updates: Default::default(),
             output: projection.result,
         })
@@ -682,6 +716,23 @@ impl StoredTable {
     }
 }
 
+// Compare either side of the update swap. Private append rows beyond the
+// original slice have no previous value for another snapshot to retain.
+fn changes_rows(
+    rows: &[crate::Row],
+    indices: &[usize],
+    slots: impl ExactSizeIterator<Item = usize> + Clone,
+    values: &[Value],
+) -> bool {
+    indices
+        .iter()
+        .zip(values.chunks_exact(slots.len()))
+        .any(|(&i, other)| {
+            rows.get(i)
+                .is_some_and(|row| slots.clone().zip(other).any(|(slot, v)| row[slot] != *v))
+        })
+}
+
 enum Edit {
     Delete(Vec<usize>),
     Update {
@@ -725,7 +776,7 @@ impl PendingAppend {
             }
     }
 
-    pub(super) fn stage(&mut self, catalog: &Catalog, change: Mutation) -> Result<Output> {
+    pub(super) fn stage(&mut self, catalog: &mut Catalog, change: Mutation) -> Result<Output> {
         let table = &catalog.tables[&self.name];
         let edit = table.prepare_edit(&self.name, change, &self.rows)?;
         let mut projection = Projection::bind(table, &self.name, vec![])?;
@@ -734,6 +785,21 @@ impl PendingAppend {
                 projection.set_count(indices.len())?
             }
             Edit::DropColumn(_) => {}
+        }
+        if let Edit::Update {
+            indices,
+            slots,
+            values,
+        } = &edit
+            && changes_rows(
+                &table.table.data.rows
+                    [..table.committed_len(catalog.updates.committed_end(&self.name))],
+                indices,
+                slots.iter().copied(),
+                values,
+            )
+        {
+            catalog.updates.changed_rows();
         }
         self.edit = Some(edit);
         Ok(projection.result)
@@ -756,6 +822,7 @@ impl Catalog {
             if self.tables.remove(&name).is_none() && !if_exists {
                 return Err(missing());
             }
+            self.updates.drop_table(&name);
             return Ok(Output::default());
         }
         if let Mutation::RenameTable(display_name) = change {
@@ -767,6 +834,7 @@ impl Catalog {
             let stored = Arc::make_mut(&mut table);
             stored.display_name = display_name;
             stored.schema = Arc::new(());
+            self.updates.rename_table(&name, &new);
             self.tables.insert(new, table);
             return Ok(Output::default());
         }
@@ -786,7 +854,7 @@ impl Catalog {
         let batch = stored.batch.clone();
         let base_len = stored.table.data.rows.len();
         stored.expand(0)?;
-        Self::mutate_rows(stored, name, change, source).inspect_err(|_| {
+        Self::mutate_rows(stored, name, change, source, &mut self.updates).inspect_err(|_| {
             // Edit validation rolls back row changes. Restore the storage layout too.
             if batch.is_some() {
                 stored.table.data.rows.truncate(base_len);
@@ -800,6 +868,7 @@ impl Catalog {
         name: String,
         change: Mutation,
         source: Option<super::Input<'_>>,
+        checkpoint: &mut crate::transaction::CheckpointUpdates,
     ) -> Result<Output> {
         match change {
             Mutation::AddPrimary(def) => stored.add_constraint(def)?,
@@ -864,6 +933,10 @@ impl Catalog {
                 if indices.is_empty() {
                     return Ok(projection.result);
                 }
+                let committed = stored.committed_len(checkpoint.committed_end(&name));
+                let rewrites_key = updates
+                    .iter()
+                    .any(|(slot, _)| stored.constraints.iter().any(|key| key.indexes(*slot)));
                 stored.versions();
                 let rows = &mut stored.table.data.rows;
                 // Swap back on failure before changing any row revisions.
@@ -892,6 +965,16 @@ impl Catalog {
                             return Err(err);
                         }
                     }
+                }
+                if (rewrites_key && indices.iter().any(|&i| i < committed))
+                    || changes_rows(
+                        &rows[..committed],
+                        &indices,
+                        updates.iter().map(|u| u.0),
+                        &values,
+                    )
+                {
+                    checkpoint.changed_rows();
                 }
                 for index in indices {
                     stored.versions.get_mut().unwrap()[index].1 += 1;

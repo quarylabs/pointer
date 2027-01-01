@@ -395,6 +395,14 @@ not a DuckDB file, WAL or crash recovery. No existing files, modes, storage
 versions or lifecycle operations inside parallel workers are supported.
 Neither directive counts as a SQL check.
 
+Outside a transaction, in-memory `CHECKPOINT` seals committed rows into
+column blocks, preserving existing readers and private appends. Active updates
+and snapshots retaining pre-update data block publication. Integer blocks use
+frame-of-reference bit packing when it fits; other values use raw blocks.
+`SET force_compression='uncompressed'` disables packing for new in-memory
+blocks across connections; `auto`, `none` or RESET restore it. Writes expand
+sealed tables for editing. This is not persistence or DuckDB file encoding.
+
 Outside a transaction, the connection that loaded the temporary database
 can run `CHECKPOINT` to replace its private snapshot with committed data.
 `SELECT * FROM pragma_database_size()` reports the latest physical checkpoint

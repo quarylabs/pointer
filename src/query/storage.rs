@@ -263,10 +263,16 @@ impl Catalog {
 
 impl Session {
     pub(crate) fn flush_checkpoint(&mut self) -> Result<(), String> {
+        let mut catalog = self.committed.lock().map_err(storage_error)?;
+        if catalog.checkpoint.is_none() {
+            if catalog.updates.blocked() {
+                return Err("cannot checkpoint while updates are active".into());
+            }
+            return catalog.checkpoint_memory();
+        }
         if !self.temporary_owner {
             return Err("checkpoint requires the temporary database owner".into());
         }
-        let catalog = self.committed.lock().map_err(storage_error)?;
         // Publish only a fully written snapshot, leaving the old one intact on error.
         let mut file = tempfile::tempfile().map_err(storage_error)?;
         catalog.write_snapshot(&mut file)?;
@@ -434,7 +440,8 @@ mod tests {
             db.execute_one("SELECT * FROM pragma_database_size('file')")
                 .is_err()
         );
-        assert!(db.execute_one("CHECKPOINT").is_err());
+        db.execute_one("CHECKPOINT").unwrap();
+        assert_eq!(sizes(&mut db), row);
         let mut db = db.load_temporary().unwrap();
         assert_eq!(sizes(&mut db)[1], Value::Text("0 bytes".into()));
         assert!(db.execute_one("CHECKPOINT other").is_err());
