@@ -1,16 +1,17 @@
 use super::{
     Catalog, Destination, Expr, GroupKey, HashSet, Parser, Query, Result, Token, Type, Value,
 };
-use std::sync::{Arc, Mutex};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
 
 // Recursive members reuse the parsed expressions but refresh their inputs each iteration.
-type Column = Arc<Mutex<Option<(Type, Vec<Value>)>>>;
+type QueryResult = Arc<Mutex<Option<super::Table>>>;
 
 pub(crate) type Scalar = Arc<Mutex<Option<(Type, Value)>>>;
 
 #[derive(Clone)]
 enum Target {
-    Membership(Column),
+    Membership(QueryResult),
     Scalar(Scalar),
     Exists(Scalar),
 }
@@ -304,11 +305,10 @@ impl Input {
         } else {
             scope.scoped_query(self.query, catalog, Destination::Read, None)?
         };
-        let column = match self.target {
+        match self.target {
             Target::Exists(cell) => {
                 *cell.lock().unwrap() =
                     Some((Type::Bool, Value::Bool(!table.data.rows.is_empty())));
-                return Ok(());
             }
             Target::Scalar(cell) => {
                 let [ty] = table.types.as_slice() else {
@@ -331,15 +331,9 @@ impl Input {
                     .unwrap_or(Value::Null);
                 let ty = *ty;
                 *cell.lock().unwrap() = Some((ty, coerce(value, ty)?));
-                return Ok(());
             }
-            Target::Membership(column) => column,
-        };
-        let [ty] = table.types.as_slice() else {
-            return Err("IN query must return one column".into());
-        };
-        let data: Vec<_> = table.data.rows.into_iter().flatten().collect();
-        *column.lock().unwrap() = Some((*ty, data));
+            Target::Membership(result) => *result.lock().unwrap() = Some(table),
+        }
         Ok(())
     }
 }
@@ -348,13 +342,78 @@ impl Input {
 enum Candidates {
     Expressions(Vec<Expr>),
     List(Vec<Expr>, Type),
-    Query(Column),
+    Query(QueryResult),
     Bound(HashSet<GroupKey>),
+    Rows(RowKeys),
+}
+
+#[derive(Clone)]
+struct RowKeys {
+    types: Vec<Type>,
+    complete: RowIndex,
+    partial: HashMap<Vec<usize>, RowIndex>,
+}
+
+// Each index contains only the non-NULL columns shared by one RHS pattern.
+#[derive(Clone, Default)]
+struct RowIndex {
+    keys: HashSet<Vec<GroupKey>>,
+    postings: OnceLock<Vec<HashMap<GroupKey, Vec<usize>>>>,
+}
+
+fn present(key: &[GroupKey]) -> Vec<usize> {
+    key.iter()
+        .enumerate()
+        .filter_map(|(i, v)| (*v != GroupKey::Null).then_some(i))
+        .collect()
+}
+
+fn project(key: &[GroupKey], columns: &[usize]) -> Vec<GroupKey> {
+    columns.iter().map(|&i| key[i].clone()).collect()
+}
+
+impl RowIndex {
+    fn compatible(&self, probe: &[GroupKey]) -> bool {
+        if self.keys.is_empty() {
+            return false;
+        }
+        if !probe.contains(&GroupKey::Null) {
+            return self.keys.contains(probe);
+        }
+        if probe.iter().all(|v| *v == GroupKey::Null) {
+            return true;
+        }
+        // Only nullable probes need subset lookups. Index each field once
+        // rather than materializing every possible subset of a wide key.
+        let postings = self.postings.get_or_init(|| {
+            let mut columns = vec![HashMap::<_, Vec<usize>>::new(); probe.len()];
+            for (id, key) in self.keys.iter().enumerate() {
+                for (column, value) in columns.iter_mut().zip(key) {
+                    column.entry(value.clone()).or_default().push(id);
+                }
+            }
+            columns
+        });
+        let mut matches = Vec::new();
+        for (value, column) in probe.iter().zip(postings) {
+            if *value != GroupKey::Null {
+                let Some(ids) = column.get(value) else {
+                    return false;
+                };
+                matches.push(ids);
+            }
+        }
+        // IDs are appended in order. Intersect starting with the rarest value.
+        matches.sort_unstable_by_key(|ids| ids.len());
+        matches[0]
+            .iter()
+            .any(|id| matches[1..].iter().all(|ids| ids.binary_search(id).is_ok()))
+    }
 }
 
 #[derive(Clone)]
 pub(crate) struct Predicate {
-    probe: Expr,
+    probe: Vec<Expr>,
     candidates: Candidates,
     negated: bool,
     ty: Type,
@@ -367,9 +426,12 @@ impl Parser {
         while tokens.get(first) == Some(&Token::LParen) {
             first += 1;
         }
-        if !["select", "from", "values", "with"]
-            .iter()
-            .any(|k| self.at_keyword(first, k))
+        let values =
+            self.at_keyword(first, "values") && tokens.get(first + 1) == Some(&Token::LParen);
+        if !self.at_keyword(first, "select")
+            && !self.at_keyword(first, "from")
+            && !self.at_keyword(first, "with")
+            && !values
         {
             return false;
         }
@@ -436,7 +498,23 @@ impl Parser {
         Ok(Expr::Scalar(cell))
     }
 
+    pub(crate) fn row_membership(&mut self, first: Expr, min: u8, depth: u8) -> Result<Expr> {
+        let mut fields = vec![first];
+        while self.eat(Token::Comma) && self.peek() != &Token::RParen {
+            fields.push(self.expr(0, depth + 1)?);
+        }
+        self.expect(Token::RParen)?;
+        if min > 4 {
+            return Err("unexpected row probe".into());
+        }
+        self.in_predicate(fields, depth, true)
+    }
+
     pub(crate) fn membership(&mut self, probe: Expr, depth: u8) -> Result<Expr> {
+        self.in_predicate(vec![probe], depth, false)
+    }
+
+    fn in_predicate(&mut self, probe: Vec<Expr>, depth: u8, require_query: bool) -> Result<Expr> {
         let negated = self.keyword("not");
         self.require("in")?;
         let list = self.eat(Token::LBracket);
@@ -445,15 +523,17 @@ impl Parser {
         }
         let candidates = if !list && self.starts_query(0) {
             let query = self.nested_input(depth)?;
-            let column = Column::default();
+            let result = QueryResult::default();
             self.inputs.push(Input {
                 query,
-                target: Target::Membership(column.clone()),
+                target: Target::Membership(result.clone()),
                 projected: None,
                 unused: false,
                 fallback: None,
             });
-            Candidates::Query(column)
+            Candidates::Query(result)
+        } else if require_query {
+            return Err("row IN requires a subquery".into());
         } else {
             let end = if list { Token::RBracket } else { Token::RParen };
             let mut items = vec![];
@@ -559,6 +639,73 @@ pub(super) fn coerce(value: Value, ty: Type) -> Result<Value> {
     }
 }
 
+fn query_type(field: &Expr, columns: &[Type], other: Type) -> Result<Type> {
+    let ty = field.ty(columns);
+    if ty != Type::Null
+        && other != Type::Null
+        && (ty == Type::Text) != (other == Type::Text)
+        && !matches!(field, Expr::Literal(Value::Text(_)))
+    {
+        return Err("IN subquery requires an explicit cast".into());
+    }
+    comparison_type(ty, other)
+}
+
+impl RowKeys {
+    fn bind(probe: &[Expr], columns: &[Type], table: &super::Table) -> Result<Self> {
+        let types = probe
+            .iter()
+            .zip(&table.types)
+            .map(|(field, &other)| query_type(field, columns, other))
+            .collect::<Result<Vec<_>>>()?;
+        let mut complete = RowIndex::default();
+        let mut partial = HashMap::<_, RowIndex>::new();
+        for row in &table.data.rows {
+            let mut key = row
+                .iter()
+                .zip(&types)
+                .map(|(v, &ty)| Ok(GroupKey::new(&coerce(v.clone(), ty)?)))
+                .collect::<Result<Vec<_>>>()?;
+            if key.contains(&GroupKey::Null) {
+                let columns = present(&key);
+                key.retain(|v| *v != GroupKey::Null);
+                partial.entry(columns).or_default().keys.insert(key);
+            } else {
+                complete.keys.insert(key);
+            }
+        }
+        Ok(Self {
+            types,
+            complete,
+            partial,
+        })
+    }
+
+    fn eval(&self, fields: &[Expr], row: &[Value], negated: bool) -> Result<Value> {
+        let probe = fields
+            .iter()
+            .zip(&self.types)
+            .map(|(field, &ty)| Ok(GroupKey::new(&coerce(field.eval(row)?, ty)?)))
+            .collect::<Result<Vec<_>>>()?;
+        if self.complete.compatible(&probe) {
+            return Ok(if probe.contains(&GroupKey::Null) {
+                Value::Null
+            } else {
+                Value::Bool(!negated)
+            });
+        }
+        if self
+            .partial
+            .iter()
+            .any(|(columns, index)| index.compatible(&project(&probe, columns)))
+        {
+            Ok(Value::Null)
+        } else {
+            Ok(Value::Bool(negated))
+        }
+    }
+}
+
 impl Predicate {
     pub(super) fn default_sql(&self) -> Result<String> {
         let (items, open, close) = match &self.candidates {
@@ -574,14 +721,14 @@ impl Predicate {
         let op = if self.negated { "NOT IN" } else { "IN" };
         Ok(format!(
             "({} {op} {open}{args}{close})",
-            self.probe.default_sql()?
+            self.probe[0].default_sql()?
         ))
     }
 
     pub(crate) fn all_nodes(&self, check: &impl Fn(&Expr) -> bool) -> bool {
-        self.probe.all_nodes(check)
+        self.probe.iter().all(|field| field.all_nodes(check))
             && match &self.candidates {
-                Candidates::Query(_) | Candidates::Bound(_) => true,
+                Candidates::Query(_) | Candidates::Bound(_) | Candidates::Rows(_) => true,
                 Candidates::Expressions(xs) | Candidates::List(xs, _) => {
                     xs.iter().all(|x| x.all_nodes(check))
                 }
@@ -593,26 +740,29 @@ impl Predicate {
         mut bind: impl FnMut(&mut Expr) -> Result<()>,
         columns: &[Type],
     ) -> Result<()> {
-        bind(&mut self.probe)?;
-        let mut ty = self.probe.ty(columns);
+        for field in &mut self.probe {
+            bind(field)?;
+        }
+        let mut ty = self.probe[0].ty(columns);
         match &mut self.candidates {
-            Candidates::Query(column) => {
-                let (other, values) = column.lock().unwrap().take().ok_or("unresolved IN query")?;
-                if ty != Type::Null
-                    && other != Type::Null
-                    && (ty == Type::Text) != (other == Type::Text)
-                    && !matches!(self.probe, Expr::Literal(Value::Text(_)))
-                {
-                    return Err("IN subquery requires an explicit cast".into());
+            Candidates::Query(result) => {
+                let table = result.lock().unwrap().take().ok_or("unresolved IN query")?;
+                if table.types.len() != self.probe.len() {
+                    return Err("IN subquery column count mismatch".into());
                 }
-                ty = comparison_type(ty, other)?;
+                if self.probe.len() > 1 {
+                    self.candidates =
+                        Candidates::Rows(RowKeys::bind(&self.probe, columns, &table)?);
+                    return Ok(());
+                }
+                ty = query_type(&self.probe[0], columns, table.types[0])?;
                 let mut keys = HashSet::new();
-                for value in values {
+                for value in table.data.rows.into_iter().flatten() {
                     keys.insert(GroupKey::new(&coerce(value, ty)?));
                 }
                 self.candidates = Candidates::Bound(keys);
             }
-            Candidates::Bound(_) => {
+            Candidates::Bound(_) | Candidates::Rows(_) => {
                 return Ok(());
             }
             Candidates::List(xs, element) => {
@@ -650,14 +800,19 @@ impl Predicate {
     }
 
     pub(crate) fn eval(&self, row: &[Value], filter: bool) -> Result<Value> {
-        let probe = coerce(self.probe.eval(row)?, self.ty)?;
+        let scalar = || coerce(self.probe[0].eval(row)?, self.ty);
         let (matched, unknown) = match &self.candidates {
             Candidates::Query(_) => return Err("unbound IN query".into()),
-            Candidates::Bound(keys) => (
-                probe != Value::Null && keys.contains(&GroupKey::new(&probe)),
-                !keys.is_empty() && (probe == Value::Null || keys.contains(&GroupKey::Null)),
-            ),
+            Candidates::Rows(keys) => return keys.eval(&self.probe, row, self.negated),
+            Candidates::Bound(keys) => {
+                let probe = scalar()?;
+                (
+                    probe != Value::Null && keys.contains(&GroupKey::new(&probe)),
+                    !keys.is_empty() && (probe == Value::Null || keys.contains(&GroupKey::Null)),
+                )
+            }
             Candidates::Expressions(xs) | Candidates::List(xs, _) => {
+                let probe = scalar()?;
                 let mut matched = false;
                 let mut unknown = probe == Value::Null
                     && (!xs.is_empty() || matches!(self.candidates, Candidates::Expressions(_)));
@@ -673,7 +828,7 @@ impl Predicate {
                     } else if probe != Value::Null {
                         matched |= probe.compare(&value)?.is_eq();
                         // Constant probes and filters can stop at the first match.
-                        if (filter || matches!(self.probe, Expr::Literal(_)))
+                        if (filter || matches!(self.probe[0], Expr::Literal(_)))
                             && matched
                             && matches!(self.candidates, Candidates::Expressions(_))
                         {
