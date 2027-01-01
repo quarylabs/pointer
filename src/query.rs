@@ -1,6 +1,7 @@
 mod autocomplete;
 pub(crate) use autocomplete::execution_tokens;
 mod compact;
+mod compensated;
 mod constraint;
 mod cte;
 mod inspect;
@@ -460,6 +461,7 @@ enum AggregateKind {
     Max,
     Sum,
     Product,
+    Compensated(Box<compensated::Compensated>),
 }
 
 #[derive(Clone)]
@@ -601,6 +603,7 @@ impl Aggregate {
             return Err("unsupported mixed DISTINCT types".into());
         }
         match &mut self.kind {
+            Compensated(agg) => agg.bind_type(input),
             Reduce(kind) => kind.bind_type(input),
             Count => Ok(Type::BigInt),
             Min | Max => Ok(input),
@@ -624,6 +627,7 @@ impl Aggregate {
     ) -> Result<()> {
         use AggregateKind::*;
         match &mut self.kind {
+            Compensated(agg) => agg.update(value, group)?,
             Reduce(kind) => kind.update(state, value, row, group)?,
             Count => {
                 let Value::BigInt(n) = state else {
@@ -1122,6 +1126,9 @@ impl Parser {
         } else if self.function("product") {
             Product
         } else {
+            if let Some(agg) = self.compensated()? {
+                return Ok(Some(agg));
+            }
             return self.reduction();
         };
         let distinct = self.keyword("distinct");
@@ -1471,6 +1478,9 @@ impl Parser {
                                 agg.filter = Some(Box::new(predicate));
                             }
                             self.expect(Token::RParen)?;
+                        }
+                        if let AggregateKind::Compensated(call) = &mut agg.kind {
+                            call.output = self.expr_tail(Expr::Slot(0), 0, 0)?;
                         }
                         items.push(Item::Aggregate(agg, self.alias()?))
                     } else if let Some(window) = self.ranking_window()? {
@@ -3325,6 +3335,12 @@ impl Catalog {
             Cow::Owned(rows) => rows.into_iter().try_for_each(|row| visit(&row))?,
         }
         for (i, agg, _) in aggregates {
+            if let AggregateKind::Compensated(agg) = &agg.kind {
+                for (group, row) in out.rows.iter_mut().enumerate() {
+                    row[i] = agg.finish(group)?;
+                }
+                continue;
+            }
             if let AggregateKind::Reduce(Reduction::StddevSamp(samples)) = &agg.kind {
                 for (row, sample) in out.rows.iter_mut().zip(samples) {
                     row[i] = sample.stddev();

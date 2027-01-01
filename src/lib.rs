@@ -143,7 +143,7 @@ impl Parser {
         if depth + self.outer_depth > 64 {
             return Err("expression depth limit".into());
         }
-        let mut left = if let Some(slot) = self.qualify_window()? {
+        let left = if let Some(slot) = self.qualify_window()? {
             Expr::Slot(slot)
         } else if self.keyword("not") {
             Expr::Not(Box::new(self.expr(2, depth + 1)?))
@@ -269,6 +269,10 @@ impl Parser {
                 t => return Err(format!("unsupported expression {t:?}")),
             }
         };
+        self.expr_tail(left, min, depth)
+    }
+
+    fn expr_tail(&mut self, mut left: Expr, min: u8, depth: u8) -> Result<Expr> {
         let mut chain = 0;
         // LIKE, BETWEEN and IS close the predicate even across casts.
         // Parentheses and comparison RHSs get a fresh expr call.

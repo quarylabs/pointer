@@ -161,6 +161,11 @@ skip that aggregate only; groups remain even if no rows match.
 Range and generate_series values and counts use BIGINT. Integer and boolean
 sums use checked HUGEINT. Floating sums and all products use DOUBLE.
 
+FSUM (also KAHAN_SUM or SUMKAHAN) and FAVG use compensated DOUBLE summation
+per group, skipping NULLs and returning NULL for no values. These calls can
+start a projection with trailing casts or arithmetic using constants. They
+do not support DISTINCT or nested aggregates.
+
 Integer literals start at INT and widen as needed. In integer arithmetic a
 literal that fits a TINYINT or SMALLINT operand adopts its width, unlike
 an explicit INT cast. CASE, COALESCE and VALUES also distinguish fitting
