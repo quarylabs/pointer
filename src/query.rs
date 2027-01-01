@@ -508,11 +508,11 @@ impl Distinct {
 impl Aggregate {
     // Direct column reductions can borrow values instead of evaluating and
     // cloning a scalar for each input row.
-    fn reduce(&self, rows: &[super::Row], columns: &[Type]) -> Option<Value> {
+    fn reduce(&self, arg: &Expr, rows: &[super::Row], columns: &[Type]) -> Option<Value> {
         if self.filter.is_some() {
             return None;
         }
-        let result = match (&self.kind, &self.arg, self.distinct) {
+        let result = match (&self.kind, arg, self.distinct) {
             (AggregateKind::Count, Expr::Literal(Value::Int(1)), false) => {
                 Value::BigInt(rows.len() as i64)
             }
@@ -593,6 +593,41 @@ impl Aggregate {
             _ => return None,
         };
         Some(result)
+    }
+
+    fn reduce_product(&self, left: &Input<'_>, right: &Input<'_>) -> Option<Value> {
+        let (input, repeats, arg) = match self.arg {
+            Expr::Slot(i) if i >= left.columns.len() => {
+                (right, left.rows.len(), &Expr::Slot(i - left.columns.len()))
+            }
+            _ => (left, right.rows.len(), &self.arg),
+        };
+        let value = self.reduce(arg, &input.rows, &input.columns)?;
+        if repeats == 0 {
+            return Some(if matches!(self.kind, AggregateKind::Count) {
+                Value::BigInt(0)
+            } else {
+                Value::Null
+            });
+        }
+        // Repetition changes only non-distinct counts and exact sums.
+        match (&self.kind, value) {
+            (AggregateKind::Count, Value::BigInt(n)) if !self.distinct => {
+                Some(Value::BigInt(n.checked_mul(repeats as i64)?))
+            }
+            (AggregateKind::Sum, Value::HugeInt(n)) if !self.distinct => {
+                Some(Value::HugeInt(n.checked_mul(repeats as i128)?))
+            }
+            (AggregateKind::Sum, Value::Null) => Some(Value::Null),
+            (
+                AggregateKind::Count
+                | AggregateKind::Min
+                | AggregateKind::Max
+                | AggregateKind::Reduce(Reduction::Avg { .. }),
+                value,
+            ) => Some(value),
+            _ => None,
+        }
     }
 
     fn bind_type(&mut self, input: Type) -> Result<Type> {
@@ -735,6 +770,24 @@ struct Input<'a> {
 }
 
 impl Input<'_> {
+    fn product_schema(&self, right: &Self) -> Input<'static> {
+        let mut names = self.names.clone();
+        names.extend(
+            right
+                .names
+                .iter()
+                .cloned()
+                .map(|b| b.offset(self.columns.len())),
+        );
+        let mut columns = self.columns.clone();
+        columns.extend_from_slice(&right.columns);
+        Input {
+            names,
+            columns,
+            rows: Cow::Borrowed(&[]),
+        }
+    }
+
     fn into_owned(self) -> Input<'static> {
         Input {
             names: self.names,
@@ -2815,12 +2868,47 @@ impl Catalog {
                 }
             }
         }
+        // Bind against the full schema, but keep the two factors separate until
+        // we know whether every aggregate can be reduced independently.
+        let mut product = None;
+        if filter.is_none()
+            && group.is_none()
+            && qualify.is_none()
+            && items
+                .iter()
+                .all(|item| matches!(item, Item::Aggregate(agg, _) if agg.filter.is_none()))
+        {
+            let right = match sources.as_slice() {
+                [a, b] if a.joins.is_empty() && b.joins.is_empty() => {
+                    Some(sources.pop().unwrap().first)
+                }
+                [a] if matches!(a.joins.as_slice(), [(Join::Cross, _, Condition::Cross)]) => {
+                    Some(sources[0].joins.pop().unwrap().1)
+                }
+                _ => None,
+            };
+            if let Some(right) = right {
+                let left = self.scan_sources(std::mem::take(&mut sources), catalog)?;
+                let right = self.scan(catalog, right, &mut None, Destination::Read, vec![])?;
+                product = Some((left, right));
+            }
+        }
         let single = sources.len() == 1 && sources[0].joins.is_empty();
         let Input {
             names,
             columns,
             rows,
-        } = if single {
+        } = if let Some((left, right)) = &product {
+            let schema = left.product_schema(right);
+            self.bind_filter(
+                catalog,
+                &mut filter,
+                deferred,
+                &schema.names,
+                &schema.columns,
+            )?;
+            schema
+        } else if single {
             // A single derived source can discard values when the outer
             // EXISTS needs only its row count, not any input columns.
             let source = sources.pop().unwrap().first;
@@ -3256,12 +3344,28 @@ impl Catalog {
             }
             return Ok(Table { types, data: out });
         }
+        let rows = if let Some((mut left, right)) = product {
+            if let Some(values) = aggregates
+                .iter()
+                .map(|(slot, agg, _)| Some((*slot, agg.reduce_product(&left, &right)?)))
+                .collect::<Option<Vec<_>>>()
+            {
+                for (slot, value) in values {
+                    out.rows[0][slot] = value;
+                }
+                return Ok(Table { types, data: out });
+            }
+            left.join(Join::Cross, right, Condition::Cross)?;
+            left.rows
+        } else {
+            rows
+        };
         if group.is_none()
             && filter.is_none()
             && aggregates.len() == exprs.len()
             && let Some(values) = aggregates
                 .iter()
-                .map(|(_, agg, _)| agg.reduce(&rows, &columns))
+                .map(|(_, agg, _)| agg.reduce(&agg.arg, &rows, &columns))
                 .collect::<Option<_>>()
         {
             out.rows[0] = values;

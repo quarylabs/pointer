@@ -1,6 +1,102 @@
 use pointer::{Session, Value::*};
 
 #[test]
+fn global_reductions_over_cartesian_factors() {
+    let mut db = Session::default();
+    let result = db
+        .execute_one("select sum(a.i) as total, count(*) from range(5000) a(i), range(5000) b(i)")
+        .unwrap();
+    assert_eq!(
+        result.rows,
+        [vec![HugeInt(62_487_500_000), BigInt(25_000_000)]]
+    );
+    assert_eq!(result.names[0], "total");
+    assert_eq!(
+        db.execute_one("select exists(select count(*), sum(i) from range(5000) a(i), range(5000) b(j) order by 2)").unwrap().rows,
+        [vec![Bool(true)]]
+    );
+    assert_eq!(
+        db.execute_one(
+            "select sum(i), sum(v), count(v), avg(v), min(i), max(v), sum(n)
+             from range(400000) a(i) cross join
+             (values (0, -1, null), (1, null, null), (2, 3, null)) b(k,v,n)"
+        )
+        .unwrap()
+        .rows,
+        [vec![
+            HugeInt(239_999_400_000),
+            HugeInt(800_000),
+            BigInt(800_000),
+            Real(1.),
+            BigInt(0),
+            Int(3),
+            Null
+        ]]
+    );
+}
+
+#[test]
+fn cartesian_reductions_preserve_empty_inputs_and_wide_sums() {
+    let mut db = Session::default();
+    assert_eq!(
+        db.execute_one(
+            "select sum(i), sum(j), count(*), count(j), max(j)
+                        from range(0) a(i), range(10) b(j)"
+        )
+        .unwrap()
+        .rows,
+        [vec![Null, Null, BigInt(0), BigInt(0), Null]]
+    );
+    assert_eq!(
+        db.execute_one("select sum(v) from range(3), (values (9223372036854775807::bigint)) b(v)")
+            .unwrap()
+            .rows,
+        [vec![HugeInt(3 * i128::from(i64::MAX))]]
+    );
+}
+
+#[test]
+fn cartesian_fallback_keeps_binding_and_materialization_limits() {
+    let mut db = Session::default();
+    assert_eq!(
+        db.execute_one("select sum(i) from range(4) a(i) join range(2) b(j) on i=j")
+            .unwrap()
+            .rows,
+        [vec![HugeInt(1)]]
+    );
+    assert_eq!(
+        db.execute_one("select n+1 from (select count(*) as n from range(2), range(3)) t")
+            .unwrap()
+            .rows,
+        [vec![BigInt(7)]]
+    );
+    assert_eq!(
+        db.execute_one("select sum(i), sum(i+j) from range(2) a(i), range(3) b(j)")
+            .unwrap()
+            .rows,
+        [vec![HugeInt(3), HugeInt(9)]]
+    );
+    assert!(
+        db.execute_one("select sum(i) from range(2) a(i), range(3) b(i)")
+            .is_err()
+    );
+    for sql in [
+        "select sum(i+j) from range(1001) a(i), range(1000) b(j)",
+        "select sum(i) from range(1001) a(i), range(1000) b(j) where j=1",
+        "select sum(i) filter (where j=1) from range(1001) a(i), range(1000) b(j)",
+        "select sum(i) from range(1001) a(i), range(1000) b(j) group by j",
+        "select sum(i) from range(1001) a(i) join range(1000) b(j) on i>j",
+    ] {
+        assert!(
+            db.execute_one(sql)
+                .unwrap_err()
+                .to_string()
+                .contains("cross product limit")
+        );
+    }
+}
+
+#[test]
 fn sample_standard_deviation_skips_nulls_and_requires_two_observations() {
     let mut db = Session::default();
     let result = db

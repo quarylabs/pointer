@@ -778,12 +778,18 @@ fn range_and_filtered_aggregates() {
             .rows,
         [vec![BigInt(0), Null, Text("b".into())]]
     );
+    assert_eq!(
+        db.execute_one("select count(*) from range(1001), range(1000)")
+            .unwrap()
+            .rows,
+        [vec![BigInt(1_001_000)]]
+    );
     for sql in [
         "select min(missing) from range(0)",
         "select count(*), range from range(2)",
         "select min(*) from range(1)",
         "select * from range(1000001)",
-        "select count(*) from range(1001), range(1000)",
+        "select * from range(1001), range(1000)",
         "select * from range(1.5)",
     ] {
         assert!(db.execute_one(sql).is_err(), "{sql}");
