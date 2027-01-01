@@ -492,9 +492,9 @@ impl InferredType {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Dependency {
+enum Dependency<'a> {
     Constant,
-    Group(Option<usize>),
+    Group(&'a [usize]),
 }
 
 impl Expr {
@@ -508,11 +508,11 @@ impl Expr {
         }
     }
 
-    fn depends_only_on(&self, slot: Dependency) -> bool {
+    fn depends_only_on(&self, dependency: Dependency<'_>) -> bool {
         self.all_nodes(&|node| match node {
-            Self::Slot(i) => slot == Dependency::Group(Some(*i)),
+            Self::Slot(i) => matches!(dependency, Dependency::Group(keys) if keys.contains(i)),
             // Scalars are independent of the group key but not foldable constants.
-            Self::Scalar(_) => matches!(slot, Dependency::Group(_)),
+            Self::Scalar(_) => matches!(dependency, Dependency::Group(_)),
             Self::Column(..) => false,
             _ => true,
         })

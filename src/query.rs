@@ -3,6 +3,7 @@ pub(crate) use autocomplete::execution_tokens;
 mod compact;
 mod constraint;
 mod cte;
+mod grouping;
 mod inspect;
 pub(super) mod membership;
 mod mutation;
@@ -10,6 +11,7 @@ mod reduction;
 mod storage;
 mod window;
 use super::{Catalog, Expr, Output, Parser, Result, Token, Type, Value};
+use grouping::GroupBy;
 use mutation::Mutation;
 pub(super) use mutation::{PendingAppend, StoredTable};
 use reduction::Reduction;
@@ -429,7 +431,7 @@ pub(super) enum Term {
         items: Vec<Item>,
         sources: Vec<FromItem>,
         filter: Option<Expr>,
-        group: Option<Expr>,
+        group: Option<GroupBy>,
         qualify: Option<Box<Qualify>>,
     },
 }
@@ -1499,7 +1501,7 @@ impl Parser {
                 };
                 let group = if self.keyword("group") {
                     self.require("by")?;
-                    Some(self.expr(0, 0)?)
+                    Some(self.group_by()?)
                 } else {
                     None
                 };
@@ -1534,10 +1536,7 @@ impl Parser {
                     membership::Input::folded_predicate(expr, predicate) == Some(false)
                 }) || matches!(sources.as_slice(), [source] if source.joins.is_empty()
                     && source.first.rejects_all(filter.as_ref()));
-                if rejected
-                    && (group.is_some()
-                        || !items.iter().any(|item| matches!(item, Item::Aggregate(..))))
-                {
+                if rejected && !grouping::emits_on_empty(group.as_ref(), &items) {
                     for input in &mut self.inputs[projection_start..projection_end] {
                         input.unused = true;
                     }
@@ -1964,7 +1963,7 @@ impl Query {
         // A global aggregate still produces a row over empty input.
         matches!(self.terms.as_slice(), [Term::Select {filter: Some(filter), group, items, ..}]
             if filter.constant_filter() == Some(false)
-                && (group.is_some() || !items.iter().any(|item| matches!(item, Item::Aggregate(..)))))
+                && !grouping::emits_on_empty(group.as_ref(), items))
     }
 
     fn direct_scan(terms: &mut [Term]) -> Option<&mut Relation> {
@@ -2783,7 +2782,7 @@ impl Catalog {
         items: Vec<Item>,
         mut sources: Vec<FromItem>,
         mut filter: Option<Expr>,
-        group: Option<Expr>,
+        group: Option<GroupBy>,
         mut qualify: Option<Box<Qualify>>,
         SelectProjection {
             catalog,
@@ -2851,14 +2850,10 @@ impl Catalog {
             self.bind_filter(catalog, &mut filter, deferred, &input.names, &input.columns)?;
             input
         };
-        let group = if let Some(mut key) = group {
-            key.bind(&names, &columns)?;
-            let Expr::Slot(slot) = key else {
-                return Err("expected GROUP BY column".into());
-            };
-            Some(slot)
-        } else {
-            None
+        let group = group.map(|g| g.bind(&names, &columns)).transpose()?;
+        let single = match group.as_deref() {
+            Some([set]) if set.len() == 1 => Some(set[0]),
+            _ => None,
         };
         let mut out = Output::default();
         let mut exprs = vec![];
@@ -3106,17 +3101,16 @@ impl Catalog {
         if !windows.is_empty() && (group.is_some() || !aggregates.is_empty()) {
             return Err("ranking over grouped results requires a derived table".into());
         }
-        if let Some(slot) = group
-            && columns[slot] == Type::Mixed
-        {
-            return Err("unsupported mixed GROUP BY types".into());
-        }
-        if (group.is_some() || !aggregates.is_empty())
-            && !exprs
+        if group.is_some() || !aggregates.is_empty() {
+            let mut slots: Vec<_> = group.iter().flatten().flatten().copied().collect();
+            slots.sort_unstable();
+            slots.dedup();
+            if !exprs
                 .iter()
-                .all(|x| x.depends_only_on(crate::Dependency::Group(group)))
-        {
-            return Err("ungrouped column in projection".into());
+                .all(|x| x.depends_only_on(crate::Dependency::Group(&slots)))
+            {
+                return Err("ungrouped column in projection".into());
+            }
         }
         if self.schema_only {
             return Ok(Table { types, data: out });
@@ -3126,30 +3120,64 @@ impl Catalog {
             aggregates.retain(|(slot, _, _)| keep[*slot]);
         }
         // Pruned aggregate inputs must not consume seeded streams.
-        for (_, agg, _) in &aggregates {
-            agg.arg.initialize_random();
-            if let Some(predicate) = &agg.filter {
-                predicate.initialize_random();
+        let shared = group.as_ref().is_some_and(|sets| sets.len() > 1);
+        let mut retained = if shared {
+            vec![false; columns.len()]
+        } else {
+            vec![]
+        };
+        use grouping::SharedInput;
+        let mut volatile_inputs = vec![];
+        let mut initialize = |expr: &mut Expr, input: SharedInput| {
+            expr.initialize_random();
+            // Every set must consume the same value for a given input row.
+            if !shared {
+                return;
             }
-            match &agg.kind {
-                AggregateKind::Reduce(Reduction::Positional(position)) => {
-                    if let Some(predicate) = &position.filter {
-                        predicate.initialize_random();
+            if expr.is_volatile() || input == SharedInput::Measure {
+                let slot = Expr::Slot(columns.len() + volatile_inputs.len());
+                volatile_inputs.push((std::mem::replace(expr, slot), input));
+            } else {
+                let live = std::cell::Cell::from_mut(retained.as_mut_slice()).as_slice_of_cells();
+                expr.all_nodes(&|node| {
+                    if let Expr::Slot(i) = node {
+                        live[*i].set(true);
                     }
-                    for key in &position.keys {
-                        key.column.0.initialize_random();
+                    true
+                });
+            }
+        };
+        for (_, agg, _) in &mut aggregates {
+            initialize(&mut agg.arg, SharedInput::Value);
+            if let Some(predicate) = &mut agg.filter {
+                initialize(predicate, SharedInput::Predicate);
+            }
+            match &mut agg.kind {
+                AggregateKind::Reduce(Reduction::Positional(position)) => {
+                    if let Some(predicate) = &mut position.filter {
+                        initialize(predicate, SharedInput::Predicate);
+                    }
+                    for key in &mut position.keys {
+                        initialize(&mut key.column.0, SharedInput::Value);
                     }
                 }
-                AggregateKind::Reduce(Reduction::ArgExtreme { key, .. }) => key.initialize_random(),
+                AggregateKind::Reduce(Reduction::ArgExtreme { key, .. }) => {
+                    initialize(key, SharedInput::Value)
+                }
                 AggregateKind::Reduce(Reduction::WeightedAvg {
                     weight,
                     denominator,
                     ..
                 }) => {
-                    weight.initialize_random();
+                    initialize(weight, SharedInput::Value);
                     if let Some(args) = denominator {
-                        args.0.initialize_random();
-                        args.1.initialize_random();
+                        if shared && args.1.is_volatile() {
+                            initialize(&mut args.0, SharedInput::Measure);
+                            initialize(&mut args.1, SharedInput::Weight);
+                        } else {
+                            initialize(&mut args.0, SharedInput::Value);
+                            initialize(&mut args.1, SharedInput::Value);
+                        }
                     }
                 }
                 _ => {}
@@ -3215,9 +3243,9 @@ impl Catalog {
                 .iter()
                 .enumerate()
                 .all(|(i, expr)| matches!(expr, Expr::Slot(j) if *j == i))
-            && group.is_none_or(|slot| columns[slot] != Type::Double)
+            && (group.is_none() || single.is_some_and(|slot| columns[slot] != Type::Double))
         {
-            out.rows = if let Some(slot) = group {
+            out.rows = if let Some(slot) = single {
                 group_identity(rows, slot, columns[slot])?
             } else {
                 match rows {
@@ -3267,34 +3295,17 @@ impl Catalog {
             out.rows[0] = values;
             return Ok(Table { types, data: out });
         }
-        let mut groups = HashMap::new();
-        let mut visit = |row: &super::Row| -> Result<()> {
-            if let Some(x) = &filter
-                && !x.matches_filter(row, true)?
-            {
-                return Ok(());
-            }
-            let index = if let Some(slot) = group {
-                match groups.entry(GroupKey::new(&row[slot])) {
-                    Entry::Occupied(e) => *e.get(),
-                    Entry::Vacant(e) => {
-                        // Widen only the projected key, not filter or aggregate inputs.
-                        if columns[slot] == Type::Double
-                            && !matches!(row[slot], Value::Real(_) | Value::Null)
-                        {
-                            let mut widened = row.clone();
-                            widened[slot] = row[slot].clone().cast(Type::Double)?;
-                            out.rows.push(project(&widened)?);
-                        } else {
-                            out.rows.push(project(row)?);
-                        }
-                        *e.insert(out.rows.len() - 1)
-                    }
-                }
-            } else {
-                0
-            };
+        let mut update = |index: usize,
+                          state: &mut super::Row,
+                          row: &super::Row,
+                          first_in_set: bool|
+         -> Result<()> {
             for (i, agg, seen) in &mut aggregates {
+                // Completed sets no longer need their per-value hash entries.
+                // The compact bitset stays indexed by global output row.
+                if first_in_set && let Some((distinct, _)) = seen {
+                    distinct.seen.clear();
+                }
                 let mut value = agg.arg.eval(row)?;
                 if let Some(predicate) = &agg.filter
                     && !predicate.matches_filter(row, true)?
@@ -3316,13 +3327,71 @@ impl Catalog {
                         continue;
                     }
                 }
-                agg.update(&mut out.rows[index][*i], value, types[*i], row, index)?;
+                agg.update(&mut state[*i], value, types[*i], row, index)?;
             }
             Ok(())
         };
-        match rows {
-            Cow::Borrowed(rows) => rows.iter().try_for_each(visit)?,
-            Cow::Owned(rows) => rows.into_iter().try_for_each(|row| visit(&row))?,
+        if let Some(sets) = &group
+            && single.is_none()
+        {
+            let materialized;
+            let input = if volatile_inputs.is_empty() {
+                rows.as_ref()
+            } else {
+                for &slot in sets.iter().flatten() {
+                    retained[slot] = true;
+                }
+                materialized = grouping::materialize_inputs(
+                    &rows,
+                    filter.take(),
+                    &volatile_inputs,
+                    &retained,
+                )?;
+                &materialized
+            };
+            out.rows = grouping::aggregate_sets(
+                sets,
+                input,
+                &columns,
+                filter.as_ref(),
+                prior_rows,
+                project,
+                update,
+            )?;
+        } else {
+            let mut groups = HashMap::new();
+            let mut visit = |row: &super::Row| -> Result<()> {
+                if let Some(x) = &filter
+                    && !x.matches_filter(row, true)?
+                {
+                    return Ok(());
+                }
+                let index = if let Some(slot) = single {
+                    match groups.entry(GroupKey::new(&row[slot])) {
+                        Entry::Occupied(e) => *e.get(),
+                        Entry::Vacant(e) => {
+                            // Widen only the projected key, not filter or aggregate inputs.
+                            if columns[slot] == Type::Double
+                                && !matches!(row[slot], Value::Real(_) | Value::Null)
+                            {
+                                let mut widened = row.clone();
+                                widened[slot] = row[slot].clone().cast(Type::Double)?;
+                                out.rows.push(project(&widened)?);
+                            } else {
+                                out.rows.push(project(row)?);
+                            }
+                            *e.insert(out.rows.len() - 1)
+                        }
+                    }
+                } else {
+                    0
+                };
+                update(index, &mut out.rows[index], row, false)
+            };
+            match rows {
+                Cow::Borrowed(rows) => rows.iter().try_for_each(visit)?,
+                Cow::Owned(rows) => rows.into_iter().try_for_each(|row| visit(&row))?,
+            }
         }
         for (i, agg, _) in aggregates {
             if let AggregateKind::Reduce(Reduction::StddevSamp(samples)) = &agg.kind {
