@@ -98,6 +98,10 @@ in the candidates. Otherwise a NULL makes the result unknown, except that
 bracketed lists ignore NULL elements and an empty list or subquery never matches,
 even for a NULL probe. Subqueries are materialized once per enclosing query
 or UPDATE/DELETE. Correlated and multi-column membership are unsupported.
+The six comparison operators (=, <>, <, <=, >, >=) also accept ANY or ALL
+over these single-column subqueries. ANY returns true on the first true
+comparison and ALL returns false on the first false one. Otherwise a NULL
+comparison yields NULL. Empty inputs give false for ANY and true for ALL.
 Parenthesized SELECT, FROM and VALUES expressions require one column. Zero rows
 produce a typed NULL, one returns its value, and more than one raises an error
 after ORDER BY and LIMIT. EXISTS tests for any rows regardless of width.
