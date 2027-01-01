@@ -61,6 +61,61 @@ impl Parser {
 }
 
 impl Catalog {
+    pub(super) fn storage_info(&self, name: &str) -> Result<Table> {
+        let name = name.strip_prefix("main.").unwrap_or(name);
+        let stored = self
+            .tables
+            .get(name)
+            .ok_or_else(|| format!("Catalog Error: Table with name {name} does not exist!"))?;
+        let schema = [
+            ("row_group_id", Type::BigInt),
+            ("column_name", Type::Text),
+            ("column_id", Type::BigInt),
+            ("column_path", Type::Text),
+            ("segment_id", Type::BigInt),
+            ("segment_type", Type::Text),
+            ("start", Type::BigInt),
+            ("count", Type::BigInt),
+            ("compression", Type::Text),
+            ("stats", Type::Null),
+            ("has_updates", Type::Bool),
+            ("persistent", Type::Bool),
+            ("block_id", Type::BigInt),
+            ("block_offset", Type::BigInt),
+            ("additional_block_ids", Type::Null),
+        ];
+        let (names, types) = schema.into_iter().map(|(n, t)| (n.to_owned(), t)).unzip();
+        let mut data = Output {
+            names,
+            rows: vec![],
+        };
+        // The live table is one row vector. Columns share its extent, with
+        // inline NULLs and no separate validity segments or update chains.
+        let rows = &stored.table.data.rows;
+        if !self.schema_only && !rows.is_empty() {
+            for (i, ty) in stored.table.types.iter().enumerate() {
+                data.rows.push(vec![
+                    Value::BigInt(0),
+                    Value::Text(stored.column_names[i].clone()),
+                    Value::BigInt(i as i64),
+                    Value::Text(format!("[{i}]")),
+                    Value::BigInt(0),
+                    Value::Text(ty.sql_name()?),
+                    Value::BigInt(0),
+                    Value::BigInt(rows.len() as i64),
+                    Value::Text("Uncompressed".into()),
+                    Value::Null,
+                    Value::Bool(false),
+                    Value::Bool(false),
+                    Value::Null,
+                    Value::Null,
+                    Value::Null,
+                ]);
+            }
+        }
+        Ok(Table { types, data })
+    }
+
     pub(super) fn show_tables(&self) -> Table {
         let mut names: Vec<_> = if self.schema_only {
             vec![]

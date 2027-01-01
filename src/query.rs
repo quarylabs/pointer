@@ -967,6 +967,7 @@ impl Source {
             Relation::Tokenize(_) => Some("sql_tokenize"),
             Relation::Autocomplete(_) => Some("sql_auto_complete"),
             Relation::DatabaseSize => Some("pragma_database_size"),
+            Relation::StorageInfo(_) => Some("pragma_storage_info"),
             Relation::Derived(_) | Relation::Csv(_) => None,
         })
     }
@@ -976,6 +977,7 @@ enum Relation {
     Table(String),
     Derived(Query),
     DatabaseSize,
+    StorageInfo(String),
     Tokenize(Box<Expr>),
     Autocomplete(Box<autocomplete::Arguments>),
     Range(RangeKind, Vec<Expr>, Option<usize>),
@@ -1812,6 +1814,12 @@ impl Parser {
         } else if self.function("pragma_database_size") {
             self.expect(Token::RParen)?;
             Relation::DatabaseSize
+        } else if self.function("pragma_storage_info") {
+            let Some(Token::SingleQuotedString(name)) = self.tokens.next() else {
+                return Err("expected a table name string".into());
+            };
+            self.expect(Token::RParen)?;
+            Relation::StorageInfo(name.to_ascii_lowercase())
         } else if let Some(kind) = [RangeKind::Range, RangeKind::GenerateSeries]
             .into_iter()
             .find(|kind| self.function(kind.name()))
@@ -2677,6 +2685,7 @@ impl Catalog {
             Relation::Tokenize(arg) => Cow::Owned(self.sql_tokenize(*arg)?),
             Relation::Autocomplete(arg) => Cow::Owned(catalog.autocomplete(*arg)?),
             Relation::DatabaseSize => Cow::Owned(catalog.database_size()?),
+            Relation::StorageInfo(name) => Cow::Owned(catalog.storage_info(&name)?),
             Relation::Csv(scan) => Cow::Owned(scan.read(self)?),
             Relation::Range(kind, args, _) if self.schema_only => {
                 for mut arg in args {

@@ -395,6 +395,12 @@ not a DuckDB file, WAL or crash recovery. No existing files, modes, storage
 versions or lifecycle operations inside parallel workers are supported.
 Neither directive counts as a SQL check.
 
+`pragma_storage_info('table')` reads the transaction's live row vector, not
+checkpoint pages. A nonempty vector is one group with one uncompressed
+extent per column, regardless of insert count. NULLs are inline, updates
+replace values, and there are no persistent segments. Statistics and block
+locations are NULL. Group and segment counts do not model DuckDB's layout.
+
 Outside a transaction, the connection that loaded the temporary database
 can run `CHECKPOINT` to replace its private snapshot with committed data.
 `SELECT * FROM pragma_database_size()` reports the latest physical checkpoint
