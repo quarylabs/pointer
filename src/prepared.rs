@@ -15,7 +15,7 @@ pub(super) struct Parameters {
 }
 
 pub(super) enum Action {
-    Prepare(String, Template),
+    Prepare(String, Template, bool),
     Execute(
         String,
         Vec<(Option<String>, Expr)>,
@@ -117,12 +117,15 @@ impl Parser {
                 tokens: self.tokens.by_ref().take(len).collect(),
                 integer_division: None,
             };
-            if let (Command::BindError(message), _) =
-                template.instantiate(None, self.random.clone())?
-            {
+            let (command, _) = template.instantiate(None, self.random.clone())?;
+            if let Command::BindError(message) = command {
                 self.bind_error = Some(message);
             }
-            return Ok(Some(Action::Prepare(name, template)));
+            return Ok(Some(Action::Prepare(
+                name,
+                template,
+                command.needs_snapshot(),
+            )));
         }
         if self.keyword("deallocate") {
             self.keyword("prepare");
@@ -161,7 +164,7 @@ impl Parser {
 impl Session {
     pub(super) fn run_prepared(&mut self, action: Action) -> Result<Output> {
         match action {
-            Action::Prepare(name, mut template) => {
+            Action::Prepare(name, mut template, _) => {
                 // Rebuilding the AST must not reinterpret operators under EXECUTE's settings.
                 template.integer_division = Some(matches!(
                     self.division_mode(),

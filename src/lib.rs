@@ -215,7 +215,10 @@ impl Parser {
             };
             self.expect(Token::RParen)?;
             if name.eq_ignore_ascii_case("integer_division") {
-                Expr::Variable(self.lookups.division_slot())
+                Expr::Variable {
+                    slot: self.lookups.division_slot(),
+                    catalog_function: true,
+                }
             } else {
                 let setting = threads::Setting::parse(&name)?;
                 Expr::Setting(setting, self.settings.get_or_insert_default().clone())
@@ -431,7 +434,10 @@ enum Expr {
     NullIf(Box<Expr>, Box<Expr>),
     Like(like::Like, Vec<Expr>),
     Parameter(prepared::Slot),
-    Variable(prepared::Slot),
+    Variable {
+        slot: prepared::Slot,
+        catalog_function: bool,
+    },
     Setting(threads::Setting, Settings),
     Column(Option<String>, String),
     Slot(usize),
@@ -541,7 +547,9 @@ impl Expr {
             }
             Self::Concat(args) | Self::Like(_, args) => args.iter().all(|arg| arg.all_nodes(check)),
             Self::Regex(call) => call.args.iter().all(|arg| arg.all_nodes(check)),
-            Self::Variable(_) | Self::Parameter(_) | Self::Literal(_) | Self::Setting(..) => true,
+            Self::Variable { .. } | Self::Parameter(_) | Self::Literal(_) | Self::Setting(..) => {
+                true
+            }
             Self::Column(..) | Self::Slot(_) | Self::Random(_) | Self::Scalar(_) => true,
             Self::SetSeed(_, seed) => seed.all_nodes(check),
             Self::Floor(x)
@@ -847,7 +855,9 @@ impl Expr {
             Self::Coalesce(_, ty) | Self::Extremum(_, _, ty) => *ty,
             Self::NullIf(x, _) => x.ty(columns),
             Self::Slot(i) => columns[*i],
-            Self::Variable(slot) | Self::Parameter(slot) => slot.get().expect("parameter bound").0,
+            Self::Variable { slot, .. } | Self::Parameter(slot) => {
+                slot.get().expect("parameter bound").0
+            }
             Self::Literal(v) => v.ty(),
             Self::Setting(threads::Setting::Threads, _) => Type::Int,
             Self::Setting(threads::Setting::PreserveInsertionOrder, _) => Type::Bool,
@@ -1055,7 +1065,7 @@ impl Expr {
                 .clone()),
             Self::Like(op, args) => op.eval(args, row),
             Self::IsNull(x, negated) => Ok(Value::Bool((x.eval(row)? == Value::Null) != *negated)),
-            Self::Variable(slot) | Self::Parameter(slot) => {
+            Self::Variable { slot, .. } | Self::Parameter(slot) => {
                 Ok(slot.get().expect("parameter bound").1.clone())
             }
             Self::Literal(v) => Ok(v.clone()),
